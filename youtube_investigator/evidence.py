@@ -123,6 +123,12 @@ class Receipt(BaseModel):
     )
     channel: str | None = None
     published_at: str | None = None
+    refresh_after: str | None = Field(
+        None, description="UTC reminder to refresh with authorization"
+    )
+    expires_at: str | None = Field(
+        None, description="UTC time when this version becomes unavailable"
+    )
 
 
 class Evidence(Segment, Provenance):

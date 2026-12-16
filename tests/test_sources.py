@@ -64,14 +64,20 @@ def live(clock):
 
 def test_deadlines_refresh_and_version_history(live, clock):
     app, data = live
-    sid = app.ingest(V, "synthetic", track_id="en", enrich=True).source_id
+    receipt = app.ingest(V, "synthetic", track_id="en", enrich=True)
+    sid = receipt.source_id
     original = app.sources.inspect(sid)
+    assert receipt.refresh_after == original.refresh_after
+    assert receipt.expires_at == original.expires_at
     assert original.refresh_after == (clock[0] + timedelta(days=25)).isoformat(
         timespec="microseconds"
     )
     clock[0] += timedelta(days=24)
-    assert app.refresh_source(sid).duplicate
+    refresh = app.refresh_source(sid)
+    assert refresh.duplicate
     renewed = app.sources.inspect(sid)
+    assert refresh.refresh_after == renewed.refresh_after
+    assert refresh.expires_at == renewed.expires_at
     assert renewed.added == original.added and renewed.expires_at != original.expires_at
     data["text"] = "changed"
     clock[0] += timedelta(days=1)
@@ -99,6 +105,7 @@ def test_deadlines_refresh_and_version_history(live, clock):
 def test_manual_and_enriched_imports_and_cache(live):
     app, data = live
     local = app.ingest(V, "manual", segments=[CUE])
+    assert local.refresh_after is None and local.expires_at is None
     assert app.sources.inspect(local.source_id).expires_at is None
     with pytest.raises(ValueError, match="Re-import"):
         app.refresh_source(local.source_id)

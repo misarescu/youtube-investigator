@@ -70,7 +70,7 @@ For example, pass these arguments to `find_evidence` to find either term in Roma
 ```
 
 - `word_mode="exact"` uses SQLite's case and diacritic handling. Use `prefix` to match the beginning of each word.
-- `romanian` expands common noun endings (i, ii, ilor, ul, ului) on consonant stems of four or more letters. It matches `asistent` and `asistenți` in either direction. This limited rule can miss inflections or include unrelated words. The language filter is independent.
+- `romanian` checks the spelling in the original segment after expanding common noun forms. It matches `primărie` with `primăria` and `primării`, `dizabilitate` with `dizabilități`, and `asistent` with `asistenți`. A search for `primar` includes `primarii` and excludes `primării`. The rules cover selected endings and can miss inflections. Use `alternatives` for additional spellings, especially if captions omit accents. Use the independent `language` filter to restrict results to Romanian.
 - `substring` finds text inside a longer string, for example `予算` in `政府の予算案`. It ignores case and recognizes canonically equivalent Unicode spellings. Accents remain significant. It scans passages in index order and can be slower than the BM25-ranked modes. Narrow by source or video when possible.
 - An unknown, deleted or expired `source_id` returns an error on transcript, context, inventory and search reads (HTTP 404). An active source with no hits or an exhausted page returns an empty list.
 
@@ -146,7 +146,7 @@ Use UTF-8. JSON accepts an array or an object containing a segments array. Start
 
 Supply up to 100 optional chapter headings in the JSON file or in either MCP ingest call. Use strictly increasing nonnegative starts and nonblank titles of up to 256 characters. Read them with `get_source` or `yt-investigator source SOURCE_ID`. They are stored separately from spoken evidence and excluded from transcript search. Changing headings creates a new source version.
 
-Ingest receipts report `source_id`, segment count, `duplicate` for repeated imports and `duplicate_starts` for extra cues sharing a start time within the input. All simultaneous cues are retained. The receipt also shows `channel` and `published_at`. Set `enrich=true` (CLI `--enrich`) to fetch both at import time. A previous metadata lookup alone leaves them null. Review [retention](#source-inventory-and-retention) before enabling enrichment.
+Ingest receipts report `source_id`, segment count, `duplicate` for repeated imports and `duplicate_starts` for extra cues sharing a start time within the input. All simultaneous cues are retained. The receipt also shows `channel` and `published_at`. Set `enrich=true` (CLI `--enrich`) to fetch both at import time. A previous metadata lookup alone leaves them null. Review [retention](#source-inventory-and-retention) before enabling enrichment. Ingest and refresh receipts include the UTC deadlines `refresh_after` and `expires_at`. Both are null for sources without automatic expiry.
 
 Auto-captions can garble names, punctuation and meaning. Check the recording at the cited time before quoting it. Keep proposed corrections separate, or import an authorized reviewed transcript with a distinct origin. Search always returns the original wording from the selected version.
 
@@ -232,6 +232,7 @@ yt-investigator expire-sources --limit 50
 Inventory returns active versions in descending ingestion order. Date bounds are inclusive at the start and exclusive at the end. Use the full version hash as SOURCE_ID. Refresh checks the current authorized track or fetches fresh enrichment metadata. Unchanged input preserves the original ingestion date, source hash and citation IDs. A change creates a separate version. Old citations stay available until their own deadline or explicit deletion.
 
 - Live captions and enriched local imports have a refresh reminder at 25 days and expire at 30 days. Treat the reminder as an operational margin. The whole enriched version expires together. Retain an independent, unenriched import if your rights permit it.
+- If continued access is authorized, call `refresh_source` around `refresh_after`, before `expires_at`. Compare the returned source ID with the original. The same ID means the deadline was renewed. A new ID means the previous version still expires on its original schedule.
 - Ordinary manual transcripts, local speech recognition without enrichment and built-in fixture tracks have no automatic deadline. Re-import the original local input to update its contents. Apply your own consent and retention rules.
 - Follow [YouTube Developer Policies III.E](https://developers.google.com/youtube/terms/developer-policies). Remove data sooner when consent or rights end. Act promptly on deletion requests and in-client revocation, within seven calendar days at most. Check account-level revocations separately. No background service checks consent or automatically charges for refresh.
 

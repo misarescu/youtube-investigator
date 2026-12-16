@@ -69,6 +69,60 @@ def test_vowel_signs_do_not_turn_one_word_into_unrelated_options(app):
     assert hit["text"] == "वार्षिक"
 
 
+def test_romanian_noun_forms_preserve_spelling_and_citations(app):
+    families = [
+        ["primar", "primarul", "primarului", "primari", "primarii", "primarilor"],
+        ["primărie", "PRIMĂRIA", "primăriei", "primării", "primăriile", "prima\u0306riilor"],
+        [
+            "dizabilitate",
+            "dizabilitatea",
+            "dizabilităţii",
+            "dizabilități",
+            "dizabilitățile",
+            "dizabilităților",
+        ],
+        ["asistent", "asistenți", "asistenti", "asistenţii", "asistenților"],
+    ]
+    sid = index(app, [("ro", word) for family in families for word in family])
+    for family in families:
+        for word in family:
+            hits = app.store.search(word, word_mode="romanian", source_id=sid)
+            assert {hit["text"] for hit in hits} == set(family)
+            assert len(hits) == len(family)
+        assert all(app.store.lookup(hit["evidence_id"]) == hit for hit in hits)
+    # Keep the existing FTS case and accent folding in the default mode.
+    assert {hit["text"] for hit in app.store.search("primarii")} == {"primarii", "primării"}
+
+
+def test_romanian_word_checks_precede_pagination_and_keep_groups_separate(app):
+    sid = index(
+        app,
+        [
+            ("ro", line)
+            for line in [
+                "primării",
+                "primar",
+                "primarii",
+                "primării buget",
+                "primarul buget",
+                "primăria dizabilități",
+                "primarul dizabilități",
+            ]
+        ],
+    )
+
+    def search(query, **options):
+        return app.store.search(query, word_mode="romanian", source_id=sid, **options)
+
+    hits = search("primar")
+    assert {hit["start"] for hit in hits} == {1, 2, 4, 6}
+    for offset, hit in enumerate(hits):
+        assert search("primar", limit=1, offset=offset) == [hit]
+    grouped = search("primar buget", alternatives=["primărie dizabilitate"])
+    assert {hit["start"] for hit in grouped} == {4, 5}
+    assert {hit["start"] for hit in search("primar dizabilitate", match="any")} == {1, 2, 4, 5, 6}
+
+
 @pytest.mark.parametrize("mode", ["exact", "prefix", "substring"])
 def test_query_groups_do_not_mix_words_across_translations(app, mode):
     sid = index(

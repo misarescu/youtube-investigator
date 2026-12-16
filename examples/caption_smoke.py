@@ -85,7 +85,23 @@ async def verify(session: ClientSession, target: Target, report: dict) -> None:
     ordinal = int(citation["evidence_id"].split(":")[1])
     check(await call("get_transcript", source_id=sid, offset=ordinal - 1, limit=1) == hits)
     repeat = await call("ingest_video", **args)
-    check(repeat == {**first, "duplicate": True})
+    # Reacquiring identical live captions renews their deadlines without changing evidence.
+    source = await call("get_source", source_id=sid)
+    for field in ("refresh_after", "expires_at"):
+        check(repeat[field] == source[field])
+        if report["provider"] == "youtube":
+            check(first[field] <= repeat[field])
+        else:
+            check(first[field] is None and repeat[field] is None)
+    check(
+        repeat
+        == {
+            **first,
+            "duplicate": True,
+            "refresh_after": source["refresh_after"],
+            "expires_at": source["expires_at"],
+        }
+    )
     check(await call("get_evidence", evidence_id=hit["evidence_id"]) == hit)
     tail = await call("get_transcript", source_id=sid, offset=first["segments"] - 1, limit=2)
     check(len(tail) == 1 and tail[0]["evidence_id"] == f"{sid}:{first['segments']}")

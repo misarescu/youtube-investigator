@@ -121,11 +121,12 @@ def test_stdio_tools_and_workflow(tmp_path, owner_archive):
                 "confidence"
             ] == 0.92
             assert inline["channel"] is None and inline["published_at"] is None
+            assert inline["refresh_after"] is None and inline["expires_at"] is None
             chapters = [{"start": 0, "title": "Introducere"}, {"start": 2.5, "title": "Buget"}]
             cues = [
                 {"start": 0, "end": 2, "text": "Doi asistenți"},
                 {"start": 0, "end": 1, "text": "Aplauze"},
-                {"start": 3, "end": 4, "text": "Raport"},
+                {"start": 3, "end": 4, "text": "Raport despre primării și dizabilități"},
             ]
             manual = {
                 "video": V,
@@ -138,7 +139,11 @@ def test_stdio_tools_and_workflow(tmp_path, owner_archive):
             ro = imported["source_id"]
             assert imported["duplicate_starts"] == 1 and not imported["duplicate"]
             assert imported["channel"] == receipt["channel"]
-            assert (await call("get_source", source_id=ro))["chapters"] == chapters
+            source = await call("get_source", source_id=ro)
+            assert source["chapters"] == chapters
+            assert imported["refresh_after"] == source["refresh_after"]
+            assert imported["expires_at"] == source["expires_at"]
+            assert imported["refresh_after"] < imported["expires_at"]
             assert len(await call("get_transcript", source_id=ro)) == 3
             assert await call("list_languages", source_id=ro) == [{"language": "ro", "segments": 3}]
             mixed = await call(
@@ -166,7 +171,12 @@ def test_stdio_tools_and_workflow(tmp_path, owner_archive):
                 matches = await call(
                     name, query="asistent raport", source_id=ro, match="any", word_mode="romanian"
                 )
-                assert {hit["text"] for hit in matches} == {"Doi asistenți", "Raport"}
+                assert {hit["text"] for hit in matches} == {cues[0]["text"], cues[2]["text"]}
+                assert not await call(name, query="primar", source_id=ro, word_mode="romanian")
+                (hit,) = await call(
+                    name, query="primărie dizabilitate", source_id=ro, word_mode="romanian"
+                )
+                assert hit["text"] == cues[2]["text"]
             invalid = dict(manual, segments=cues + [{"start": 4, "end": 4, "text": "last"}])
             error = await session.call_tool("ingest_transcript", invalid)
             assert error.isError and "end must be greater than start" in error.content[0].text

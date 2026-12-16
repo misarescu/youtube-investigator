@@ -242,6 +242,7 @@ class Store:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             stamp = sources.now()
+            deadlines = sources.deadlines(provenance, stamp)
             if (
                 refreshing
                 and not db.execute(
@@ -261,7 +262,7 @@ class Store:
                     stamp.isoformat(),
                     *(getattr(provenance, k) for k in _SOURCE_COLUMNS),
                     provenance.model_revision,
-                    *sources.deadlines(provenance, stamp),
+                    *deadlines,
                     provenance.acquisition.model_dump_json() if provenance.acquisition else None,
                     chapter_json.decode(),
                 ),
@@ -279,7 +280,7 @@ class Store:
             else:
                 db.execute(
                     "UPDATE sources SET refreshed_at=?,refresh_after=?,expires_at=? WHERE id=?",
-                    (*sources.deadlines(provenance, stamp), sid),
+                    (*deadlines, sid),
                 )
             if on_save:
                 on_save(db, sid)
@@ -291,6 +292,8 @@ class Store:
             duplicate_starts=sum(a.start == b.start for a, b in itertools.pairwise(rows)),
             channel=provenance.channel,
             published_at=provenance.published_at,
+            refresh_after=deadlines[1],
+            expires_at=deadlines[2],
         )
 
     @staticmethod
@@ -322,7 +325,7 @@ class Store:
             stamp = sources.read_snapshot(db, source_id)
             if matcher is not None:
                 # Normalize each candidate once, before SQL pagination. No changes to the index.
-                db.create_function("matches_substrings", 1, matcher, deterministic=True)
+                db.create_function("matches_query", 1, matcher, deterministic=True)
             return [
                 self.evidence(row)
                 for row in db.execute(

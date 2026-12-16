@@ -41,7 +41,7 @@ Query = Annotated[str, Field(min_length=1, max_length=1024)]
 Enrich = Annotated[
     bool,
     Field(
-        description="Fetch channel and published_at from the provider. Uses live quota and applies API retention to local imports."
+        description="Fetch channel and published_at. Uses live quota. Enriched local imports expire after 30 days. Check refresh_after and expires_at in the receipt."
     ),
 ]
 
@@ -204,7 +204,7 @@ def create_server(service: Investigator | None = None) -> FastMCP:
 
     @server.tool()
     def refresh_source(source_id: SourceId) -> Receipt:
-        """Re-fetch authorized captions or enriched metadata. Costs provider quota. Changes create a new version."""
+        """Refresh before expires_at with provider authorization and quota. Unchanged data renews this version. Changed data creates a new source_id and leaves the original deadline in place."""
         return app.refresh_source(source_id)
 
     @server.tool()
@@ -271,7 +271,7 @@ def create_server(service: Investigator | None = None) -> FastMCP:
         word_mode: WordMode = "exact",
         alternatives: Alternatives | None = None,
     ) -> list[Evidence]:
-        """Search original segments. Supply translations or word forms in alternatives. Each query matches all its words by default, or any with match='any'. Omit language to search all tags. A tag like pt includes pt-BR. Use exact, prefix or romanian (noun endings) for BM25 ranking. Use substring for unspaced scripts like Chinese, Japanese or Thai. It scans text in index order, so narrow by source when possible. Unknown or expired source IDs fail."""
+        """Search original segments. Supply translations or word forms in alternatives. Each query matches all its words by default, or any with match='any'. Omit language to search all tags. A tag like pt includes pt-BR. Use exact, prefix or romanian (common noun forms with spelling checks) for BM25 ranking. Use substring for unspaced scripts like Chinese, Japanese or Thai. It scans text in index order, so narrow by source when possible. Unknown or expired source IDs fail."""
         return app.store.search(
             query,
             video,

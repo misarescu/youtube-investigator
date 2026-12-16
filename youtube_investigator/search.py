@@ -17,23 +17,41 @@ Alternatives = Annotated[
 ]
 
 
-def _term(word: str, mode: WordMode) -> str:
-    if mode == "exact":
-        return f'"{word}"'
-    if mode == "prefix":
-        return f'"{word}"*'
-    if mode != "romanian":
-        raise ValueError("Expected word_mode exact, prefix or romanian")
-    # Expand a small family of Romanian noun endings. unicode61 folds ț/t and ș/s.
-    # Keep short stems, numbers and unrelated longer prefixes out of the expansion.
+_NOUN_ENDINGS = (
+    ("ărie", "ăria", "ăriei", "ării", "ăriile", "ăriilor"),
+    ("itate", "itatea", "ității", "ități", "itățile", "ităților"),
+)
+_CEDILLAS = str.maketrans("şţ", "șț")
+
+
+def _romanian_text(text: str) -> str:
+    return unicodedata.normalize("NFC", text.lower()).translate(_CEDILLAS)
+
+
+def _romanian_forms(word: str) -> tuple[str, ...]:
+    word = _romanian_text(word)
+    if not word.isalpha():
+        return (word,)
+    # Recognize longer endings first. In particular, -ării is not the plural of -ar.
+    for family in _NOUN_ENDINGS:
+        for ending in family:
+            if word.endswith(ending) and len(word) >= len(ending) + 2:
+                return tuple(word.removesuffix(ending) + form for form in family)
+
     endings = ("ilor", "ului", "ul", "ii", "i")
-    lower = word.lower()
-    if not lower.isalpha():
-        return f'"{word}"'
-    stem = next((lower.removesuffix(s) for s in endings if lower.endswith(s)), lower)
+    suffix = next((s for s in endings if word.endswith(s)), "")
+    stem = word.removesuffix(suffix)
     if len(stem) < 4 or stem[-1] in "aeiouăâî":
-        return f'"{word}"'
-    return "(" + " OR ".join(f'"{stem}{suffix}"' for suffix in ("", *endings)) + ")"
+        return (word,)
+    # Allow t/ț and s/ș alternation in plurals (asistent, asistenți), including
+    # captions typed without the comma below. Other stem accents stay significant.
+    if suffix in ("i", "ii", "ilor") and stem[-1] in "țș":
+        stem = stem[:-1] + {"ț": "t", "ș": "s"}[stem[-1]]
+    forms = [stem + suffix for suffix in ("", *endings)]
+    if stem[-1] in "ts":
+        plural = stem[:-1] + {"t": "ț", "s": "ș"}[stem[-1]]
+        forms.extend(plural + suffix for suffix in ("i", "ii", "ilor"))
+    return tuple(forms)
 
 
 def _words(query: str) -> list[str]:
@@ -51,8 +69,6 @@ def _words(query: str) -> list[str]:
             start = None
     if start is not None:
         words.append(query[start:])
-    if not words:
-        raise ValueError("Each search query needs at least one word")
     return words
 
 
@@ -65,6 +81,8 @@ def _groups(query: str, alternatives: Alternatives | None, match: Match) -> list
     if sum(map(len, queries)) > 1024:
         raise ValueError("Search queries exceed 1024 characters in total")
     groups = [_words(q) for q in queries]
+    if not all(groups):
+        raise ValueError("Each search query needs at least one word")
     if sum(map(len, groups)) > 30:
         raise ValueError("Search requires 1–30 words in total")
     return groups
@@ -76,12 +94,38 @@ def keywords(
     word_mode: WordMode = "exact",
     alternatives: Alternatives | None = None,
 ) -> str:
+    expression, _ = _fts(_groups(query, alternatives, match), match, word_mode)
+    return expression
+
+
+def _fts(
+    groups: list[list[str]], match: Match, mode: WordMode
+) -> tuple[str, Callable[[str], bool] | None]:
     operator = " AND " if match == "all" else " OR "
-    groups = _groups(query, alternatives, match)
-    expressions = [operator.join(_term(word, word_mode) for word in group) for group in groups]
+    matcher = None
+    if mode == "romanian":
+        variants = [[_romanian_forms(word) for word in group] for group in groups]
+        expressions = [
+            operator.join("(" + " OR ".join(f'"{form}"' for form in forms) + ")" for forms in group)
+            for group in variants
+        ]
+        # unicode61 can rank primarii and primării as identical candidates.
+        # Apply the same query groups to the original words before pagination.
+        combine = all if match == "all" else any
+
+        def matcher(text: str) -> bool:
+            words = set(_words(_romanian_text(text)))
+            return any(
+                combine(not words.isdisjoint(forms) for forms in group) for group in variants
+            )
+    elif mode in ("exact", "prefix"):
+        suffix = "*" if mode == "prefix" else ""
+        expressions = [operator.join(f'"{word}"{suffix}' for word in group) for group in groups]
+    else:
+        raise ValueError("Expected word_mode exact, prefix, romanian or substring")
     if len(expressions) == 1:
-        return expressions[0]
-    return " OR ".join(f"({expression})" for expression in expressions)
+        return expressions[0], matcher
+    return " OR ".join(f"({expression})" for expression in expressions), matcher
 
 
 def _fold(text: str) -> str:
@@ -125,14 +169,16 @@ def search_clause(
         conditions.append(f"({field}=? OR {field} GLOB ?)")
         params.extend([tag, tag + "-*"])
 
-    matcher = None
+    groups = _groups(query, alternatives, match)
     if word_mode == "substring":
-        matcher = _substring_matcher(_groups(query, alternatives, match), match)
-        conditions.append("matches_substrings(p.text)")
+        matcher = _substring_matcher(groups, match)
         join, order = "", "p.id"
     else:
         conditions.append("transcript_fts MATCH ?")
-        params.append(keywords(query, match, word_mode, alternatives))
+        expression, matcher = _fts(groups, match, word_mode)
+        params.append(expression)
         join = "JOIN transcript_fts ON transcript_fts.rowid=p.id "
         order = "bm25(transcript_fts),p.id"
+    if matcher is not None:
+        conditions.append("matches_query(p.text)")
     return join + "WHERE " + " AND ".join(conditions) + " ORDER BY " + order, params, matcher
