@@ -36,7 +36,6 @@ from .monitor import monitor as run_monitor
 from .operations import DiagnosticsRequest, measured
 from .operations import diagnostics as inspect_workspace
 from .providers import (
-    ChannelId,
     ChannelRef,
     CommentPage,
     Discovery,
@@ -46,12 +45,19 @@ from .providers import (
     TrackId,
     VideoPage,
 )
+from .readers import readers
 from .reports import AuditRequest, ExportRequest
 from .reports import audit_citations as run_audit_citations
 from .reports import export_evidence as run_export_evidence
 from .results import ResultRequest
 from .results import research_results as retrieve
-from .search import Alternatives, Match, WordMode
+from .search import (
+    AccentInsensitive,
+    Alternatives,
+    CaseSensitive,
+    MatchOption,
+    WordModeOption,
+)
 from .semantic import SemanticRequest
 from .semantic import semantic_search as run_semantic_search
 from .sources import LanguageCount, Method, Removal, Source
@@ -237,11 +243,11 @@ def create_server(
         queries: Queries,
         daily_budget: Budget = 10,
         page_size: PageSize = 10,
-        channel_id: ChannelId | None = None,
+        channel_id: ChannelRef | None = None,
         published_after: AwareDatetime | None = None,
         published_before: AwareDatetime | None = None,
     ) -> Investigation:
-        """Save 1–20 distinct queries and shared filters. Keep the ID to resume. No requests yet."""
+        """Save 1–20 distinct queries and shared filters (channel_id accepts UC... ID or @handle). Keep the ID to resume. No search requests yet."""
         return app.investigations.start(
             queries, daily_budget, page_size, channel_id, published_after, published_before
         )
@@ -417,6 +423,11 @@ def create_server(
         return app.sources.inspect(source_id)
 
     @server.tool()
+    def set_source_languages(source_id: SourceId, languages: Languages) -> Source:
+        """Set or update multi-language BCP-47 tags on an active source (e.g. ['fr', 'pl']) without changing its source_id or citations."""
+        return app.sources.set_languages(source_id, languages)
+
+    @server.tool()
     def refresh_source(source_id: SourceId) -> Receipt:
         """Refresh before expires_at with provider authorization and quota. Unchanged data renews this version. Changed data creates a new source_id and leaves the original deadline in place."""
         return app.refresh_source(source_id)
@@ -488,11 +499,11 @@ def create_server(
         channel: str | None = None,
         language: Language | None = None,
         source_id: SourceId | None = None,
-        match: Match = "all",
-        word_mode: WordMode = "exact",
+        match: MatchOption = "all",
+        word_mode: WordModeOption = "exact",
         alternatives: Alternatives | None = None,
-        accent_insensitive: bool = False,
-        case_sensitive: bool = False,
+        accent_insensitive: AccentInsensitive = False,
+        case_sensitive: CaseSensitive = False,
     ) -> list[Evidence]:
         """Search original segments. Multi-word alternatives always match as phrases; with match='phrase' or with match='any' plus alternatives, the primary query also matches as a phrase. Do not write boolean OR in query. Set case_sensitive=true for short acronyms like AI or IA. For Romanian auto-captions or mixed diacritics, accent_insensitive=true with word_mode='romanian' is recommended. Unknown or expired source IDs fail."""
         return app.store.search(
@@ -533,4 +544,6 @@ def create_server(
 
 def main():
     configure_logging()
-    create_server().run(transport="stdio")
+    server = create_server()
+    with readers(server.store.path, size=server.store.settings.reader_pool_size).pooled():
+        server.run(transport="stdio")

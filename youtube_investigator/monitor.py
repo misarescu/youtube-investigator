@@ -14,7 +14,7 @@ from . import findings, sources
 from .evidence import video_id
 from .ingestion import Investigator
 from .investigations import RETENTION_SECONDS, _pacific
-from .providers import ChannelId, Discovery, ProviderError
+from .providers import ChannelRef, Discovery, ProviderError
 from .results import SetId
 from .search import keywords
 
@@ -39,7 +39,7 @@ class MonitorRequest(BaseModel):
     monitor_id: SetId | None = None
     run: int | None = Field(None, ge=1, le=1000)
     query: str | None = Field(None, min_length=1, max_length=1024)
-    channel_id: ChannelId | None = None
+    channel_id: ChannelRef | None = None
     topic: findings.Label | None = None
     entity: findings.Label | None = None
     claim_id: SetId | None = None
@@ -110,7 +110,8 @@ def _observe(app: Investigator, plan: MonitorRequest) -> tuple[dict, bool]:
             "citations": {item["evidence_id"] for item in rows[:100]},
             "videos": {item["video_id"] for item in rows[:100]},
         }, len(rows) > 100
-    page = app.provider.search(Discovery(query=plan.topic, channel_id=plan.channel_id, limit=50))
+    resolved_channel = app.provider.resolve_channel(plan.channel_id) if plan.channel_id else None
+    page = app.provider.search(Discovery(query=plan.topic, channel_id=resolved_channel, limit=50))
     return {"videos": {video_id(v.video_id) for v in page.videos}}, bool(page.next_page_token)
 
 
@@ -154,6 +155,9 @@ def _status(db: sqlite3.Connection, key: str, run: int | None = None) -> dict:
 def monitor(app: Investigator, request: MonitorRequest) -> dict:
     owner = (app.settings.agent_name, app.settings.youtube_provider)
     key = request.monitor_id
+    if request.action == "create" and request.channel_id and request.channel_id.startswith("@"):
+        resolved = app.provider.resolve_channel(request.channel_id)
+        request = request.model_copy(update={"channel_id": resolved})
     with closing(app.store.connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         now = time()

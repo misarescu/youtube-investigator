@@ -9,6 +9,30 @@ from .evidence import Language, video_id
 
 Match = Literal["all", "any", "phrase"]
 WordMode = Literal["exact", "prefix", "romanian", "substring"]
+MatchOption = Annotated[
+    Match,
+    Field(
+        description="How to match words in the primary query: 'all' (default, all words in any order), 'phrase' (adjacent phrase), or 'any' (any word standalone; with alternatives, primary and alternatives all match as phrases)."
+    ),
+]
+WordModeOption = Annotated[
+    WordMode,
+    Field(
+        description="Token matching mode: 'exact' (default), 'prefix', 'romanian' (noun inflections; accent-sensitive by default—set accent_insensitive=true for mixed diacritics), or 'substring' (unspaced scripts)."
+    ),
+]
+AccentInsensitive = Annotated[
+    bool,
+    Field(
+        description="Fold diacritics in romanian and substring modes (default false: accent-sensitive). Recommended true for Romanian transcripts/auto-captions where accents vary (e.g. primarie/primărie, dreapta/dreaptă)."
+    ),
+]
+CaseSensitive = Annotated[
+    bool,
+    Field(
+        description="Match exact letter case (default false). Recommended true for short all-caps acronyms like AI or IA to avoid matching lowercase words (e.g. French j'ai, Romanian ai)."
+    ),
+]
 Alternatives = Annotated[
     list[Annotated[str, Field(max_length=1024)]],
     Field(

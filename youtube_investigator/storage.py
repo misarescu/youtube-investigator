@@ -14,13 +14,12 @@ from pydantic import TypeAdapter
 from . import sources
 from .config import Settings
 from .evidence import (
+    ID,
     Chapters,
-    Evidence,
     Provenance,
     Receipt,
     Segment,
     SourceId,
-    source_url,
     video_id,
 )
 from .readers import readers
@@ -325,7 +324,7 @@ class Store:
                     provenance.acquisition.model_dump_json() if provenance.acquisition else None,
                     chapter_json.decode(),
                     provenance.title,
-                    int(enriched and not no_expiry),
+                    int(enriched),
                     languages_json,
                 ),
             )
@@ -361,17 +360,44 @@ class Store:
 
     @staticmethod
     def evidence(row: sqlite3.Row) -> dict:
-        d = dict(row)
-        ordinal = d.pop("ordinal")
-        url = source_url(d["video"])
-        return Evidence(
-            **d,
-            video_id=d["video"],
-            source_url=url,
-            extracted_at=d["added"],
-            evidence_id=f"{d['source_id']}:{ordinal}",
-            timestamp_url=f"{url}&t={int(d['start'])}s",
-        ).model_dump()
+        video = row["video"]
+        if not ID.fullmatch(video):
+            video = video_id(video)
+        start = float(row["start"])
+        added = row["added"]
+        source_id = row["source_id"]
+        url = f"https://www.youtube.com/watch?v={video}"
+        raw_langs = row["languages"]
+        raw_acq = row["acquisition"]
+        return {
+            "origin": row["origin"],
+            "channel": row["channel"],
+            "title": row["title"],
+            "published_at": row["published_at"],
+            "language": row["language"],
+            "languages": json.loads(raw_langs) if raw_langs else None,
+            "extraction_method": row["extraction_method"],
+            "track_id": row["track_id"],
+            "model": row["model"],
+            "model_revision": row["model_revision"],
+            "acquisition": json.loads(raw_acq) if raw_acq else None,
+            "start": start,
+            "end": float(row["end"]),
+            "text": row["text"],
+            "speaker": row["speaker"],
+            "confidence": row["confidence"],
+            "evidence_id": f"{source_id}:{row['ordinal']}",
+            "source_id": source_id,
+            "video": video,
+            "video_id": video,
+            "source_url": url,
+            "timestamp_url": f"{url}&t={int(start)}s",
+            "added": added,
+            "extracted_at": added,
+            "verification_status": "unverified",
+            "related_entities": [],
+            "related_claims": [],
+        }
 
     def _read(
         self,

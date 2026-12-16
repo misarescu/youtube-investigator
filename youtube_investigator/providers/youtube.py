@@ -85,10 +85,15 @@ def video_page(result: dict) -> VideoPage:
         raise ProviderError(INVALID) from None
 
 
-def _decode(data: bytes) -> dict:
+def _decode(data: bytes, *, allow_missing_items: bool = False) -> dict:
     try:
         result = json.loads(data)
-        if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+        if not isinstance(result, dict):
+            raise ProviderError(INVALID)
+        items = result.get("items")
+        if items is None and allow_missing_items and isinstance(result.get("pageInfo"), dict):
+            result["items"] = []
+        elif not isinstance(items, list):
             raise ProviderError(INVALID)
         return result
     except (ValueError, RecursionError):
@@ -235,7 +240,7 @@ class YouTube:
             def download() -> bytes:
                 body = self._download(resource, params, headers, oauth)
                 if not oauth:
-                    result = _decode(body)
+                    result = _decode(body, allow_missing_items=resource == "channels")
                     if resource == "search":
                         video_page(result)
                     elif resource == "videos":
@@ -296,7 +301,8 @@ class YouTube:
             return _decode(
                 self._request(
                     resource, params, oauth=resource == "captions", reserve=reserve, fresh=fresh
-                )
+                ),
+                allow_missing_items=resource == "channels",
             )
         epoch = self.cache_epoch()
         with self.lock:
@@ -306,7 +312,7 @@ class YouTube:
         data = self._request(
             resource, params, oauth=resource == "captions", reserve=reserve, fresh=fresh
         )
-        result = _decode(data)
+        result = _decode(data, allow_missing_items=resource == "channels")
         if resource != "captions" and self.settings.youtube_cache_seconds:
             with self.lock:
                 key = (resource, tuple(sorted(params.items())))

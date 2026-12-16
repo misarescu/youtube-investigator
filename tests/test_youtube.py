@@ -260,6 +260,9 @@ def test_disabled_comments():
 
 
 def test_channel_handle_resolution_and_fixture_channel_notice(app):
+    from youtube_investigator.monitor import MonitorRequest, monitor
+    from youtube_investigator.workflow import RunRequest, investigate
+
     calls = []
 
     def handler(request):
@@ -267,7 +270,14 @@ def test_channel_handle_resolution_and_fixture_channel_notice(app):
         if request.url.path.endswith("/channels"):
             if request.url.params.get("forHandle") == "@ARTEtvDocumentare":
                 return httpx.Response(200, json={"items": [{"id": CHANNEL}]})
-            return httpx.Response(200, json={"items": []})
+            # Real YouTube Data API v3 omits "items" when forHandle has zero matches.
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "youtube#channelListResponse",
+                    "pageInfo": {"totalResults": 0, "resultsPerPage": 5},
+                },
+            )
         return httpx.Response(200, json={"items": [ITEM]})
 
     yt = provider(handler)
@@ -276,12 +286,36 @@ def test_channel_handle_resolution_and_fixture_channel_notice(app):
     assert yt.resolve_channel("@ARTEtvDocumentare") == CHANNEL
     assert yt.resolve_channel("@ARTEtvDocumentare") == CHANNEL
     assert len(calls) == 1
-    with pytest.raises(ProviderError, match="not found") as err:
+    with pytest.raises(ProviderError, match="Channel handle not found") as err:
         yt.resolve_channel("@UnknownHandle")
     assert err.value.status == 404
 
+    # @handle works in start_investigation, investigate, and monitor.
+    live_app = Investigator(Settings(youtube_provider="youtube", youtube_api_key="test-key"), yt)
+    plan = live_app.investigations.start(["europe"], channel_id="@ARTEtvDocumentare")
+    assert plan.queries[0].filters.channel_id == CHANNEL
+    run = investigate(
+        live_app,
+        RunRequest(
+            discovery=["europe"],
+            channel_id="@ARTEtvDocumentare",
+            search={"query": "europe"},
+        ),
+    )
+    assert run["state"] == "complete" and run["discovered"] == 1
+    mon = monitor(live_app, MonitorRequest(action="create", channel_id="@ARTEtvDocumentare"))
+    assert mon["state"] == "scheduled"
+    ticked = monitor(live_app, MonitorRequest(action="tick", monitor_id=mon["monitor_id"]))
+    assert ticked["observation"]["added"]["videos"] == [V]
+
     # Fixture provider resolves its synthetic handle and reports a clear error for live channels.
     assert app.provider.resolve_channel("@SyntheticResearchChannel") == CHANNEL
+    assert (
+        app.investigations.start(["revenue"], channel_id="@SyntheticResearchChannel")
+        .queries[0]
+        .filters.channel_id
+        == CHANNEL
+    )
     with pytest.raises(ProviderError, match="YOUTUBE_PROVIDER=fixture"):
         app.provider.resolve_channel("@ARTEtvDocumentare")
     with pytest.raises(ProviderError, match="YOUTUBE_PROVIDER=fixture"):

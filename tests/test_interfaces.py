@@ -48,6 +48,11 @@ def test_stdio_tools_and_workflow(tmp_path, owner_archive):
             assert all(t.outputSchema for t in tools.values())
             assert tools["search_videos"].inputSchema["properties"]["limit"]["maximum"] == 50
             assert "segments" in tools["ingest_transcript"].inputSchema["required"]
+            accent_desc = tools["find_evidence"].inputSchema["properties"]["accent_insensitive"][
+                "description"
+            ]
+            assert "default false" in accent_desc and "Romanian" in accent_desc
+            assert "set_source_languages" in tools
 
             async def call(tool, **arguments):
                 reply = await session.call_tool(tool, arguments)

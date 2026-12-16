@@ -368,5 +368,6 @@ class Investigator:
             meta,
             chapters=source.chapters,
             enriched=True,
+            no_expiry=source.expires_at is None,
             refreshing=source_id,
         )

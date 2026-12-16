@@ -130,6 +130,11 @@ def parser() -> argparse.ArgumentParser:
         action.add_argument("source_id")
         if name == "delete-source":
             action.add_argument("--confirm", action="store_true")
+    set_langs = commands.add_parser(
+        "set-languages", help="Set multi-language BCP-47 tags on an existing source"
+    )
+    set_langs.add_argument("source_id")
+    set_langs.add_argument("languages", nargs="+")
     expiry = commands.add_parser(
         "expire-sources", help="Preview expired IDs unless --apply is given"
     )
@@ -224,6 +229,8 @@ def run(args: argparse.Namespace):
             return [source.model_dump() for source in app.sources.list_sources(**params)]
         case "source":
             return app.sources.inspect(**params).model_dump()
+        case "set-languages":
+            return app.sources.set_languages(**params).model_dump()
         case "refresh-source":
             return app.refresh_source(**params).model_dump()
         case "delete-source":

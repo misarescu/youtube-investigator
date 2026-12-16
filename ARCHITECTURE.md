@@ -220,3 +220,18 @@ hashes. Schema upgrade tests verified transactional migrations from schemas
 3, 4, 5 and 10 to schema 12. Live YouTube `@handle` resolution, container builds,
 live OAuth captions, fresh speech-model inference and container vulnerability
 scans remain unverified in this run.
+
+### v0.13 local verification on 2026-12-16
+
+On macOS arm64 with Python 3.12.16 and SQLite 3.54.1, `sh scripts/check.sh` passed
+304 pytest cases (including both FFmpeg `fd` cases and the NumPy Whisper adapter
+case, zero skips), three compatibility unittests, both Ruff checks, and the
+offline MCP and fixture caption smoke examples. All 45 MCP tools advertised
+structured output schemas (including explicit `accent_insensitive` and
+`case_sensitive` schema descriptions) and replayed `contracts/v3.json` cleanly.
+Direct row materialization in `Store.evidence()`, fast-path full-page budgeting
+in `results.page()`, and stdio reader pooling in `mcp_server.main()` cut the
+400-call search/`research_results` micro-profile from 0.863 s to 0.451 s (1.9×).
+Live YouTube `@handle` calls, container builds, live OAuth captions, fresh
+speech-model inference and container vulnerability scans remain unverified in
+this run.

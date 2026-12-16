@@ -27,10 +27,14 @@ _YT_UI_HEADERS = {
     "transkript durchsuchen",
     "buscar en la transcripción",
 }
-_LANG_TAG = re.compile(r"^\[lang:([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8}){0,4})\](?:\s|$)")
-_HOUR_UNIT = r"(?:hours?|heures?|ore|oră|ora|stunden?|horas?)"
-_MIN_UNIT = r"(?:minutes?|minute|minut|minuten?|minutos?)"
-_SEC_UNIT = r"(?:seconds?|secondes?|secunde|secundă|secunda|sekunden?|segundos?)"
+_LANG_TAG = re.compile(r"^\[lang:([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8}){0,4})\]")
+_LANG_TAG_PREFIX = re.compile(r"^\[lang:", re.IGNORECASE)
+_HOUR_SINGULAR = r"(?:hour|heure|oră|ora|Stunde|hora)"
+_HOUR_PLURAL = r"(?:hours|heures|ore|Stunden|horas)"
+_MIN_SINGULAR = r"(?:minute|minut|Minute|minuto)"
+_MIN_PLURAL = r"(?:minutes|minute|Minuten|minutos)"
+_SEC_SINGULAR = r"(?:second|seconde|secundă|secunda|Sekunde|segundo)"
+_SEC_PLURAL = r"(?:seconds|secondes|secunde|Sekunden|segundos)"
 _LABEL_SEP = r"(?:,\s*|\s+(?:and|et|și|si|und|y)\s+|\s+)"
 
 
@@ -59,20 +63,21 @@ def _yt_seconds(match: re.Match) -> float:
 
 
 def _spoken_label_regex(hours: int, minutes: int, seconds: int) -> re.Pattern:
+    # Match exact singular vs plural units so singular "1 second" never swallows a leading 's'/'S'.
+    hour_unit = _HOUR_SINGULAR if hours == 1 else _HOUR_PLURAL
+    min_unit = _MIN_SINGULAR if minutes == 1 else _MIN_PLURAL
+    sec_unit = _SEC_SINGULAR if seconds == 1 else _SEC_PLURAL
     parts: list[str] = []
     if hours:
-        parts.append(rf"{hours}\s+{_HOUR_UNIT}")
+        parts.append(rf"{hours}\s+{hour_unit}")
     if minutes:
-        parts.append(rf"{minutes}\s+{_MIN_UNIT}")
-    elif hours and not seconds:
-        parts.append(rf"(?:0\s+{_MIN_UNIT})?")
+        parts.append(rf"{minutes}\s+{min_unit}")
     if seconds or not (hours or minutes):
-        parts.append(rf"{seconds}\s+{_SEC_UNIT}")
-    required = [p for p in parts if not p.startswith("(?:")]
-    pattern = _LABEL_SEP.join(required)
+        parts.append(rf"{seconds}\s+{sec_unit}")
+    pattern = _LABEL_SEP.join(parts)
     if (hours or minutes) and not seconds:
-        pattern = rf"{pattern}(?:{_LABEL_SEP}0\s+{_SEC_UNIT})?"
-    return re.compile(rf"^{pattern}", re.IGNORECASE)
+        pattern = rf"{pattern}(?:{_LABEL_SEP}0\s+{_SEC_PLURAL})?"
+    return re.compile(rf"^{pattern}")
 
 
 def _match_glued_cue(line: str) -> tuple[float, str] | None:
@@ -223,6 +228,8 @@ def _youtube_transcript(
             end = start + 1.0
         body = "\n".join(body_lines)
         lang_match = _LANG_TAG.match(body)
+        if lang_match is None and _LANG_TAG_PREFIX.match(body):
+            raise ValueError(f"Invalid [lang:...] tag in cue {idx + 1}")
         try:
             rows.append(
                 Segment(

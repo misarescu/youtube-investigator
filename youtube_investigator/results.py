@@ -11,7 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .evidence import Language, Limit, Offset, SourceId, video_id
 from .operations import savings
-from .search import Alternatives, Match, WordMode, acronym_warnings
+from .search import (
+    AccentInsensitive,
+    Alternatives,
+    CaseSensitive,
+    MatchOption,
+    WordModeOption,
+    acronym_warnings,
+)
 from .storage import Store
 
 SCHEMA = (
@@ -28,10 +35,10 @@ class ResultRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     query: str | None = Field(None, max_length=1024)
     alternatives: Alternatives | None = None
-    word_mode: WordMode = "exact"
-    match: Match = "all"
-    accent_insensitive: bool = False
-    case_sensitive: bool = False
+    word_mode: WordModeOption = "exact"
+    match: MatchOption = "all"
+    accent_insensitive: AccentInsensitive = False
+    case_sensitive: CaseSensitive = False
     evidence_ids: list[Citation] | None = Field(None, min_length=1, max_length=100)
     set_id: SetId | None = None
     operation: Literal["union", "intersection", "exclude"] | None = None
@@ -166,23 +173,32 @@ def page(
         meta["groups"] = list(counts.items())
     start = request.offset
     candidates = rows[start : start + request.limit]
-    low, high = 0, len(candidates)
-    best = None
-    while low <= high:
-        count = (low + high) // 2
+
+    def build(count: int) -> dict:
         end = start + count
         next_offset = end if end < len(rows) else None
-        result = {
+        return {
             **meta,
             "partial": (next_offset is not None) or (is_query_search and truncated),
             "next_offset": next_offset,
             **render(candidates[:count], request.format),
         }
-        if size(result) <= budget:
-            best = result
-            low = count + 1
-        else:
-            high = count - 1
+
+    # Fast path: most pages fit within budget on the first check without binary search.
+    full_page = build(len(candidates))
+    if size(full_page) <= budget:
+        best = full_page
+    else:
+        low, high = 0, len(candidates) - 1
+        best = None
+        while low <= high:
+            count = (low + high) // 2
+            result = build(count)
+            if size(result) <= budget:
+                best = result
+                low = count + 1
+            else:
+                high = count - 1
     if best is None or (candidates and not best["items"]):
         raise ValueError("Increase response budget to fit metadata and one complete passage")
     if savings.get() is not None and request.format != "full":

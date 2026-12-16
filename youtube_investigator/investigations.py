@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter
 
 from .evidence import Limit, Offset, video_id
-from .providers import ChannelId, Discovery, PageSize, Provider, ProviderError, VideoPage
+from .providers import ChannelRef, Discovery, PageSize, Provider, ProviderError, VideoPage
 from .storage import Store
 
 InvestigationId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
@@ -135,14 +135,15 @@ class Investigations:
         queries: Queries,
         daily_budget: Budget = 10,
         page_size: PageSize = 10,
-        channel_id: ChannelId | None = None,
+        channel_id: ChannelRef | None = None,
         published_after: AwareDatetime | None = None,
         published_before: AwareDatetime | None = None,
     ) -> Investigation:
+        resolved_channel = self.provider.resolve_channel(channel_id) if channel_id else None
         filters = [
             Discovery(
                 query=q,
-                channel_id=channel_id,
+                channel_id=resolved_channel,
                 limit=page_size,
                 published_after=published_after,
                 published_before=published_before,

@@ -372,3 +372,28 @@ def test_raw_youtube_clipboard_glued_cues_chapters_and_unparsed_rejection(app, t
     unrecognized = "Unknown custom header\n0:01foo\n0:02bar\n0:03baz\n"
     with pytest.raises(ValueError, match="timestamped lines"):
         parse_document(unrecognized.encode(), "txt", duration=100)
+
+
+def test_glued_cue_singular_units_and_spaceless_lang_tags():
+    from youtube_investigator.parsers import parse_document
+
+    sample = (
+        "Search transcript\n\n"
+        "0:011 secondstill lowercase\n"
+        "1:001 minuteStarting right now\n"
+        "3:013 minutes, 1 secondSpain, Elbis. So uh...\n"
+        "4:004 minutes[lang:fr]De la politique\n"
+        "4:054 minutes, 5 seconds[lang:fr][muzyka]\n"
+        "1:00:001 hourSomething at one hour\n"
+    )
+    rows, _ = parse_document(sample.encode(), "txt", duration=3700)
+    assert [(r.start, r.text, r.language) for r in rows] == [
+        (1.0, "still lowercase", None),
+        (60.0, "Starting right now", None),
+        (181.0, "Spain, Elbis. So uh...", None),
+        (240.0, "[lang:fr]De la politique", "fr"),
+        (245.0, "[lang:fr][muzyka]", "fr"),
+        (3600.0, "Something at one hour", None),
+    ]
+    with pytest.raises(ValueError, match=r"Invalid \[lang:\.\.\.\] tag"):
+        parse_document(b"0:00 [lang:bad_123]Oops\n0:05 Ok\n", "txt")

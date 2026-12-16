@@ -1,5 +1,6 @@
 """Source inventory and retention. Never return expired provenance or transcript text."""
 
+import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -8,7 +9,7 @@ from typing import TYPE_CHECKING, Annotated
 
 from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, field_validator
 
-from .evidence import Chapters, Language, Limit, Offset, Provenance, SourceId, video_id
+from .evidence import Chapters, Language, Languages, Limit, Offset, Provenance, SourceId, video_id
 from .search import language_condition
 
 if TYPE_CHECKING:
@@ -221,6 +222,28 @@ class Sources:
         if not found:
             raise SourceUnavailable("Source unavailable or expired")
         return found[0]
+
+    def set_languages(self, source_id: SourceId, languages: Languages) -> Source:
+        """Set or update multi-language tags on an active source without changing its ID or citations."""
+        sid = TypeAdapter(SourceId).validate_python(source_id)
+        validated = TypeAdapter(Languages).validate_python(languages)
+        deduped = list(dict.fromkeys(tag for tag in validated))
+        seen = set()
+        normalized = []
+        for tag in deduped:
+            key = tag.lower()
+            if key not in seen:
+                seen.add(key)
+                normalized.append(tag)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            stamp = now().isoformat(timespec="microseconds")
+            if not db.execute(
+                "SELECT 1 FROM sources s WHERE s.id=? AND " + ACTIVE, (sid, stamp)
+            ).fetchone():
+                raise SourceUnavailable("Source unavailable or expired")
+            db.execute("UPDATE sources SET languages=? WHERE id=?", (json.dumps(normalized), sid))
+        return self.inspect(sid)
 
     def is_enriched(self, source_id: SourceId) -> bool:
         with closing(self.store.connect()) as db:

@@ -21,7 +21,7 @@ yt-investigator ingest abcdefghijk example.json \
 
 - Supply `--channel`, `--title`, and `--published-at` (or the matching MCP parameters) on local imports to store metadata with **no automatic expiry**.
 - Set `enrich=true` (`--enrich`) to fetch `channel`, `title`, and `published_at` from the configured provider. By default, enriched local imports carry a 25-day refresh reminder and 30-day expiry; pass `no_expiry=true` (`--no-expiry`) on local imports to opt out (live `youtube_captions` always enforce the 30-day API deadline).
-- For mixed-language recordings (for example French and Polish), pass `languages=["fr", "pl"]` (CLI `--languages fr,pl`) so searches filtered by either `language="fr"` or `language="pl"` match the source.
+- For mixed-language recordings (for example French and Polish), pass `languages=["fr", "pl"]` (CLI `--languages fr,pl`) so searches filtered by either `language="fr"` or `language="pl"` match the source. For already-indexed sources (e.g. imported before v0.12 with `language="fr-pl"`), call `set_source_languages` (MCP) or `yt-investigator set-languages SOURCE_ID fr pl` to attach multi-language tags without changing `source_id` or citations.
 
 ### Bulk local intake
 

@@ -12,7 +12,7 @@ from . import sources as source_store
 from .evidence import Origin
 from .ingestion import Investigator
 from .investigations import Budget, InvestigationId, Queries
-from .providers import ChannelId, Discovery, PageSize, ProviderError, TrackId
+from .providers import ChannelRef, Discovery, PageSize, ProviderError, TrackId
 from .results import ResultRequest, research_results
 from .search import search_clause
 from .storage import Store
@@ -30,7 +30,7 @@ class RunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     search: ResultRequest | None = None
     discovery: Queries | None = None
-    channel_id: ChannelId | None = None
+    channel_id: ChannelRef | None = None
     published_after: AwareDatetime | None = None
     published_before: AwareDatetime | None = None
     daily_budget: Budget = 10
@@ -68,7 +68,9 @@ class RunRequest(BaseModel):
         if self.discovery:
             Discovery(
                 query=self.discovery[0],
-                channel_id=self.channel_id,
+                channel_id=self.channel_id
+                if (self.channel_id and self.channel_id.startswith("UC"))
+                else None,
                 published_before=self.published_before,
                 published_after=self.published_after,
             )

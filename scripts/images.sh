@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 for profile in 0 1; do
-    image="youtube-investigator:v012-$profile"
+    image="youtube-investigator:v013-$profile"
     docker build --build-arg WITH_MEDIA="$profile" -t "$image" .
     docker run --rm --network none -e YOUTUBE_PROVIDER=fixture "$image" sh -ec '
         test "$(id -u)" = 10001

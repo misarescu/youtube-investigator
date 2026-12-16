@@ -152,14 +152,29 @@ def test_local_metadata_without_enrich_has_no_expiry_and_groups_by_channel(live)
         app.refresh_source(receipt.source_id)
     with pytest.raises(ValueError, match="not both"):
         app.ingest(V, "local copy", segments=[CUE], channel="Two Minute Papers", enrich=True)
-    # Local enrich with explicit no_expiry=True fetches metadata without 30-day expiry.
+    # Local enrich with explicit no_expiry=True fetches metadata without 30-day expiry,
+    # while keeping enriched=1 so provenance and refresh_source stay accurate.
     no_exp = app.ingest(V, "local enrich opt-out", segments=[CUE], enrich=True, no_expiry=True)
     assert no_exp.channel == "synthetic"
     assert no_exp.refresh_after is None and no_exp.expires_at is None
     assert app.sources.inspect(no_exp.source_id).expires_at is None
+    assert app.sources.is_enriched(no_exp.source_id) is True
+    refreshed = app.refresh_source(no_exp.source_id)
+    assert refreshed.duplicate and refreshed.expires_at is None
     # Live YouTube captions cannot opt out of API expiry.
     with pytest.raises(ValueError, match="no_expiry"):
         app.ingest(V, "live captions", track_id="en", no_expiry=True)
+    # Updating multi-language tags on an existing source preserves source_id and citations.
+    mixed = app.ingest(V, "pre-v012 mixed", segments=[CUE], language="fr-pl")
+    assert not app.store.search("archival", language="pl", source_id=mixed.source_id)
+    updated_src = app.sources.set_languages(mixed.source_id, ["fr", "pl", "FR"])
+    assert updated_src.source_id == mixed.source_id
+    assert updated_src.languages == ["fr", "pl"]
+    assert len(app.store.search("archival", language="pl", source_id=mixed.source_id)) == 1
+    assert len(app.store.search("archival", language="fr", source_id=mixed.source_id)) == 1
+    assert app.store.lookup(mixed.source_id + ":1")["text"] == CUE.text
+    with pytest.raises(sources.SourceUnavailable):
+        app.sources.set_languages("a" * 64, ["en"])
 
 
 def test_backup_restore_excludes_expired_before_cleanup(live, clock, tmp_path):
