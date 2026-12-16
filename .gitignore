@@ -1,0 +1,14 @@
+.venv/
+*.egg-info/
+build/
+dist/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.sqlite*
+*.db
+.env*
+!.env.example
+.DS_Store
+/imports/
+/models/

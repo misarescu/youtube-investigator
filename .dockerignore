@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!README.md
+!pyproject.toml
+!youtube_investigator/
+!youtube_investigator/**/*.py
+!youtube_investigator/providers/fixture.json
+youtube_investigator/**/__pycache__/

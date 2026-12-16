@@ -1,0 +1,204 @@
+import io
+import shutil
+import subprocess
+import wave
+from unittest.mock import Mock
+
+import pytest
+
+from youtube_investigator.config import Settings
+from youtube_investigator.evidence import Segment, video_id
+from youtube_investigator.ingestion import read_import
+from youtube_investigator.parsers import parse_transcript
+from youtube_investigator.transcription import decode
+
+V = "abcde_Fg-12"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        V,
+        f"https://www.youtube.com/watch?x=1&v={V}#t=3",
+        f"https://youtu.be/{V}?si=x",
+        f"https://m.youtube.com/shorts/{V}/",
+        f"https://youtube.com/live/{V}",
+        f"https://www.youtube.com/embed/{V}",
+    ],
+)
+def test_normalization(value):
+    assert video_id(value) == V
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        V + "x",
+        f"https://youtube.com.evil/watch?v={V}",
+        f"https://someone@youtube.com/watch?v={V}",
+        f"file://youtube.com/watch?v={V}",
+        f"https://youtu.be/{V}/extra",
+        f"https://youtube.com/watch?v={V}&v={V}",
+        f"https://youtube.com:8080/watch?v={V}",
+        f"//youtu.be/{V}",
+    ],
+)
+def test_reject_ambiguous_urls(value):
+    with pytest.raises(ValueError):
+        video_id(value)
+
+
+def test_subtitles_preserve_fraction_multiline_speaker():
+    srt = "\ufeff1\r\n01:02:03,450 --> 01:02:05,000\r\nBună\r\nlume\r\n"
+    cue = parse_transcript(srt.encode(), "srt")[0]
+    assert (cue.start, cue.end, cue.text) == (3723.45, 3725, "Bună\nlume")
+    vtt = b"WEBVTT\nKind: captions\n\nNOTE not speech\n\na1\n00:03.250 --> 00:04.500 align:start\n<v Jo>Hello</v>"
+    cue = parse_transcript(vtt, "vtt")[0]
+    assert (cue.start, cue.end, cue.speaker, cue.text) == (3.25, 4.5, "Jo", "<v Jo>Hello</v>")
+
+
+def test_json_and_plain_text():
+    cue = parse_transcript(
+        b'{"segments":[{"start":0,"end":2,"text":" x ","language":"ro","confidence":0.2}]}', "json"
+    )[0]
+    assert (cue.language, cue.confidence, cue.text) == ("ro", 0.2, " x ")
+    assert parse_transcript(b"untimed", "txt", duration=33)[0].end == 33
+
+
+@pytest.mark.parametrize(
+    ("fmt", "data"),
+    [
+        ("txt", b"unknown duration"),
+        ("json", b"[]"),
+        ("json", b"{}"),
+        ("json", b'[{"start":0,"end":NaN,"text":"x"}]'),
+        ("json", b'[{"start":0,"end":3,"text":"x","confidence":2}]'),
+        ("json", b"\xff"),
+        ("json", b"{"),
+        ("vtt", b"WEBVTT\n\n00:60.000 --> 01:12.000\nx"),
+        ("vtt", b"WEBVTT\n00:00.000 --> 00:01.000\nx"),
+        ("srt", b"1\n00:00:02,000 --> 00:00:01,000\nx"),
+        ("srt", b"1\n00:00:01,000 --> 00:00:02,000\nx\n\nbroken"),
+        ("srt", b"00:00:01,000 --> 00:00:02,000\nx\n00:00:02,000 --> 00:00:03,000\ny"),
+    ],
+)
+def test_bad_input_fails_whole_import(fmt, data):
+    with pytest.raises(ValueError):
+        parse_transcript(data, fmt)
+
+
+def test_confined_files_and_limits(tmp_path, app):
+    (tmp_path / "test.txt").write_text("fictional", encoding="utf-8")
+    (tmp_path / "alias.txt").symlink_to(tmp_path / "test.txt")
+    (tmp_path / "alias").symlink_to(tmp_path, target_is_directory=True)
+    for name in (
+        "../test.txt",
+        "alias.txt",
+        "alias/test.txt",
+        str(tmp_path / "test.txt"),
+        "http://test.txt",
+        "file:test.txt",
+    ):
+        with pytest.raises(ValueError):
+            app.ingest(V, "caller", file=name, duration=42)
+    with pytest.raises(ValueError, match="disabled"):
+        read_import(None, "test.txt", 100)
+    with pytest.raises(ValueError, match="size"):
+        read_import(tmp_path, "test.txt", 2)
+    result = app.ingest(V, "caller", file="test.txt", duration=42)
+    assert app.store.transcript(result.source_id)[0]["extraction_method"] == "txt"
+
+
+def test_media_provider_is_replaceable_and_atomic(tmp_path, app):
+    (tmp_path / "sample.mp4").write_bytes(b"fixture")
+    app.transcriber = Mock()
+    app.transcriber.transcribe.side_effect = ValueError("decoder failed")
+    with pytest.raises(ValueError, match="decoder failed"):
+        app.ingest(V, "demo", file="sample.mp4")
+    assert app.store.search("hello") == []
+    app.transcriber.transcribe.side_effect = None
+    app.transcriber.transcribe.return_value = ([Segment(start=0, end=2, text="hello")], "en")
+    app.ingest(V, "demo", file="sample.mp4")
+    assert app.transcriber.transcribe.call_args.args[1] is None
+    assert app.store.search("hello")[0]["language"] == "en"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg unavailable")
+def test_ffmpeg_bounds_and_playlist_rejection(tmp_path):
+    def decode_bytes(data, settings):
+        path = tmp_path / "test.wav"
+        path.write_bytes(data)
+        with path.open("rb") as stream:
+            return decode(stream, settings)
+
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        stream.writeframes(bytes(64000))
+    assert len(decode_bytes(audio.getvalue(), Settings())) == 64000
+    with pytest.raises(ValueError, match="MAX_MEDIA_SECONDS"):
+        decode_bytes(audio.getvalue(), Settings(max_media_seconds=1))
+    with pytest.raises(ValueError, match="decode"):
+        decode_bytes(
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://localhost/file\n", Settings()
+        )
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg unavailable")
+def test_decode_mp4_with_trailing_index(tmp_path):
+    path = tmp_path / "sample.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=480x270:rate=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=500:duration=2",
+            "-shortest",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            str(path),
+        ],
+        check=True,
+    )
+    data = path.read_bytes()
+    assert data.index(b"mdat") < data.index(b"moov")
+    with path.open("rb") as media:
+        assert len(decode(media, Settings())) >= 64000
+
+
+def test_transcriber_uses_complete_local_model_only(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from youtube_investigator import transcription
+    from youtube_investigator.transcription import Whisper
+
+    pytest.importorskip("numpy")
+    model = Mock()
+    model.return_value.transcribe.return_value = (
+        iter([SimpleNamespace(start=1, end=4, text="Salut")]),
+        SimpleNamespace(language="ro"),
+    )
+    loader = Mock(return_value=str(tmp_path))
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=model))
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", SimpleNamespace(download_model=loader))
+    monkeypatch.setattr(transcription, "decode", lambda *_: bytes(32000))
+    whisper = Whisper(Settings())
+    with pytest.raises(ValueError, match="local model"):
+        whisper.transcribe(io.BytesIO(), None)
+    model.assert_not_called()
+    loader.assert_called_once_with("tiny", local_files_only=True)
+    (tmp_path / "tokenizer.json").write_text("{}")
+    rows, lang = whisper.transcribe(io.BytesIO(), None)
+    assert rows[0].text == "Salut" and lang == "ro"
+    assert model.call_args.kwargs["local_files_only"] is True

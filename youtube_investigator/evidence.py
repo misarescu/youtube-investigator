@@ -1,0 +1,88 @@
+import re
+from typing import Annotated, Literal
+from urllib.parse import parse_qs, urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+ID = re.compile(r"[A-Za-z0-9_-]{11}")
+Language = Annotated[str, Field(pattern=r"^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$")]
+Origin = Annotated[str, Field(min_length=1, max_length=1024, pattern=r"\S")]
+SourceId = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+Limit = Annotated[int, Field(ge=1, le=100)]
+Offset = Annotated[int, Field(ge=0, le=10_000_000)]
+
+
+def video_id(value: str) -> str:
+    if ID.fullmatch(value):
+        return value
+    error = ValueError("Expected an 11-character YouTube ID or a supported YouTube URL")
+    if len(value) > 2048 or any(ord(c) <= 32 for c in value) or "\\" in value:
+        raise error
+    u = urlsplit(value)
+    if u.scheme not in ("https", "http") or u.netloc.lower() != u.hostname:
+        raise error
+    if u.hostname == "youtu.be":
+        candidate = u.path.removeprefix("/").removesuffix("/")
+    elif u.hostname in {"www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com"}:
+        if u.path == "/watch":
+            values = parse_qs(u.query, keep_blank_values=True, max_num_fields=50).get("v", [])
+            candidate = values[0] if len(values) == 1 else ""
+        else:
+            match = re.fullmatch(r"/(?:shorts|embed|live)/([^/]+)/?", u.path)
+            candidate = match[1] if match else ""
+    else:
+        raise error
+    if not ID.fullmatch(candidate):
+        raise error
+    return candidate
+
+
+def source_url(video: str) -> str:
+    return f"https://www.youtube.com/watch?v={video_id(video)}"
+
+
+class Segment(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
+    start: float = Field(ge=0, le=1e9, strict=True)
+    end: float = Field(gt=0, le=1e9, strict=True)
+    text: str = Field(min_length=1, max_length=20000)
+    speaker: str | None = Field(None, max_length=256)
+    confidence: float | None = Field(None, ge=0, le=1, strict=True)
+    language: Language | None = None
+
+    @model_validator(mode="after")
+    def check(self):
+        if self.end <= self.start or not self.text.strip() or "\x00" in self.text:
+            raise ValueError("Expected nonempty text and increasing timestamps in seconds")
+        return self
+
+
+class Provenance(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    origin: Origin
+    channel: str | None = Field(None, min_length=1, max_length=256)
+    published_at: str | None = Field(None, max_length=64)
+    language: Language | None = None
+    extraction_method: str = "import"
+    track_id: str | None = None
+    model: str | None = None
+
+
+class Receipt(BaseModel):
+    source_id: SourceId
+    segments: int
+    duplicate: bool
+
+
+class Evidence(Segment, Provenance):
+    evidence_id: str
+    source_id: SourceId
+    video: str
+    video_id: str
+    source_url: str
+    timestamp_url: str
+    added: str
+    extracted_at: str
+    verification_status: Literal["unverified"] = "unverified"
+    related_entities: list[str] = Field(default_factory=list)
+    related_claims: list[str] = Field(default_factory=list)

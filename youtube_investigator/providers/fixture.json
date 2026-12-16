@@ -1,0 +1,12 @@
+{
+  "id": "abcdefghijk",
+  "snippet": {
+    "title": "Fictional revenue hearing",
+    "channelTitle": "Synthetic Research Channel",
+    "channelId": "UC0000000000000000000000",
+    "publishedAt": "2025-01-15T12:00:00Z",
+    "description": "Synthetic fixture only. Never cite as real evidence."
+  },
+  "comment": "Fictional comment about the forecast.",
+  "captions": "WEBVTT\n\n00:12.000 --> 00:18.000\nRevenue doubled in the fictional example.\n\n00:18.000 --> 00:24.000\nThe forecast remains uncertain.\n"
+}
