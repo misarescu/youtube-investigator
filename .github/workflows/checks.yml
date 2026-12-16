@@ -47,4 +47,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sh scripts/images.sh
+      # Some hosted runner images ship Docker Hub credentials that the registry
+      # rejects (401 "incorrect username or password"), which fails the public
+      # base-image pulls. Use an empty Docker config so pulls are anonymous.
+      - name: Build and smoke-test images
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-config
+        run: |
+          if [ -f "$HOME/.docker/config.json" ]; then
+            echo "Ignoring runner Docker config: $(jq -c '{auths: ((.auths // {}) | keys), credsStore, credHelpers: ((.credHelpers // {}) | keys)}' "$HOME/.docker/config.json" || echo unreadable)"
+          fi
+          mkdir -p "$DOCKER_CONFIG"
+          if [ -d "$HOME/.docker/cli-plugins" ]; then
+            ln -s "$HOME/.docker/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
+          fi
+          docker buildx version
+          sh scripts/images.sh
