@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -13,7 +14,9 @@ class Fixture:
     def __init__(self):
         self.data = json.loads(Path(__file__).with_name("fixture.json").read_text(encoding="utf-8"))
 
-    def search(self, filters: Discovery) -> VideoPage:
+    def search(self, filters: Discovery, *, reserve: Callable[[], None] | None = None) -> VideoPage:
+        if reserve:
+            reserve()  # Simulate one search call in the isolated fixture budget.
         s = self.data["snippet"]
         published = datetime.fromisoformat(s["publishedAt"])
         text = " ".join(s.values()).casefold()
@@ -27,7 +30,7 @@ class Fixture:
             return VideoPage(videos=[])
         return video_page({"items": [{"id": {"videoId": self.data["id"]}, "snippet": s}]})
 
-    def metadata(self, video: str) -> dict:
+    def metadata(self, video: str, *, fresh: bool = False) -> dict:
         if video_id(video) != self.data["id"]:
             raise ProviderError("Unknown fixture video", 404)
         return {"id": self.data["id"], "snippet": self.data["snippet"]}

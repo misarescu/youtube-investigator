@@ -15,6 +15,22 @@ from youtube_investigator.transcription import decode
 V = "abcde_Fg-12"
 
 
+def supports_fd() -> bool:
+    if not shutil.which("ffmpeg"):
+        return False
+    protocols = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-protocols"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    return "fd" in protocols.stdout.split()
+
+
+requires_ffmpeg = pytest.mark.skipif(not supports_fd(), reason="FFmpeg with fd unavailable")
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -124,7 +140,7 @@ def test_media_provider_is_replaceable_and_atomic(tmp_path, app):
     assert app.store.search("hello")[0]["language"] == "en"
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg unavailable")
+@requires_ffmpeg
 def test_ffmpeg_bounds_and_playlist_rejection(tmp_path):
     def decode_bytes(data, settings):
         path = tmp_path / "test.wav"
@@ -145,7 +161,7 @@ def test_ffmpeg_bounds_and_playlist_rejection(tmp_path):
         )
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg unavailable")
+@requires_ffmpeg
 def test_decode_mp4_with_trailing_index(tmp_path):
     path = tmp_path / "sample.mp4"
     subprocess.run(

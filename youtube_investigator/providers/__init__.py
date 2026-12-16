@@ -1,4 +1,5 @@
-from typing import Annotated, Protocol
+from collections.abc import Callable
+from typing import Annotated, Protocol, runtime_checkable
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -50,8 +51,8 @@ class Video(BaseModel):
 
 
 class VideoPage(BaseModel):
-    videos: list[Video]
-    next_page_token: str | None = None
+    videos: list[Video] = Field(max_length=50)
+    next_page_token: PageToken | None = None
 
 
 class CommentPage(BaseModel):
@@ -65,9 +66,19 @@ class Track(BaseModel):
     name: str
 
 
+@runtime_checkable
+class CachedProvider(Protocol):
+    cache_epoch: Callable[[], int]
+
+    def clear_cache(self) -> None: ...
+
+
 class Provider(Protocol):
-    def search(self, filters: Discovery) -> VideoPage: ...
-    def metadata(self, video: str) -> dict: ...
+    def search(self, filters: Discovery, *, reserve: Callable[[], None] | None = None) -> VideoPage:
+        """Call reserve once immediately before an uncached search request."""
+        ...
+
+    def metadata(self, video: str, *, fresh: bool = False) -> dict: ...
     def comments(self, video: str, limit: int, page_token: str | None) -> CommentPage: ...
     def tracks(self, video: str) -> list[Track]: ...
     def captions(self, video: str, track_id: str) -> tuple[bytes, str]: ...

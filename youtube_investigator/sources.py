@@ -1,0 +1,149 @@
+"""Source inventory and retention. Never return expired provenance or transcript text."""
+
+from collections.abc import Callable
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Annotated
+
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter
+
+from .evidence import Limit, Offset, Provenance, SourceId, video_id
+
+if TYPE_CHECKING:
+    from .storage import Store
+
+Method = Annotated[str, Field(min_length=1, max_length=64)]
+ACTIVE = "(s.expires_at IS NULL OR s.expires_at>?)"
+
+
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
+def deadlines(meta: Provenance, stamp: datetime) -> tuple[str | None, ...]:
+    if meta.extraction_method == "youtube_captions" or (
+        meta.channel is not None and meta.extraction_method != "fixture"
+    ):
+        return tuple(
+            (stamp + timedelta(days=n)).isoformat(timespec="microseconds") for n in (0, 25, 30)
+        )
+    return None, None, None
+
+
+class Source(Provenance):
+    source_id: SourceId
+    video_id: str
+    added: str
+    segments: int
+    refreshed_at: str | None
+    refresh_after: str | None
+    expires_at: str | None
+
+
+class Removal(BaseModel):
+    dry_run: bool
+    source_ids: list[SourceId]
+
+
+class Sources:
+    def __init__(self, store: "Store", invalidate: Callable[[], None] | None = None):
+        self.store = store
+        self.invalidate = invalidate
+
+    def list_sources(
+        self,
+        video: str | None = None,
+        source_id: SourceId | None = None,
+        extraction_method: Method | None = None,
+        added_after: AwareDatetime | None = None,
+        added_before: AwareDatetime | None = None,
+        limit: Limit = 20,
+        offset: Offset = 0,
+    ) -> list[Source]:
+        conditions = [ACTIVE]
+        params = [now().isoformat(timespec="microseconds")]
+        for clause, value in (
+            ("s.video=?", video_id(video) if video is not None else None),
+            (
+                "s.id=?",
+                TypeAdapter(SourceId).validate_python(source_id) if source_id is not None else None,
+            ),
+            (
+                "s.extraction_method=?",
+                TypeAdapter(Method).validate_python(extraction_method)
+                if extraction_method is not None
+                else None,
+            ),
+        ):
+            if value is not None:
+                conditions.append(clause)
+                params.append(value)
+        dates = TypeAdapter(AwareDatetime | None)
+        start, end = dates.validate_python(added_after), dates.validate_python(added_before)
+        if start and end and start >= end:
+            raise ValueError("added_after must precede added_before")
+        for clause, date in (
+            ("julianday(s.added)>=julianday(?)", start),
+            ("julianday(s.added)<julianday(?)", end),
+        ):
+            if date:
+                conditions.append(clause)
+                params.append(date.astimezone(UTC).isoformat())
+        sql = (
+            """SELECT s.id source_id,s.video video_id,s.added,s.origin,s.language,s.channel,
+            s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,
+            s.refreshed_at,s.refresh_after,s.expires_at,
+            (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments
+            FROM sources s WHERE """
+            + " AND ".join(conditions)
+            + " ORDER BY s.added DESC,s.id LIMIT ? OFFSET ?"
+        )
+        with closing(self.store.connect()) as db:
+            return [
+                Source.model_validate(dict(row))
+                for row in db.execute(
+                    sql,
+                    [
+                        *params,
+                        TypeAdapter(Limit).validate_python(limit),
+                        TypeAdapter(Offset).validate_python(offset),
+                    ],
+                )
+            ]
+
+    def inspect(self, source_id: SourceId) -> Source:
+        found = self.list_sources(source_id=source_id)
+        if not found:
+            raise ValueError("Source unavailable or expired")
+        return found[0]
+
+    def delete(self, source_id: SourceId, confirm: bool = False) -> Removal:
+        if confirm is not True:
+            raise ValueError("Confirm permanent deletion of this exact source ID")
+        return self._remove(TypeAdapter(SourceId).validate_python(source_id), False, 1)
+
+    def expire(self, dry_run: bool = True, limit: Limit = 100) -> Removal:
+        return self._remove(None, dry_run is not False, TypeAdapter(Limit).validate_python(limit))
+
+    def _remove(self, source_id: str | None, dry_run: bool, limit: int) -> Removal:
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if source_id:
+                rows = db.execute("SELECT id FROM sources WHERE id=?", (source_id,))
+            else:
+                rows = db.execute(
+                    "SELECT id FROM sources WHERE expires_at<=? ORDER BY expires_at,id LIMIT ?",
+                    (now().isoformat(timespec="microseconds"), limit),
+                )
+            ids = [row[0] for row in rows]
+            if source_id and not ids:
+                raise ValueError("Source unavailable")
+            if ids and not dry_run:
+                keys = [(sid,) for sid in ids]
+                db.executemany("DELETE FROM passages WHERE source_id=?", keys)
+                db.executemany("DELETE FROM sources WHERE id=?", keys)
+                db.execute("INSERT INTO transcript_fts(transcript_fts) VALUES('optimize')")
+                db.execute("UPDATE cache_epoch SET generation=generation+1")
+        if ids and not dry_run and self.invalidate:
+            self.invalidate()
+        return Removal(dry_run=dry_run, source_ids=ids)

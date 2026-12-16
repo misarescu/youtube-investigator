@@ -18,9 +18,13 @@ class Settings(BaseSettings):
     max_transcript_bytes: int = Field(8_388_608, ge=1, le=64 * 1024**2)
     max_media_bytes: int = Field(256 * 1024**2, ge=1, le=2 * 1024**3)
     max_media_seconds: int = Field(3600, ge=1, le=14400)
+    worker_concurrency: int = Field(1, ge=1, le=8)
+    job_timeout: int = Field(1800, ge=1, le=86400)
+    job_memory_mb: int = Field(4096, ge=128, le=131072)
     decode_timeout: int = Field(120, ge=1, le=600)
     youtube_requests_per_minute: int = Field(30, ge=1, le=600)
     youtube_cache_seconds: int = Field(300, ge=0, le=3600)
+    discovery_daily_budget: int = Field(100, ge=1, le=1_000_000)
 
 
 def configure_logging() -> None:

@@ -3,21 +3,26 @@ import json
 import logging
 import math
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import TypeAdapter
 
+from . import sources
 from .config import Settings
 from .evidence import Evidence, Provenance, Receipt, Segment, SourceId, source_url, video_id
 from .search import search_clause
 
 log = logging.getLogger(__name__)
-_SELECT = """SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,
+_SELECT = (
+    """SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,
     coalesce(p.language,s.language) language,s.video,s.origin,s.added,s.channel,s.published_at,
-    s.extraction_method,s.track_id,s.model FROM passages p JOIN sources s ON s.id=p.source_id """
+    s.extraction_method,s.track_id,s.model,s.model_revision FROM passages p JOIN sources s ON s.id=p.source_id AND """
+    + sources.ACTIVE
+    + " "
+)
 _SOURCE_COLUMNS = {
     "channel": "TEXT",
     "published_at": "TEXT",
@@ -37,12 +42,56 @@ def migrate(db: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version == 1:
-        if not {"sources", "passages", "transcript_fts"} <= tables:
+    if version in (1, 2, 3):
+        expected = {"sources", "passages", "transcript_fts"}
+        if version >= 2:
+            expected.update(
+                {
+                    "investigations",
+                    "discovery_queries",
+                    "discovery_matches",
+                    "discovery_tokens",
+                    "discovery_quota",
+                }
+            )
+        if version >= 3:
+            expected.update({"cache_epoch", "media_jobs"})
+        if not expected <= tables:
             raise RuntimeError("Not a YouTube Investigator database")
-        return
-    if version != 0:
+    elif version == 0:
+        _create_index(db, tables)
+    else:
         raise RuntimeError("Unsupported evidence database schema")
+    if version < 2:
+        _create_investigations(db)
+    if version < 3:
+        _create_lifecycle(db)
+
+
+def _create_lifecycle(db: sqlite3.Connection) -> None:
+    for name in ("model_revision", "refreshed_at", "refresh_after", "expires_at"):
+        db.execute(f"ALTER TABLE sources ADD COLUMN {name} TEXT")
+    # Old enriched imports have no provider marker. Apply the conservative API deadline.
+    db.execute("""UPDATE sources SET refreshed_at=added,
+        refresh_after=coalesce(strftime('%Y-%m-%dT%H:%M:%f000+00:00',added,'+25 days'),''),
+        expires_at=coalesce(strftime('%Y-%m-%dT%H:%M:%f000+00:00',added,'+30 days'),'')
+        WHERE extraction_method='youtube_captions' OR
+        (channel IS NOT NULL AND extraction_method<>'fixture')""")
+    db.execute("CREATE INDEX sources_expiry ON sources(expires_at)")
+    db.execute("CREATE TABLE cache_epoch(generation INTEGER NOT NULL)")
+    db.execute("INSERT INTO cache_epoch VALUES(0)")
+    db.execute("""CREATE TRIGGER unindex_passage AFTER DELETE ON passages BEGIN
+        INSERT INTO transcript_fts(transcript_fts,rowid,text) VALUES ('delete',old.id,old.text); END""")
+    db.execute("""CREATE TABLE media_jobs(
+        id TEXT PRIMARY KEY, video TEXT NOT NULL, file TEXT, identity TEXT, origin TEXT,
+        language TEXT, model_revision TEXT, state TEXT NOT NULL, error TEXT,
+        created REAL NOT NULL, lease TEXT, lease_until REAL, deadline REAL,
+        source_id TEXT REFERENCES sources(id) ON DELETE SET NULL)""")
+    db.execute("CREATE INDEX job_queue ON media_jobs(state,created)")
+    db.execute("PRAGMA user_version=3")
+
+
+def _create_index(db: sqlite3.Connection, tables: set[str]) -> None:
     if tables:
         # Never repurpose an unrelated database or drop a similarly named application table.
         columns = [row[1] for row in db.execute("PRAGMA table_info(sources)")]
@@ -78,6 +127,30 @@ def migrate(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=1")
 
 
+def _create_investigations(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE investigations (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, created INTEGER NOT NULL,
+        budget INTEGER NOT NULL, day TEXT NOT NULL, spent INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'ready', lease TEXT, lease_until INTEGER)""")
+    db.execute("CREATE INDEX investigations_created ON investigations(created)")
+    db.execute("""CREATE TABLE discovery_queries (
+        investigation TEXT NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL, filters TEXT NOT NULL, token TEXT,
+        pages INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(investigation,position))""")
+    db.execute("""CREATE TABLE discovery_tokens (
+        investigation TEXT NOT NULL, position INTEGER NOT NULL, digest BLOB NOT NULL,
+        PRIMARY KEY(investigation,position,digest),
+        FOREIGN KEY(investigation,position) REFERENCES discovery_queries ON DELETE CASCADE)""")
+    db.execute("""CREATE TABLE discovery_matches (
+        investigation TEXT NOT NULL, video TEXT NOT NULL, position INTEGER NOT NULL,
+        PRIMARY KEY(investigation,video,position),
+        FOREIGN KEY(investigation,position) REFERENCES discovery_queries ON DELETE CASCADE)""")
+    db.execute("""CREATE TABLE discovery_quota (
+        provider TEXT PRIMARY KEY, day TEXT NOT NULL, budget INTEGER NOT NULL,
+        spent INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("PRAGMA user_version=2")
+
+
 def version_id(video: str, provenance: Provenance, rows: list[Segment]) -> str:
     # Preserve the v0.1 digest for an unannotated, caller-supplied transcript.
     payload: list[Any] = [video, provenance.origin, [(s.start, s.end, s.text) for s in rows]]
@@ -98,14 +171,27 @@ class Store:
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA secure_delete=ON")
         return db
+
+    def cache_epoch(self) -> int:
+        with closing(self.connect()) as db:
+            return db.execute("SELECT generation FROM cache_epoch").fetchone()[0]
 
     def ingest(self, video: str, segments: list[dict], origin: str) -> dict:
         return self.save(
             video, [Segment.model_validate(s) for s in segments], Provenance(origin=origin)
         ).model_dump()
 
-    def save(self, video: str, rows: list[Segment], provenance: Provenance) -> Receipt:
+    def save(
+        self,
+        video: str,
+        rows: list[Segment],
+        provenance: Provenance,
+        *,
+        refreshing: str | None = None,
+        on_save: Callable[[sqlite3.Connection, str], None] | None = None,
+    ) -> Receipt:
         v = video_id(video)
         if not 1 <= len(rows) <= self.settings.max_segments:
             raise ValueError(f"Expected 1–{self.settings.max_segments} segments")
@@ -127,15 +213,28 @@ class Store:
         )
         sid = version_id(v, provenance, rows)
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            stamp = sources.now()
+            if (
+                refreshing
+                and not db.execute(
+                    "SELECT 1 FROM sources s WHERE s.id=? AND " + sources.ACTIVE,
+                    (refreshing, stamp.isoformat(timespec="microseconds")),
+                ).fetchone()
+            ):
+                raise ValueError("Source unavailable or expired during refresh")
             cur = db.execute(
                 """INSERT INTO sources(id,video,origin,added,channel,published_at,language,
-                extraction_method,track_id,model) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                extraction_method,track_id,model,model_revision,refreshed_at,refresh_after,expires_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
                 (
                     sid,
                     v,
                     provenance.origin,
-                    datetime.now(UTC).isoformat(),
+                    stamp.isoformat(),
                     *(getattr(provenance, k) for k in _SOURCE_COLUMNS),
+                    provenance.model_revision,
+                    *sources.deadlines(provenance, stamp),
                 ),
             )
             duplicate = cur.rowcount == 0
@@ -148,6 +247,13 @@ class Store:
                         for i, s in enumerate(rows, 1)
                     ),
                 )
+            else:
+                db.execute(
+                    "UPDATE sources SET refreshed_at=?,refresh_after=?,expires_at=? WHERE id=?",
+                    (*sources.deadlines(provenance, stamp), sid),
+                )
+            if on_save:
+                on_save(db, sid)
         log.info("source=%s segments=%d duplicate=%s", sid, len(rows), duplicate)
         return Receipt(source_id=sid, segments=len(rows), duplicate=duplicate)
 
@@ -172,7 +278,8 @@ class Store:
             return [
                 self.evidence(row)
                 for row in db.execute(
-                    _SELECT + clause + " LIMIT ? OFFSET ?", [*params, limit, offset]
+                    _SELECT + clause + " LIMIT ? OFFSET ?",
+                    [sources.now().isoformat(timespec="microseconds"), *params, limit, offset],
                 )
             ]
 

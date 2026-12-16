@@ -58,7 +58,7 @@ class Segment(BaseModel):
 
 
 class Provenance(BaseModel):
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, validate_assignment=True)
     origin: Origin
     channel: str | None = Field(None, min_length=1, max_length=256)
     published_at: str | None = Field(None, max_length=64)
@@ -66,6 +66,7 @@ class Provenance(BaseModel):
     extraction_method: str = "import"
     track_id: str | None = None
     model: str | None = None
+    model_revision: str | None = None
 
 
 class Receipt(BaseModel):

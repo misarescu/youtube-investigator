@@ -1,9 +1,12 @@
 import json
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -26,6 +29,18 @@ from . import (
 log = logging.getLogger(__name__)
 BASE = "https://www.googleapis.com/youtube/v3/"
 INVALID = "YouTube returned malformed data"
+
+
+def retry_seconds(value: str) -> int:
+    if value.isascii() and value.isdigit() and len(value) <= 9:
+        return max(1, int(value))
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return max(1, math.ceil(when.timestamp() - time.time()))
+    except (ValueError, OverflowError, TypeError, OSError):
+        return 60
 
 
 def parameters(filters: Discovery) -> dict:
@@ -74,9 +89,18 @@ class YouTube:
         self.lock = threading.Lock()
         self.requests: deque[float] = deque()
         self.cooldown = 0.0
+        self.cache_epoch: Callable[[], int] = lambda: 0
+        self.generation = 0
         self.cache: OrderedDict[tuple, tuple[float, bytes]] = OrderedDict()
 
-    def _reserve(self, key: tuple, cacheable: bool) -> bytes | None:
+    def clear_cache(self) -> None:
+        with self.lock:
+            self.cache.clear()
+            self.generation = -1
+
+    def _reserve(
+        self, key: tuple, cacheable: bool, reserve: Callable[[], None] | None
+    ) -> bytes | None:
         with self.lock:
             now = time.monotonic()
             if cacheable and key in self.cache:
@@ -91,32 +115,35 @@ class YouTube:
                 wait = max(wait, self.requests[0] + 60 - now)
             if wait > 0:
                 raise ProviderError(f"Rate limited. Retry in {int(wait) + 1}s", 429, int(wait) + 1)
+            if reserve:
+                reserve()
             self.requests.append(now)
         return None
 
     def _failure(self, response: httpx.Response, data: bytes) -> ProviderError:
         status = response.status_code
         log.warning("YouTube request failed HTTP %d", status)
-        if status == 429 or (
-            status == 403
-            and any(
-                reason in data
-                for reason in (
-                    b"quotaExceeded",
-                    b"rateLimitExceeded",
-                    b"dailyLimitExceeded",
-                    b"userRateLimitExceeded",
+        if (
+            status == 429
+            or (status == 503 and "Retry-After" in response.headers)
+            or (
+                status == 403
+                and any(
+                    reason in data
+                    for reason in (
+                        b"quotaExceeded",
+                        b"rateLimitExceeded",
+                        b"dailyLimitExceeded",
+                        b"userRateLimitExceeded",
+                    )
                 )
             )
         ):
-            value = response.headers.get("Retry-After", "")
-            seconds = (
-                min(86400, max(1, int(value)))
-                if value.isascii() and value.isdigit() and len(value) <= 9
-                else 60
-            )
+            seconds = retry_seconds(response.headers.get("Retry-After", ""))
             with self.lock:
                 self.cooldown = max(self.cooldown, time.monotonic() + seconds)
+            if status == 503:
+                return ProviderError("YouTube temporarily unavailable", 502, seconds)
             return ProviderError(
                 f"YouTube rate or quota limit reached. Retry in {seconds}s or after quota reset",
                 429,
@@ -132,7 +159,15 @@ class YouTube:
             return ProviderError("YouTube rejected the request. Check filters and page token", 400)
         return ProviderError(f"YouTube request failed (HTTP {status})")
 
-    def _request(self, resource: str, params: dict, *, oauth: bool = False) -> bytes:
+    def _request(
+        self,
+        resource: str,
+        params: dict,
+        *,
+        oauth: bool = False,
+        reserve: Callable[[], None] | None = None,
+        fresh: bool = False,
+    ) -> bytes:
         secret = self.settings.youtube_oauth_token if oauth else self.settings.youtube_api_key
         if not secret:
             raise ProviderError(
@@ -142,7 +177,7 @@ class YouTube:
                 503,
             )
         key = (resource, tuple(sorted(params.items())))
-        cached = self._reserve(key, not oauth)
+        cached = self._reserve(key, not oauth and not fresh, reserve)
         if cached is not None:
             return cached
         headers = (
@@ -170,10 +205,24 @@ class YouTube:
             raise ProviderError("YouTube network request failed") from None
         return data
 
-    def api(self, resource: str, **params: Any) -> dict:
+    def api(
+        self,
+        resource: str,
+        *,
+        reserve: Callable[[], None] | None = None,
+        fresh: bool = False,
+        **params: Any,
+    ) -> dict:
         if resource not in {"search", "videos", "commentThreads", "captions"}:
             raise ValueError("Unsupported YouTube resource")
-        data = self._request(resource, params, oauth=resource == "captions")
+        epoch = self.cache_epoch()
+        with self.lock:
+            if self.generation != epoch:
+                self.cache.clear()
+                self.generation = epoch
+        data = self._request(
+            resource, params, oauth=resource == "captions", reserve=reserve, fresh=fresh
+        )
         try:
             result = json.loads(data)
             if not isinstance(result, dict) or not isinstance(result.get("items"), list):
@@ -182,20 +231,26 @@ class YouTube:
             raise ProviderError(INVALID) from None
         if resource != "captions" and self.settings.youtube_cache_seconds:
             with self.lock:
-                self.cache[(resource, tuple(sorted(params.items())))] = (
-                    time.monotonic() + self.settings.youtube_cache_seconds,
-                    data,
+                key = (resource, tuple(sorted(params.items())))
+                if self.generation != epoch:
+                    return result
+                if fresh:
+                    self.cache.pop(key, None)
+                self.cache.setdefault(
+                    key, (time.monotonic() + self.settings.youtube_cache_seconds, data)
                 )
                 while len(self.cache) > 64:
                     self.cache.popitem(last=False)
         return result
 
-    def search(self, filters: Discovery) -> VideoPage:
-        return video_page(self.api("search", **parameters(filters)))
+    def search(self, filters: Discovery, *, reserve: Callable[[], None] | None = None) -> VideoPage:
+        return video_page(self.api("search", reserve=reserve, **parameters(filters)))
 
-    def metadata(self, video: str) -> dict:
+    def metadata(self, video: str, *, fresh: bool = False) -> dict:
         v = video_id(video)
-        items = self.api("videos", part="snippet,contentDetails,statistics", id=v)["items"]
+        items = self.api("videos", fresh=fresh, part="snippet,contentDetails,statistics", id=v)[
+            "items"
+        ]
         if not items:
             raise ProviderError("Video unavailable or private", 404)
         item = items[0]

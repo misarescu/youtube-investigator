@@ -171,3 +171,76 @@ def test_api_validation_and_read_only_evidence(app):
         assert client.get(
             "/context", params={"source_id": receipt.source_id, "start": 11, "end": 13}
         ).json() == [hit]
+
+
+def test_permissioned_caption_smoke_over_mcp_with_synthetic_responses():
+    import asyncio
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from examples.caption_smoke import Target, verify
+    from youtube_investigator.mcp_server import create_server
+
+    calls = []
+
+    def handler(request):
+        endpoint = request.url.path.split("/")[-1]
+        calls.append(endpoint)
+        if endpoint == "search":
+            return httpx.Response(200, json={"items": [ITEM], "nextPageToken": "more"})
+        if endpoint == "videos":
+            return httpx.Response(200, json={"items": [{**ITEM, "id": V}]})
+        assert request.headers["Authorization"] == "Bearer synthetic"
+        if endpoint == "captions":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": lang, "snippet": {"videoId": V, "language": lang}}
+                        for lang in ("en", "ro")
+                    ]
+                },
+            )
+        assert endpoint == "ro"
+        return httpx.Response(200, content="WEBVTT\n\n00:03.750 --> 00:04.500\nBună ziua".encode())
+
+    app = Investigator(provider=provider(handler, youtube_oauth_token="synthetic"))
+    target = Target(
+        channel_id=CHANNEL, video_id=V, query="fictional", track_id="ro", language="ro", term="ziua"
+    )
+
+    async def workflow():
+        async with create_connected_server_and_client_session(create_server(app)) as session:
+            await verify(session, target, {"provider": "youtube"})
+
+    asyncio.run(workflow())
+    assert calls == ["search", "videos", "captions", "captions", "ro", "captions", "ro"]
+    (hit,) = app.store.search("ziua")
+    assert (hit["start"], hit["end"], hit["language"]) == (3.75, 4.5, "ro")
+
+
+@pytest.mark.parametrize("failure", ["missing", "denied", "timeout"])
+def test_failed_caption_import_leaves_no_evidence(failure):
+    def handler(request):
+        if request.url.path.endswith("/captions"):
+            track = {"id": "ro", "snippet": {"videoId": V, "language": "ro"}}
+            return httpx.Response(200, json={"items": [] if failure == "missing" else [track]})
+        if failure == "timeout":
+            raise httpx.ReadTimeout("private")
+        return httpx.Response(403, content=b"private")
+
+    app = Investigator(provider=provider(handler, youtube_oauth_token="synthetic"))
+    with pytest.raises(ProviderError) as error:
+        app.ingest(V, "synthetic", track_id="ro")
+    assert error.value.status == {"missing": 404, "denied": 403, "timeout": 502}[failure]
+    assert "private" not in str(error.value)
+    assert app.store.search("private") == []
+
+
+def test_disabled_comments():
+    yt = provider(
+        lambda _: httpx.Response(403, json={"error": {"errors": [{"reason": "commentsDisabled"}]}})
+    )
+    with pytest.raises(ProviderError, match="disabled comments") as error:
+        yt.comments(V)
+    assert error.value.status == 403

@@ -39,6 +39,9 @@ Use [examples/mcp.json](examples/mcp.json) with absolute paths and an existing d
 | MCP tools | Contract |
 | --- | --- |
 | search_videos, get_channel_videos | Keyword/topic or channel ID, optional RFC3339 publication bounds, limit 1–50 and page_token. Pass next_page_token back with the same filters. |
+| start_investigation | Save 1–20 distinct queries, optional channel and publication filters, page_size (1–50) and daily_budget. Returns an investigation_id before any API call. |
+| resume_investigation | Attempt one page for the saved ID. Check state, message and retry_after before calling again. |
+| investigation_status | Inspect per-query progress, daily counters and a page of merged video IDs with their matching queries. |
 | get_video_metadata, get_comments | YouTube ID or supported URL. Comments are paged top-level comments in plain text. |
 | list_caption_tracks | List track IDs using authorized OAuth access or the fixture. |
 | ingest_video | Provide video, origin and exactly one of file or track_id. Optionally request enrich, a media language or TXT duration. |
@@ -46,8 +49,36 @@ Use [examples/mcp.json](examples/mcp.json) with absolute paths and an existing d
 | search_transcripts, find_evidence | All words in one segment, ranked with BM25. Optional video, source_id, channel and language filters. |
 | get_transcript, get_context | Page one source version in time order. Context returns segments overlapping [start, end) in seconds. |
 | get_evidence | Resolve the exact evidence_id returned by search. |
+| list_sources, get_source | Inspect active versions and deadlines. Filter by video, source_id, extraction_method, added_after and added_before. |
+| refresh_source | Fetch the authorized caption track or enriched metadata again. Requires the original provider and permissions. |
+| delete_source, expire_sources | Delete one source_id with confirm=true, or preview a batch of expired IDs. Applying expiry requires dry_run=false. |
+| submit_job, job_status, list_jobs | Queue authorized local media with video, file, origin and optional language. Track a job_id or page by state. |
+| cancel_job, retry_job | Cancel queued or running work, or explicitly retry a failed job with the same input. |
 
-The v0.1 aliases discover and metadata remain available. Read MCP structuredContent directly for object results and its result field for lists. Use limit 1–100 and zero-based offset for local result pages. Advance by the number returned until a short page. Search accepts 1–30 words in up to 1,024 characters. It treats punctuation as separators and offers no raw FTS syntax. Search each discovery query separately, preserving each page token and merging by video_id. The [example client](examples/offline_mcp.py) demonstrates this.
+The v0.1 aliases discover and metadata remain available. Read MCP structuredContent directly for object results and its result field for lists. Use limit 1–100 and zero-based offset for local result pages. Advance by the number returned until a short page. Search accepts 1–30 words in up to 1,024 characters. It treats punctuation as separators and offers no raw FTS syntax. The [example client](examples/offline_mcp.py) demonstrates one-off searches with client-side merging.
+
+## Resume a discovery investigation
+
+Use the same database and provider across restarts. This offline example requires the system IANA time zone database. Run it in a fresh shell with the virtual environment active.
+
+```sh
+export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$PWD/discovery.sqlite3"
+plan=$(yt-investigator start-investigation revenue 'fictional hearing' --daily-budget 2)
+id=$(printf '%s' "$plan" | python -c 'import json,sys; print(json.load(sys.stdin)["investigation_id"])')
+yt-investigator resume-investigation "$id"
+yt-investigator resume-investigation "$id"
+yt-investigator investigation-status "$id" --limit 10 --offset 0
+```
+
+Expect one fictional video matching both queries. Each resume advances the pending query with the fewest completed pages, breaking ties in input order. While state is `ready`, resume explicitly for another page. Once `complete`, page through the results in video ID order. Results can move between pages during discovery. Use the resulting IDs with metadata and authorized ingestion tools separately.
+
+The [YouTube quota schedule](https://developers.google.com/youtube/v3/determine_quota_cost) assigns one search call per uncached page in a dedicated daily bucket. Each investigation defaults to 10 calls per Pacific day. Set DISCOVERY_DAILY_BUDGET for the shared cap across investigations in one database and provider (default 100). A lower cap takes effect immediately, increases wait until the next Pacific day. The fixture simulates charges separately. These counters exclude one-off discovery, other databases, metadata and captions. Allow for other users of the same Google project.
+
+- For `budget_exhausted`, wait until midnight Pacific time. For `cooldown`, respect retry_after in seconds and check upstream quota before retrying. Failed requests can consume quota.
+- For `running`, check status again. After an interrupted request, the two-minute lease must expire before another attempt. The original reservation remains charged.
+- For `invalid_page_token`, start a new investigation. For `provider_error` or `access_denied`, check credentials, filters and connectivity before resuming. No automatic retries occur.
+
+Saved investigations expire 30 days after creation. The next successful investigation operation removes expired plans, tokens and matches. An idle database needs operator cleanup. This expiry leaves independently imported evidence untouched. Protect queries, tokens, backups and database files as sensitive data.
 
 ## Authorized local imports
 
@@ -79,6 +110,38 @@ yt-investigator ingest VIDEO_ID recording.mp4 --origin 'Authorized original reco
 
 Omit --language to detect language. Use Whisper language codes such as en or ro. Accepted extensions include WAV, MP3, FLAC, OGG, AAC, MP4, M4A, MOV, WebM and MKV. FFmpeg reads only the first audio stream. Inference uses local CPU int8 and never uploads media. Timestamps are model estimates. Confidence is absent unless supplied by the source.
 
+### Background transcription
+
+Use Linux or macOS with the same dedicated IMPORT_ROOT, EVIDENCE_DB and pre-provisioned WHISPER_MODEL in the server and worker. Keep the input directory read-only and stable. Start the worker in a separate terminal with `yt-investigator worker` for continuous processing, or run one queued job as follows.
+
+```sh
+yt-investigator submit-job VIDEO_ID recording.mp4 --origin 'Authorized original recording' --language en
+yt-investigator worker --once
+yt-investigator jobs --state completed --limit 10
+yt-investigator job-status JOB_ID
+```
+
+Submission returns immediately. The worker claims jobs in order. A successful job returns a source ID, language and SHA-256 model revision. After deletion the job's source ID is null. Use `yt-investigator cancel-job JOB_ID` for queued or running work and `yt-investigator retry-job JOB_ID` after correcting a failure. Changed input files require a new submission. Cancellation is final. A lost worker lease becomes a visible failure on the next queue operation after 30 seconds. The synchronous ingest command remains available.
+
+WORKER_CONCURRENCY defaults to 1 (maximum 8). Configure all supervisors on a database consistently. JOB_TIMEOUT defaults to 1,800 seconds per job. JOB_MEMORY_MB defaults to 4,096 MiB. Linux limits address space per process and macOS samples process-group resident memory. Sampling can miss transient spikes. Use a container memory limit for a hard aggregate cap. The existing input, duration, decoder timeout, segment and transcript limits still apply. Jobs retain relative paths and origin while queued, running or retryable. The worker writes no intermediate media or transcript files.
+
+## Source inventory and retention
+
+```sh
+yt-investigator sources --video abcdefghijk --extraction-method fixture --added-after 2025-01-01T00:00:00Z
+yt-investigator source SOURCE_ID
+yt-investigator refresh-source SOURCE_ID
+yt-investigator expire-sources --limit 50
+```
+
+Inventory returns active versions in descending ingestion order. Date bounds are inclusive at the start and exclusive at the end. Use the full version hash as SOURCE_ID. Refresh checks the current authorized track or fetches fresh enrichment metadata. Unchanged input preserves the original ingestion date, source hash and citation IDs. A change creates a separate version. Old citations stay available until their own deadline or explicit deletion.
+
+- Live captions and enriched local imports have a refresh reminder at 25 days and expire at 30 days. Treat the reminder as an operational margin. The whole enriched version expires together. Retain an independent, unenriched import if your rights permit it.
+- Ordinary manual transcripts, local speech recognition without enrichment and built-in fixture tracks have no automatic deadline. Re-import the original local input to update its contents. Apply your own consent and retention rules.
+- Follow [YouTube Developer Policies III.E](https://developers.google.com/youtube/terms/developer-policies). Remove data sooner when consent or rights end. Act promptly on deletion requests and in-client revocation, within seven calendar days at most. Check account-level revocations separately. No background service checks consent or automatically charges for refresh.
+
+Expired data is hidden immediately. **Schedule physical cleanup** with `yt-investigator expire-sources --apply --limit 100` and repeat until the returned source_ids list is empty. Without --apply the command is a dry run. For early removal use `yt-investigator delete-source SOURCE_ID --confirm`. This permanently removes that version and its indexed passages. It does not erase original files, other versions, discovery records, exports, or backups. Review all affected versions and copies. Removed citations return an unavailable error. Restoring an older backup can reintroduce manually deleted data, so reconcile deletion requests and purge expired data in isolation before serving a restore.
+
 ## Live YouTube access
 
 Select a separate database. Enable YouTube Data API v3 and inject a restricted YOUTUBE_API_KEY into the process environment through your secret manager. For authorized caption access, supply a current YOUTUBE_OAUTH_TOKEN with the required scope and permission to edit the video's captions. Token refresh is external. An API key alone cannot download captions.
@@ -92,6 +155,25 @@ yt-investigator ingest VIDEO_ID --track-id TRACK_ID --origin 'Authorized channel
 ```
 
 Enrichment explicitly requests provider metadata and saves channel and publication date. Without it these fields stay null and local imports need no credentials. Unavailable, private, disabled and quota-limited resources return errors. There is no scraping or fallback to unofficial captions. Review [YouTube policies](https://developers.google.com/youtube/terms/developer-policies), [quota](https://developers.google.com/youtube/v3/determine_quota_cost) and [caption permissions](https://developers.google.com/youtube/v3/docs/captions/download). Operators must manage rights, retention, refresh and deletion.
+
+### Check an authorized caption workflow
+
+[The smoke client](examples/caption_smoke.py) uses a temporary database and a real MCP subprocess. With no flags it only prints an estimate. The fixture run is offline.
+
+```sh
+python examples/caption_smoke.py
+python examples/caption_smoke.py --fixture
+```
+
+For an opt-in live check, use a restricted project and a discoverable video on a channel you control. Inject YOUTUBE_API_KEY and a short-lived YOUTUBE_OAUTH_TOKEN with the `https://www.googleapis.com/auth/youtube.force-ssl` scope and permission to edit the video's captions. Supply SMOKE_CHANNEL_ID, SMOKE_VIDEO_ID, SMOKE_QUERY (target must appear in the first 20 results), SMOKE_TRACK_ID, SMOKE_LANGUAGE and SMOKE_TERM (words in one cue) through the process environment. Keep them out of source control, CI and shell history.
+
+```sh
+python examples/caption_smoke.py --live
+```
+
+Budget one search call plus 551 general units for one metadata lookup, three caption lists and two downloads. The client checks the selected channel, video, track, language, unverified citation, time interval, timestamp link and duplicate import. It prints a dated outcome with the failing step on error. Keep only the redacted outcome. A repeat with changed captions will fail the duplicate check.
+
+On 2026-12-16 a separate live, API-key-only check passed through MCP. All 15 recent channel results matched the public uploads list. The latest published video's timestamp matched, and lookup by ID and URL returned identical metadata. YouTube reported no captions for that video. The fixture and mocked multilingual workflows passed. Live caption ingestion and citation resolution still require an authorized captioned video and OAuth access.
 
 ## Local HTTP and Docker
 
@@ -115,4 +197,9 @@ The last command starts the stdio server. Keep stdin attached without a TTY. The
 
 [.env.example](.env.example) lists configuration. Settings are read from the process environment. No dotenv file is automatically loaded. Defaults are 8 MiB per transcript, 100,000 segments, 256 MiB per media file, 3,600 decoded seconds and a 120-second FFmpeg timeout. Normalized segment data also has to fit the transcript limit. The provider caches public responses in memory for 300 seconds and admits 30 requests per minute per process. Short-lived CLI invocations do not share these controls.
 
-Back up a v0.1 database before first use. Opening it performs a one-way transactional schema upgrade. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
+Back up existing databases, including any schema 2 development index, before first use. Opening one performs a one-way transactional upgrade to schema 3. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
+
+
+## Release checks and license
+
+Run `sh scripts/check.sh` in the dev environment, `sh scripts/matrix.sh` for isolated Python 3.11–3.15 checks and `sh scripts/images.sh` for both deployment profiles. See [release and rollback](ARCHITECTURE.md#release-and-rollback) for dependency updates, scanning and recovery. YouTube Investigator is licensed under [Apache-2.0](LICENSE). Third-party software, model weights and imported content retain their own terms.

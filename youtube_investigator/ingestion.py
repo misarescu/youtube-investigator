@@ -1,72 +1,20 @@
-import os
-import stat
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO, cast
+from typing import cast
 
 from pydantic import TypeAdapter
 
 from .config import Settings
 from .evidence import Language, Provenance, Receipt, Segment, video_id
+from .imports import MEDIA, open_import, read_import
+from .investigations import Investigations
+from .jobs import Jobs
 from .parsers import Format, parse_transcript
-from .providers import Provider, ProviderError, make_provider
+from .providers import CachedProvider, Provider, ProviderError, make_provider
+from .sources import Sources
 from .storage import Store
 from .transcription import Transcriber, Whisper
-
-MEDIA = {"wav", "mp3", "flac", "ogg", "aac", "mp4", "m4a", "mov", "webm", "mkv"}
-
-
-@contextmanager
-def open_import(root: Path | None, name: str, limit: int) -> Iterator[BinaryIO]:
-    if root is None:
-        raise ValueError("File imports disabled. Configure a dedicated IMPORT_ROOT")
-    path = Path(name)
-    if (
-        not path.parts
-        or path.anchor
-        or ".." in path.parts
-        or "\x00" in name
-        or "\\" in name
-        or ":" in name
-    ):
-        raise ValueError("Provide a relative path inside IMPORT_ROOT")
-    try:
-        # Open each component relative to a pinned directory, refusing symlinks and FIFOs.
-        if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
-            raise ValueError("File imports require POSIX directory descriptors")
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            for i, part in enumerate(path.parts):
-                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                if i < len(path.parts) - 1:
-                    flags |= os.O_DIRECTORY
-                child = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = child
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-                raise ValueError("Expected a regular file within configured size limits")
-            stream = os.fdopen(fd, "rb")
-            fd = -1
-        finally:
-            if fd >= 0:
-                os.close(fd)
-    except OSError:
-        raise ValueError(
-            "Cannot open import. Check relative path, permissions and symlinks"
-        ) from None
-    with stream:
-        yield stream
-
-
-def read_import(root: Path | None, name: str, limit: int) -> bytes:
-    with open_import(root, name, limit) as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("Import exceeds configured size limit")
-    return data
 
 
 class Investigator:
@@ -79,6 +27,13 @@ class Investigator:
         self.settings = settings or Settings()
         self.provider = provider or make_provider(self.settings)
         self.store = Store(settings=self.settings)
+        self.jobs = Jobs(self.store)
+        invalidate = None
+        if isinstance(self.provider, CachedProvider):
+            self.provider.cache_epoch = self.store.cache_epoch
+            invalidate = self.provider.clear_cache
+        self.sources = Sources(self.store, invalidate)
+        self.investigations = Investigations(self.store, self.provider)
         self.transcriber = transcriber or Whisper(self.settings)
 
     def ingest(
@@ -92,6 +47,7 @@ class Investigator:
         language: str | None = None,
         duration: float | None = None,
         enrich: bool = False,
+        _refreshing: str | None = None,
     ) -> Receipt:
         v = video_id(video)
         if sum(x is not None for x in (file, track_id, segments)) != 1:
@@ -102,18 +58,7 @@ class Investigator:
             TypeAdapter(Language).validate_python(language)
         meta = Provenance(origin=origin, language=language)
         if enrich:
-            snippet = self.provider.metadata(v)["snippet"]
-            try:
-                published = snippet["publishedAt"]
-                datetime.fromisoformat(published)
-                meta = Provenance(
-                    origin=origin,
-                    language=language,
-                    channel=snippet["channelTitle"],
-                    published_at=published,
-                )
-            except (KeyError, ValueError, TypeError):
-                raise ProviderError("Invalid publication metadata") from None
+            self._enrich(v, meta)
         if track_id is not None:
             if language is not None:
                 raise ValueError("Caption language comes from the selected track")
@@ -148,4 +93,46 @@ class Investigator:
             else:
                 raise ValueError("Unsupported transcript or media extension")
         assert segments is not None
-        return self.store.save(v, segments, meta)
+        return self.store.save(v, segments, meta, refreshing=_refreshing)
+
+    def _enrich(self, video: str, meta: Provenance) -> None:
+        snippet = self.provider.metadata(video, fresh=True)["snippet"]
+        try:
+            published = snippet["publishedAt"]
+            datetime.fromisoformat(published)
+            meta.channel = snippet["channelTitle"]
+            meta.published_at = published
+        except (KeyError, ValueError, TypeError):
+            raise ProviderError("Invalid publication metadata") from None
+
+    def refresh_source(self, source_id: str) -> Receipt:
+        source = self.sources.inspect(source_id)
+        if source.track_id:
+            fixture = source.extraction_method == "fixture"
+            if fixture != (self.settings.youtube_provider == "fixture"):
+                raise ValueError("Use the original caption provider")
+            return self.ingest(
+                source.video_id,
+                source.origin,
+                track_id=source.track_id,
+                enrich=source.channel is not None,
+                _refreshing=source_id,
+            )
+        if source.channel is None:
+            raise ValueError("Re-import the original local input to refresh this source")
+        if self.settings.youtube_provider != "youtube":
+            raise ValueError("Metadata refresh requires the YouTube provider")
+        meta = Provenance.model_validate(source.model_dump(include=set(Provenance.model_fields)))
+        self._enrich(source.video_id, meta)
+        with closing(self.store.connect()) as db:
+            rows = [
+                Segment.model_validate(dict(row))
+                for row in db.execute(
+                    """SELECT start,end,text,speaker,confidence,language FROM passages
+                WHERE source_id=? ORDER BY ordinal""",
+                    (source_id,),
+                )
+            ]
+        if len(rows) != source.segments:
+            raise ValueError("Source unavailable during refresh")
+        return self.store.save(source.video_id, rows, meta, refreshing=source_id)

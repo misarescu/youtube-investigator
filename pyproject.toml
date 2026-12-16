@@ -1,10 +1,12 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "youtube-investigator"
-version = "0.2.0"
+version = "0.3.0"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 description = "Local timestamped YouTube evidence for research agents"
 readme = "README.md"
 requires-python = ">=3.11"

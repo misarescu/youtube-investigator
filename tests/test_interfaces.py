@@ -56,6 +56,26 @@ def test_stdio_tools_and_workflow(tmp_path):
             search = await call(
                 "search_videos", query="revenue", published_after="2024-01-01T00:00:00Z"
             )
+            plan = await call(
+                "start_investigation",
+                queries=["revenue", "fictional hearing"],
+                published_after="2024-01-01T00:00:00Z",
+                daily_budget=2,
+            )
+            key = plan["investigation_id"]
+            assert plan["state"] == "ready" and plan["spent"] == 0
+            page = await call("resume_investigation", investigation_id=key)
+            assert page["state"] == "ready"
+        # A fresh server process must pick up the second query and preserve the first match.
+        async with stdio_client(server) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            page = await call("resume_investigation", investigation_id=key)
+            assert page["state"] == "complete"
+            status = await call("investigation_status", investigation_id=key, limit=1)
+            assert status["videos"] == [
+                {"video_id": V, "queries": ["revenue", "fictional hearing"]}
+            ]
+            assert status["spent"] == 2
             video = search["videos"][0]
             assert (await call("get_channel_videos", channel_id=video["channel_id"])) == search
             assert (await call("get_video_metadata", video=video["url"]))["id"] == V
@@ -100,7 +120,28 @@ def test_stdio_tools_and_workflow(tmp_path):
             assert (await call("ingest_video", video=V, file="local.srt", origin="synthetic"))[
                 "segments"
             ] == 1
+            listed = await call("list_sources", video=V, extraction_method="fixture")
+            assert listed == [await call("get_source", source_id=sid)]
+            assert (await call("refresh_source", source_id=sid))["duplicate"]
+            assert await call("expire_sources") == {"dry_run": True, "source_ids": []}
+            assert (await session.call_tool("delete_source", {"source_id": sid})).isError
+            assert (await call("delete_source", source_id=sid, confirm=True))["source_ids"] == [sid]
+            assert (
+                await session.call_tool("get_evidence", {"evidence_id": hits[0]["evidence_id"]})
+            ).isError
+            (tmp_path / "synthetic.wav").write_bytes(b"fixture")
+            job = await call(
+                "submit_job", video=V, file="synthetic.wav", origin="synthetic", language="ro"
+            )
+            assert job["state"] == "queued"
+            assert await call("list_jobs", state="queued") == [job]
+            assert await call("job_status", job_id=job["job_id"]) == job
+            assert (await call("cancel_job", job_id=job["job_id"]))["state"] == "cancelled"
             for name, invalid in [
+                ("retry_job", {"job_id": job["job_id"]}),
+                ("submit_job", {"video": V, "origin": "synthetic", "file": "../audio.wav"}),
+                ("start_investigation", {"queries": []}),
+                ("investigation_status", {"investigation_id": key, "limit": 101}),
                 ("search_videos", {"query": "x", "limit": 51}),
                 ("ingest_video", {"video": V, "file": "../bad.json", "origin": "demo"}),
                 ("get_context", {"source_id": sid, "start": 2, "end": 1}),
@@ -127,7 +168,69 @@ def test_cli_persistence_and_errors(tmp_path):
         )
 
     assert json.loads(run("discover", "revenue").stdout)["videos"][0]["video_id"] == V
+    plan = json.loads(
+        run("start-investigation", "revenue", "hearing", "--daily-budget", "2").stdout
+    )
+    key = plan["investigation_id"]
+    assert json.loads(run("resume-investigation", key).stdout)["state"] == "ready"
+    assert json.loads(run("resume-investigation", key).stdout)["state"] == "complete"
+    status = json.loads(run("investigation-status", key).stdout)
+    assert status["videos"] == [{"video_id": V, "queries": ["revenue", "hearing"]}]
     receipt = json.loads(run("ingest", V, "example.json", "--origin", "synthetic").stdout)
     assert json.loads(run("search", "forecast").stdout)[0]["source_id"] == receipt["source_id"]
+    sid = receipt["source_id"]
+    assert json.loads(run("sources", "--video", V).stdout) == [
+        json.loads(run("source", sid).stdout)
+    ]
+    assert json.loads(run("expire-sources").stdout)["dry_run"]
+    assert run("delete-source", sid).returncode == 2
+    assert json.loads(run("delete-source", sid, "--confirm").stdout)["source_ids"] == [sid]
     failed = run("ingest", V, "../example.json", "--origin", "demo")
     assert failed.returncode == 2 and "IMPORT_ROOT" in json.loads(failed.stderr)["error"]
+
+
+def test_redacted_smoke_command():
+    def smoke(*args):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "examples/caption_smoke.py"), *args],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+            env={"PATH": os.environ["PATH"], "SMOKE_VIDEO_ID": V, "YOUTUBE_API_KEY": "private"},
+        )
+
+    assert json.loads(smoke().stdout) == {"live_search_calls": 1, "other_units": 551}
+    fixture = smoke("--fixture")
+    assert fixture.returncode == 0 and not fixture.stderr
+    assert json.loads(fixture.stdout)["outcome"] == "passed"
+    assert V not in fixture.stdout and "revenue" not in fixture.stdout
+    missing = smoke("--live")
+    assert missing.returncode == 1 and not missing.stdout
+    assert json.loads(missing.stderr)["step"] == "configuration"
+    assert V not in missing.stderr and "private" not in missing.stderr
+
+
+def test_cli_job_queue(tmp_path):
+    (tmp_path / "test.wav").write_bytes(b"synthetic")
+
+    def run(*args):
+        return json.loads(
+            subprocess.check_output(
+                [sys.executable, str(ROOT / "cli.py"), *args],
+                cwd=ROOT,
+                timeout=10,
+                env={
+                    **os.environ,
+                    "EVIDENCE_DB": str(tmp_path / "jobs.db"),
+                    "IMPORT_ROOT": str(tmp_path),
+                },
+            )
+        )
+
+    job = run("submit-job", V, "test.wav", "--origin", "synthetic")
+    assert run("job-status", job["job_id"]) == job
+    assert run("jobs", "--state", "queued") == [job]
+    assert run("cancel-job", job["job_id"])["state"] == "cancelled"
+    assert run("worker", "--once") == {"started": 0}

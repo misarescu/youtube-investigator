@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from .config import Settings, configure_logging
 from .ingestion import Investigator
 from .providers import Discovery
+from .worker import supervise
 
 
 def parser() -> argparse.ArgumentParser:
@@ -18,9 +19,20 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
     discover = commands.add_parser("discover")
     discover.add_argument("query", nargs="?")
-    discover.add_argument("--channel-id")
-    discover.add_argument("--published-after")
-    discover.add_argument("--published-before")
+    start = commands.add_parser("start-investigation", help="Save 1–20 queries without dispatch")
+    start.add_argument("queries", nargs="+")
+    start.add_argument("--daily-budget", type=int, default=10)
+    start.add_argument("--page-size", type=int, default=10)
+    for action in (discover, start):
+        action.add_argument("--channel-id")
+        action.add_argument("--published-after")
+        action.add_argument("--published-before")
+    resume = commands.add_parser("resume-investigation", help="Attempt one discovery page")
+    status = commands.add_parser("investigation-status", help="Inspect progress and matching IDs")
+    for action in (resume, status):
+        action.add_argument("investigation_id")
+    status.add_argument("--limit", type=int, default=20)
+    status.add_argument("--offset", type=int, default=0)
     comments = commands.add_parser("comments")
     for action in (discover, comments):
         action.add_argument("--page-token")
@@ -39,6 +51,32 @@ def parser() -> argparse.ArgumentParser:
     ingest.add_argument("--language")
     ingest.add_argument("--duration", type=float)
     ingest.add_argument("--enrich", action="store_true")
+    inventory = commands.add_parser("sources")
+    for option in ("video", "source-id", "extraction-method", "added-after", "added-before"):
+        inventory.add_argument("--" + option)
+    for name in ("source", "refresh-source", "delete-source"):
+        action = commands.add_parser(name)
+        action.add_argument("source_id")
+        if name == "delete-source":
+            action.add_argument("--confirm", action="store_true")
+    expiry = commands.add_parser(
+        "expire-sources", help="Preview expired IDs unless --apply is given"
+    )
+    expiry.add_argument("--apply", dest="dry_run", action="store_false")
+    expiry.add_argument("--limit", type=int, default=100)
+    submit = commands.add_parser("submit-job")
+    submit.add_argument("video")
+    submit.add_argument("file")
+    submit.add_argument("--origin", required=True)
+    submit.add_argument("--language")
+    for name in ("job-status", "cancel-job", "retry-job"):
+        commands.add_parser(name).add_argument("job_id")
+    jobs = commands.add_parser("jobs")
+    jobs.add_argument("--state")
+    for action in (jobs, inventory):
+        action.add_argument("--limit", type=int, default=20)
+        action.add_argument("--offset", type=int, default=0)
+    commands.add_parser("worker").add_argument("--once", action="store_true")
     search = commands.add_parser("search")
     search.add_argument("query")
     for key in ("video", "source-id", "channel", "language"):
@@ -58,12 +96,40 @@ def parser() -> argparse.ArgumentParser:
 
 def run(args: argparse.Namespace):
     settings = Settings()
-    if settings.import_root is None:
+    if settings.import_root is None and args.command == "ingest":
         settings.import_root = Path.cwd()
     app = Investigator(settings)
     params = vars(args).copy()
     command = params.pop("command")
     match command:
+        case "sources":
+            return [source.model_dump() for source in app.sources.list_sources(**params)]
+        case "source":
+            return app.sources.inspect(**params).model_dump()
+        case "refresh-source":
+            return app.refresh_source(**params).model_dump()
+        case "delete-source":
+            return app.sources.delete(**params).model_dump()
+        case "expire-sources":
+            return app.sources.expire(**params).model_dump()
+        case "submit-job":
+            return app.jobs.submit(**params).model_dump()
+        case "job-status":
+            return app.jobs.status(**params).model_dump()
+        case "jobs":
+            return [job.model_dump() for job in app.jobs.list_jobs(**params)]
+        case "cancel-job":
+            return app.jobs.cancel(**params).model_dump()
+        case "retry-job":
+            return app.jobs.retry(**params).model_dump()
+        case "worker":
+            return supervise(app.jobs, **params)
+        case "start-investigation":
+            return app.investigations.start(**params).model_dump(mode="json")
+        case "resume-investigation":
+            return app.investigations.resume(**params).model_dump(mode="json")
+        case "investigation-status":
+            return app.investigations.status(**params).model_dump(mode="json")
         case "discover":
             return app.provider.search(Discovery(**params)).model_dump()
         case "metadata":
