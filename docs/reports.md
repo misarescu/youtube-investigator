@@ -98,6 +98,11 @@ For mixed citations the first applicable status wins in this order.
 4. `quote_matched` means the literal quotation and requested checks matched.
 
 Inspect individual citations even when the claim has several references.
-The audit cannot determine whether a quote supports an assertion, whether the
-surrounding context changes its meaning, or whether the assertion is true.
-All results retain `verification_status="unverified"` and `claim_support="not_assessed"`.
+**Neither `audit_citations` nor `review_finding` evaluates semantic claim
+support:** `audit_citations` only verifies that a citation ID exists and that
+any supplied literal quote, timestamps or adjacent context match the stored
+text; `review_finding` only appends an attributed verdict. Neither tool can
+detect a finding marked `"supported"` that cites unrelated passages, determine
+whether surrounding context changes a quote's meaning, or establish factual
+truth. All results retain `verification_status="unverified"` and
+`claim_support="not_assessed"`.

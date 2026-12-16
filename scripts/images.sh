@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 for profile in 0 1; do
-    image="youtube-investigator:v011-$profile"
+    image="youtube-investigator:v012-$profile"
     docker build --build-arg WITH_MEDIA="$profile" -t "$image" .
     docker run --rm --network none -e YOUTUBE_PROVIDER=fixture "$image" sh -ec '
         test "$(id -u)" = 10001
@@ -9,7 +9,7 @@ for profile in 0 1; do
         yt-investigator ingest abcdefghijk --track-id demo-en --origin synthetic
         yt-investigator languages | python -c "import json,sys; assert json.load(sys.stdin) == [{\"language\":\"en\",\"segments\":2}]"
         yt-investigator diagnostics "{}" | python -c "import json,sys; assert json.load(sys.stdin)[\"metrics\"][\"passages\"] == 2"
-        yt-investigator maintenance "{}" | python -c "import json,sys; assert json.load(sys.stdin)[\"backup\"][\"schema\"] == 11"
+        yt-investigator maintenance "{}" | python -c "import json,sys; assert json.load(sys.stdin)[\"backup\"][\"schema\"] == 12"
         yt-investigator search revenue | python -c "import json,sys; assert json.load(sys.stdin)[0][\"extraction_method\"] == \"fixture\""
         yt-investigator search venituri --alternative revenue --word-mode substring | python -c "import json,sys; assert json.load(sys.stdin)[0][\"start\"] == 12"
     '

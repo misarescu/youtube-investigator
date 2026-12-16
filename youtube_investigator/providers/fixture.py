@@ -3,8 +3,10 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from pydantic import TypeAdapter
+
 from ..evidence import video_id
-from . import CommentPage, Discovery, ProviderError, Track, VideoPage
+from . import ChannelRef, CommentPage, Discovery, ProviderError, Track, VideoPage
 from .shared import Shared
 from .youtube import video_page
 
@@ -16,12 +18,34 @@ class Fixture:
         self.shared: Shared | None = None
         self.data = json.loads(Path(__file__).with_name("fixture.json").read_text(encoding="utf-8"))
 
+    def resolve_channel(self, channel: str) -> str:
+        ref = TypeAdapter(ChannelRef).validate_python(channel)
+        cid = self.data["snippet"]["channelId"]
+        if ref == cid or ref.lower() in {"@syntheticresearchchannel", "@synthetic"}:
+            return cid
+        raise ProviderError(
+            f"YOUTUBE_PROVIDER=fixture only contains synthetic channel {cid} (@SyntheticResearchChannel). "
+            "Set YOUTUBE_PROVIDER=youtube and YOUTUBE_API_KEY for live channels.",
+            404,
+        )
+
     def search(self, filters: Discovery, *, reserve: Callable[[], None] | None = None) -> VideoPage:
         if reserve:
             reserve()  # Simulate one search call in the isolated fixture budget.
         elif self.shared:
             self.shared.fixture_search()
         s = self.data["snippet"]
+        if (
+            filters.channel_id
+            and filters.channel_id != s["channelId"]
+            and not filters.query
+            and not filters.page_token
+        ):
+            raise ProviderError(
+                f"YOUTUBE_PROVIDER=fixture only contains synthetic channel {s['channelId']} (@SyntheticResearchChannel). "
+                "Set YOUTUBE_PROVIDER=youtube and YOUTUBE_API_KEY for live channels.",
+                404,
+            )
         published = datetime.fromisoformat(s["publishedAt"])
         text = " ".join(s.values()).casefold()
         if (

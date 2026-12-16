@@ -20,6 +20,7 @@ from .evidence import (
     Chapters,
     Evidence,
     Language,
+    Languages,
     Limit,
     Offset,
     Origin,
@@ -36,6 +37,7 @@ from .operations import DiagnosticsRequest, measured
 from .operations import diagnostics as inspect_workspace
 from .providers import (
     ChannelId,
+    ChannelRef,
     CommentPage,
     Discovery,
     PageSize,
@@ -177,7 +179,7 @@ def create_server(
 
     @server.tool()
     def audit_citations(request: AuditRequest) -> dict[str, object]:
-        """Check structured claim citations, exact quotes, timestamps and context against the active index, not factual truth."""
+        """Mechanically check citation IDs, literal quotes, timestamps and adjacent context against the active index. Does NOT assess whether cited passages support a claim or establish factual truth."""
         return run_audit_citations(app.store, request)
 
     @server.tool()
@@ -207,7 +209,7 @@ def create_server(
 
     @server.tool()
     def review_finding(request: ledger.Review) -> dict[str, object]:
-        """Append an independent, attributed review or withdrawal on one axis. Source verification remains unchanged."""
+        """Append an independent, attributed review or withdrawal on one axis. Records the reviewer's verdict without verifying that cited passages semantically support the finding; source verification remains unchanged."""
         return ledger.review_finding(app.store, request, app.settings.agent_name)
 
     @server.tool()
@@ -263,9 +265,10 @@ def create_server(
         published_after: AwareDatetime | None = None,
         page_token: PageToken | None = None,
         published_before: AwareDatetime | None = None,
-        channel_id: ChannelId | None = None,
+        channel_id: ChannelRef | None = None,
     ) -> VideoPage:
-        """Discover videos by keyword/topic with optional channel and RFC3339 filters. Follow next_page_token."""
+        """Discover videos by keyword/topic with optional channel (UC... ID or @handle) and RFC3339 filters. Follow next_page_token."""
+        resolved = app.provider.resolve_channel(channel_id) if channel_id else None
         return app.provider.search(
             Discovery(
                 query=query,
@@ -273,22 +276,23 @@ def create_server(
                 published_after=published_after,
                 page_token=page_token,
                 published_before=published_before,
-                channel_id=channel_id,
+                channel_id=resolved,
             )
         )
 
     @server.tool()
     def get_channel_videos(
-        channel_id: ChannelId,
+        channel_id: ChannelRef,
         limit: PageSize = 10,
         page_token: PageToken | None = None,
         published_after: AwareDatetime | None = None,
         published_before: AwareDatetime | None = None,
     ) -> VideoPage:
-        """List channel videos, newest first. Follow next_page_token."""
+        """List channel videos newest first by UC... channel ID or @handle. Follow next_page_token. Under YOUTUBE_PROVIDER=fixture only synthetic channel UC0000000000000000000000 (@SyntheticResearchChannel) exists."""
+        resolved = app.provider.resolve_channel(channel_id)
         return app.provider.search(
             Discovery(
-                channel_id=channel_id,
+                channel_id=resolved,
                 limit=limit,
                 page_token=page_token,
                 published_after=published_after,
@@ -298,7 +302,7 @@ def create_server(
 
     @server.tool()
     def get_video_metadata(video: VideoRef) -> dict[str, object]:
-        """Fetch untrusted public metadata using a video URL or ID."""
+        """Fetch untrusted public metadata using a video URL or ID. Note: YouTube's contentDetails.caption can report 'false' even when panel transcripts exist."""
         return app.provider.metadata(video)
 
     @server.tool()
@@ -320,22 +324,26 @@ def create_server(
         file: str | None = None,
         track_id: TrackId | None = None,
         language: Language | None = None,
+        languages: Languages | None = None,
         duration: float | None = None,
         enrich: Enrich = False,
+        no_expiry: bool = False,
         chapters: Chapters | None = None,
         channel: MetaText | None = None,
         title: MetaText | None = None,
         published_at: str | None = None,
     ) -> Receipt:
-        """Index one authorized file relative to IMPORT_ROOT or one track_id. Supports JSON, SRT, VTT, YouTube Show transcript TXT, plain TXT (needs duration) and media. Supply channel/title/published_at directly for no-expiry local metadata, or enrich=true for provider metadata."""
+        """Index one authorized file relative to IMPORT_ROOT or one track_id. Supports JSON, SRT, VTT, YouTube Show transcript TXT (including glued clipboard format and Chapter N: headings), plain TXT (needs duration) and media. Supply languages for mixed-language sources, channel/title/published_at directly without expiry, or enrich=true (with optional no_expiry=true on local imports)."""
         return app.ingest(
             video,
             origin,
             file=file,
             track_id=track_id,
             language=language,
+            languages=languages,
             duration=duration,
             enrich=enrich,
+            no_expiry=no_expiry,
             chapters=chapters,
             channel=channel,
             title=title,
@@ -344,7 +352,7 @@ def create_server(
 
     @server.tool()
     def ingest_batch(request: BatchIngestRequest) -> dict[str, object]:
-        """Index 1–100 authorized local transcript or media files under IMPORT_ROOT. Supply items with explicit video IDs, or files whose filename stems are 11-character YouTube IDs."""
+        """Index 1–100 authorized local transcript or media files under IMPORT_ROOT. Supply items (with optional per-item chapters, languages, channel, title, published_at, no_expiry) or files whose filename stems are 11-character YouTube IDs."""
         return app.ingest_batch(request)
 
     @server.tool()
@@ -355,19 +363,23 @@ def create_server(
         ],
         origin: Origin,
         language: Language | None = None,
+        languages: Languages | None = None,
         enrich: Enrich = False,
+        no_expiry: bool = False,
         chapters: Chapters | None = None,
         channel: MetaText | None = None,
         title: MetaText | None = None,
         published_at: str | None = None,
     ) -> Receipt:
-        """Index authorized segments in seconds with end > start. Repeated starts preserve input order and are counted in duplicate_starts. Supply channel/title/published_at directly without 30-day expiry, or enrich=true for provider metadata."""
+        """Index authorized segments in seconds with end > start. Repeated starts preserve input order and are counted in duplicate_starts. Supply languages for mixed-language sources, channel/title/published_at directly without 30-day expiry, or enrich=true (with optional no_expiry=true)."""
         return app.ingest(
             video,
             origin,
             segments=segments,
             language=language,
+            languages=languages,
             enrich=enrich,
+            no_expiry=no_expiry,
             chapters=chapters,
             channel=channel,
             title=title,
@@ -480,8 +492,9 @@ def create_server(
         word_mode: WordMode = "exact",
         alternatives: Alternatives | None = None,
         accent_insensitive: bool = False,
+        case_sensitive: bool = False,
     ) -> list[Evidence]:
-        """Search original segments. Supply translations or phrases in alternatives (multi-word alternatives always match as phrases). Do not write boolean OR in query; use match='any' or alternatives. Set accent_insensitive=true to fold diacritics in romanian or substring modes. Omit language to search all tags; a tag like pt includes pt-BR. Unknown or expired source IDs fail."""
+        """Search original segments. Multi-word alternatives always match as phrases; with match='phrase' or with match='any' plus alternatives, the primary query also matches as a phrase. Do not write boolean OR in query. Set case_sensitive=true for short acronyms like AI or IA. For Romanian auto-captions or mixed diacritics, accent_insensitive=true with word_mode='romanian' is recommended. Unknown or expired source IDs fail."""
         return app.store.search(
             query,
             video,
@@ -494,6 +507,7 @@ def create_server(
             word_mode=word_mode,
             alternatives=alternatives,
             accent_insensitive=accent_insensitive,
+            case_sensitive=case_sensitive,
         )
 
     @server.tool()

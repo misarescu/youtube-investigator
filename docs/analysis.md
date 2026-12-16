@@ -47,21 +47,27 @@ citations and a matching transcript speaker label.
   precedence to reported speech, then opinion, then prediction. The fallback
   `direct` can include questions, fragments and instructions. The rules cannot
   establish an actual speaker, intention, promise fulfillment or truth.
-- `mentions` match literal, case-insensitive names and aliases at word boundaries.
-  Plain strings in `entities` are accepted as shorthand for `{"name": "...", "kind": "other"}`.
+- `mentions` match literal names and aliases at word boundaries. Plain strings
+  in `entities` are accepted as shorthand for `{"name": "...", "kind": "other"}`.
+  By default (`case_sensitive: null`), 2–3 letter all-caps alphabetic acronyms
+  (such as `AI`, `IA`, `EU`) match case-sensitively so they do not match
+  lowercase words like French `j'ai` or Romanian `ai`; longer or mixed-case
+  names match case-insensitively unless `case_sensitive: true` is set.
   Zero-based `entity_indices` retain every candidate for an ambiguous alias.
   Kinds include person, organization, place, legislation and other. Use separate
   entries even for namesakes. Explicit speaker mappings apply to one source
   version and label. Reusing the same mapped name links speakers for comparison.
   Unmapped labels stay local to their source. No voice processing occurs here.
 - `facts` contains candidate text spans for dates, amounts including bare numbers,
-  numbered laws and capitalized places after selected prepositions. Common calendar
-  months, days, tech acronyms, known organizations and caller-supplied non-place
-  entities are excluded from heuristic place candidates. Span offsets
-  count Unicode code points from zero with an exclusive end. The timeline sorts
-  date strings, distinguishing publication metadata from years or ISO calendar
-  dates mentioned in speech (1900–2099). It cannot resolve relative dates,
-  normalize time zones or establish when an event actually occurred.
+  numbered laws and capitalized places after selected prepositions. Capitalized
+  prepositions inside proper names (e.g. `Marin La Pen`), EN/RO/FR calendar
+  months and days, political institutions (`Parlament`, `Parlamentul European`),
+  tech acronyms, known organizations and caller-supplied non-place entities are
+  excluded from heuristic place candidates. Span offsets count Unicode code
+  points from zero with an exclusive end. The timeline sorts date strings,
+  distinguishing publication metadata from years or ISO calendar dates mentioned
+  in speech (1900–2099). It cannot resolve relative dates, normalize time zones
+  or establish when an event actually occurred.
 - `repeated_quotes` groups exact and near-duplicate passages into connected
   clusters (`kind` is `"exact"` when all members match verbatim, or `"near"` with
   `min_similarity` and `max_similarity`) rather than emitting `n*(n-1)/2` pairs.
@@ -69,10 +75,10 @@ citations and a matching transcript speaker label.
   Sørensen–Dice score at or above `near_threshold` (0.5–1, default 0.75) over
   case-folded word sets. This ignores word order and repetition. Similarity
   alone cannot establish copying, common origin or independent corroboration.
-- Set `"format": "compact"` to return deduplicated `sources`, parallel `videos`,
-  compact 6-column `evidence` rows (including clickable `url`), and sparse `claims`
-  omitting null/empty fields. The default `"format": "full"` retains complete
-  passage objects.
+- `"format": "compact"` is the default, returning deduplicated `sources`,
+  parallel `videos`, compact 6-column `evidence` rows (including clickable `url`),
+  and sparse `claims` omitting null/empty fields. Pass `"format": "full"` for
+  complete passage objects.
 - `potential_conflicts` requires shared terms covering at least half the larger
   vocabulary after removing dates, amounts and common words. The rules compare
   literal amounts and dates, negation, speaker attribution and promise cues.

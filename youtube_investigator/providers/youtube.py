@@ -15,6 +15,8 @@ from pydantic import TypeAdapter
 from ..config import Settings
 from ..evidence import source_url, video_id
 from . import (
+    ChannelId,
+    ChannelRef,
     CommentPage,
     Discovery,
     PageSize,
@@ -111,6 +113,18 @@ def _comments(data: dict) -> CommentPage:
         comments = [item["snippet"]["topLevelComment"] for item in data["items"]]
         return CommentPage(comments=comments, next_page_token=data.get("nextPageToken"))
     except (KeyError, TypeError, ValueError):
+        raise ProviderError(INVALID) from None
+
+
+def _channel_id(data: dict) -> str:
+    if not data["items"]:
+        raise ProviderError("Channel handle not found", 404)
+    item = data["items"][0]
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+        raise ProviderError(INVALID)
+    try:
+        return TypeAdapter(ChannelId).validate_python(item["id"])
+    except ValueError:
         raise ProviderError(INVALID) from None
 
 
@@ -226,6 +240,8 @@ class YouTube:
                         video_page(result)
                     elif resource == "videos":
                         _metadata(result, params["id"])
+                    elif resource == "channels":
+                        _channel_id(result)
                     else:
                         _comments(result)
                     for credential in (
@@ -274,7 +290,7 @@ class YouTube:
         fresh: bool = False,
         **params: Any,
     ) -> dict:
-        if resource not in {"search", "videos", "commentThreads", "captions"}:
+        if resource not in {"search", "videos", "commentThreads", "captions", "channels"}:
             raise ValueError("Unsupported YouTube resource")
         if self.shared:
             return _decode(
@@ -304,6 +320,12 @@ class YouTube:
                 while len(self.cache) > 64:
                     self.cache.popitem(last=False)
         return result
+
+    def resolve_channel(self, channel: str) -> str:
+        ref = TypeAdapter(ChannelRef).validate_python(channel)
+        if ref.startswith("UC"):
+            return ref
+        return _channel_id(self.api("channels", part="id", forHandle=ref))
 
     def search(self, filters: Discovery, *, reserve: Callable[[], None] | None = None) -> VideoPage:
         return video_page(self.api("search", reserve=reserve, **parameters(filters)))

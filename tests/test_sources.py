@@ -152,6 +152,14 @@ def test_local_metadata_without_enrich_has_no_expiry_and_groups_by_channel(live)
         app.refresh_source(receipt.source_id)
     with pytest.raises(ValueError, match="not both"):
         app.ingest(V, "local copy", segments=[CUE], channel="Two Minute Papers", enrich=True)
+    # Local enrich with explicit no_expiry=True fetches metadata without 30-day expiry.
+    no_exp = app.ingest(V, "local enrich opt-out", segments=[CUE], enrich=True, no_expiry=True)
+    assert no_exp.channel == "synthetic"
+    assert no_exp.refresh_after is None and no_exp.expires_at is None
+    assert app.sources.inspect(no_exp.source_id).expires_at is None
+    # Live YouTube captions cannot opt out of API expiry.
+    with pytest.raises(ValueError, match="no_expiry"):
+        app.ingest(V, "live captions", track_id="en", no_expiry=True)
 
 
 def test_backup_restore_excludes_expired_before_cleanup(live, clock, tmp_path):

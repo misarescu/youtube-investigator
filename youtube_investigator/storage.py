@@ -30,8 +30,8 @@ log = logging.getLogger(__name__)
 SOURCE_ID = TypeAdapter(SourceId)
 _SELECT = (
     """SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,
-    coalesce(p.language,s.language) language,s.video,s.origin,s.added,s.channel,s.title,
-    s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition
+    coalesce(p.language,s.language) language,s.languages,s.video,s.origin,s.added,s.channel,
+    s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition
     FROM passages p JOIN sources s ON s.id=p.source_id AND """
     + sources.ACTIVE
     + " "
@@ -55,7 +55,7 @@ def migrate(db: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version in range(1, 12):
+    if version in range(1, 13):
         expected = {"sources", "passages", "transcript_fts"}
         if version >= 2:
             expected.update(
@@ -143,6 +143,9 @@ def migrate(db: sqlite3.Connection) -> None:
             WHERE expires_at IS NOT NULL AND extraction_method<>'youtube_captions'"""
         )
         db.execute("PRAGMA user_version=11")
+    if version < 12:
+        db.execute("ALTER TABLE sources ADD COLUMN languages TEXT")
+        db.execute("PRAGMA user_version=12")
 
 
 def _create_lifecycle(db: sqlite3.Connection) -> None:
@@ -272,10 +275,13 @@ class Store:
         *,
         chapters: Chapters | None = None,
         enriched: bool = False,
+        no_expiry: bool = False,
         refreshing: str | None = None,
         on_save: Callable[[sqlite3.Connection, str], None] | None = None,
     ) -> Receipt:
         v = video_id(video)
+        if no_expiry and provenance.extraction_method == "youtube_captions":
+            raise ValueError("no_expiry applies only to local imports, not live YouTube captions")
         if not 1 <= len(rows) <= self.settings.max_segments:
             raise ValueError(f"Expected 1–{self.settings.max_segments} segments")
         adapter = TypeAdapter(Chapters)
@@ -290,10 +296,11 @@ class Store:
         # Stable sort by start time only so equal-start cues preserve input order.
         rows = sorted(rows, key=lambda s: s.start)
         sid = version_id(v, provenance, rows, chapters)
+        languages_json = json.dumps(provenance.languages) if provenance.languages else None
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             stamp = sources.now()
-            deadlines = sources.deadlines(provenance, stamp, enriched=enriched)
+            deadlines = sources.deadlines(provenance, stamp, enriched=enriched, no_expiry=no_expiry)
             if (
                 refreshing
                 and not db.execute(
@@ -305,7 +312,7 @@ class Store:
             cur = db.execute(
                 """INSERT INTO sources(id,video,origin,added,channel,published_at,language,
                 extraction_method,track_id,model,model_revision,refreshed_at,refresh_after,expires_at,
-                acquisition,chapters,title,enriched) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                acquisition,chapters,title,enriched,languages) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO NOTHING""",
                 (
                     sid,
@@ -318,7 +325,8 @@ class Store:
                     provenance.acquisition.model_dump_json() if provenance.acquisition else None,
                     chapter_json.decode(),
                     provenance.title,
-                    int(enriched),
+                    int(enriched and not no_expiry),
+                    languages_json,
                 ),
             )
             duplicate = cur.rowcount == 0
@@ -406,6 +414,7 @@ class Store:
         word_mode: WordMode = "exact",
         alternatives: Alternatives | None = None,
         accent_insensitive: bool = False,
+        case_sensitive: bool = False,
     ) -> list[dict]:
         if limit > 100:
             raise ValueError("Search limit exceeds 100")
@@ -419,6 +428,7 @@ class Store:
             word_mode,
             alternatives,
             accent_insensitive=accent_insensitive,
+            case_sensitive=case_sensitive,
         )
         return self._read(clause, params, limit, offset, source_id, matcher)
 

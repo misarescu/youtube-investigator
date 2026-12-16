@@ -145,8 +145,9 @@ def test_query_groups_do_not_mix_words_across_translations(app, mode):
     assert {hit["start"] for hit in hits} == {0, 1, 4}
     assert len(hits) == 3
     assert search(limit=1, offset=1) == hits[1:2]
-    # Multi-word alternatives always match as phrases, even with match="any".
-    assert {hit["start"] for hit in search(match="any")} == {0, 1, 3, 4}
+    # With alternatives + match="any", primary and alternatives are both matched as phrases.
+    assert {hit["start"] for hit in search(match="any")} == {0, 1, 4}
+    assert {hit["start"] for hit in search(match="phrase")} == {0, 1, 4}
     assert search(language="es") == search(language="ES-mx")
     assert search(language="es")[0]["language"] == "es-MX"
     assert not search(language="es-ES")
@@ -255,3 +256,61 @@ def test_romanian_and_substring_accent_insensitive_flag(app):
             "dizabilitati", word_mode="substring", accent_insensitive=True, source_id=sid
         )
     } == {"dizabilități"}
+
+
+def test_multilingual_phrase_case_sensitive_acronyms_and_multi_language_sources(app):
+    from youtube_investigator.results import ResultRequest, research_results
+
+    sid = index(
+        app,
+        [
+            ("en", "The far right gained seats in the European Parliament"),
+            ("en", "Turn right after the European museum"),
+            ("fr", "L'extrême droite progresse au Parlement européen"),
+            ("ro", "Extrema dreaptă și AI în politică"),
+            ("fr", "Mais j'ai vu cette vidéo"),
+            ("ro", "Ai zice că aici iar avem airtime"),
+            ("en", "Modern AI models and AIs evolve quickly"),
+        ],
+    )
+    # Primary multi-word query + alternatives under match="any" and match="phrase" stay phrases.
+    for match in ("any", "phrase"):
+        hits = app.store.search(
+            "far right",
+            alternatives=["extrême droite", "extrema dreaptă"],
+            match=match,
+            source_id=sid,
+        )
+        assert {h["start"] for h in hits} == {0, 2, 3}
+    ep = app.store.search("European Parliament", match="phrase", source_id=sid)
+    assert {h["start"] for h in ep} == {0}
+
+    # Case-sensitive search keeps short acronym "AI" from matching French "j'ai" or Romanian "Ai".
+    ai_insensitive = research_results(app.store, ResultRequest(query="AI", source_id=sid))
+    assert ai_insensitive["total"] == 4
+    assert "warnings" in ai_insensitive and "case_sensitive=true" in ai_insensitive["warnings"][0]
+    ai_sensitive = research_results(
+        app.store, ResultRequest(query="AI", source_id=sid, case_sensitive=True)
+    )
+    assert ai_sensitive["total"] == 2 and "warnings" not in ai_sensitive
+    assert {row[2] for row in ai_sensitive["items"]} == {3.0, 6.0}
+    ai_prefix = app.store.search("AI", word_mode="prefix", case_sensitive=True, source_id=sid)
+    assert {h["start"] for h in ai_prefix} == {3.0, 6.0}
+
+    # Multi-language source matches every declared language tag.
+    bilingual = app.ingest(
+        VIDEO,
+        "ARTE mixed",
+        segments=[Segment(start=0, end=2, text="Discours sur le parlement")],
+        languages=["fr", "pl"],
+    )
+    assert len(app.store.search("parlement", language="fr", source_id=bilingual.source_id)) == 1
+    assert len(app.store.search("parlement", language="pl", source_id=bilingual.source_id)) == 1
+    assert len(app.store.search("parlement", language="ro", source_id=bilingual.source_id)) == 0
+    assert {
+        item.language for item in app.sources.list_languages(source_id=bilingual.source_id)
+    } == {
+        "fr",
+        "pl",
+    }
+    assert app.sources.indexed_videos([VIDEO], language="pl") == [VIDEO]

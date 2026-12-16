@@ -7,7 +7,7 @@ from pydantic import Field, TypeAdapter
 
 from .evidence import Language, video_id
 
-Match = Literal["all", "any"]
+Match = Literal["all", "any", "phrase"]
 WordMode = Literal["exact", "prefix", "romanian", "substring"]
 Alternatives = Annotated[
     list[Annotated[str, Field(max_length=1024)]],
@@ -27,6 +27,7 @@ _FOLDED_NOUN_ENDINGS = (
     ("itate", "itatea", "itatii", "itati", "itatile", "itatilor"),
 )
 _CEDILLAS = str.maketrans("şţ", "șț")
+_CEDILLAS_CASE = str.maketrans("şţŞŢ", "șțȘȚ")
 _POSSESSIVE = re.compile(r"(?<=[^\W_]{2})['\u2019][sS](?![^\W_])")
 
 
@@ -34,8 +35,9 @@ def _romanian_text(text: str) -> str:
     return unicodedata.normalize("NFC", text.lower()).translate(_CEDILLAS)
 
 
-def _strip_accents(text: str) -> str:
-    decomposed = unicodedata.normalize("NFD", text.casefold())
+def _strip_accents(text: str, *, preserve_case: bool = False) -> str:
+    base = text if preserve_case else text.casefold()
+    decomposed = unicodedata.normalize("NFD", base)
     return unicodedata.normalize(
         "NFC", "".join(char for char in decomposed if unicodedata.category(char) != "Mn")
     )
@@ -105,8 +107,8 @@ def _check_boolean_or(raw_queries: list[str]) -> None:
 
 
 def _groups(query: str, alternatives: Alternatives | None, match: Match) -> list[list[str]]:
-    if match not in ("all", "any"):
-        raise ValueError("Expected match all or any")
+    if match not in ("all", "any", "phrase"):
+        raise ValueError("Expected match all, any or phrase")
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Search query cannot be empty. Provide at least one word to search.")
     queries = [query]
@@ -129,6 +131,30 @@ def _groups(query: str, alternatives: Alternatives | None, match: Match) -> list
     return groups
 
 
+def acronym_warnings(
+    query: str, alternatives: Alternatives | None = None, *, case_sensitive: bool = False
+) -> list[str]:
+    if case_sensitive:
+        return []
+    acronyms = list(
+        dict.fromkeys(
+            token
+            for text in [query, *(alternatives or [])]
+            for token in _query_words(text)
+            if 2 <= len(token) <= 3 and token.isalpha() and token.isupper()
+        )
+    )
+    if not acronyms:
+        return []
+    joined = ", ".join(acronyms)
+    return [
+        (
+            f"Short uppercase term(s) ({joined}) searched case-insensitively; "
+            "set case_sensitive=true to avoid matching lowercase words (e.g. French j'ai, Romanian ai)."
+        )
+    ]
+
+
 def keywords(
     query: str,
     match: Match = "all",
@@ -136,12 +162,14 @@ def keywords(
     alternatives: Alternatives | None = None,
     *,
     accent_insensitive: bool = False,
+    case_sensitive: bool = False,
 ) -> str:
     expression, _ = _fts(
         _groups(query, alternatives, match),
         match,
         word_mode,
         accent_insensitive=accent_insensitive,
+        case_sensitive=case_sensitive,
     )
     return expression
 
@@ -159,53 +187,133 @@ def _has_phrase(words: list[str], phrase_forms: list[tuple[str, ...]]) -> bool:
     )
 
 
+def _has_prefix_phrase(words: list[str], terms: list[str]) -> bool:
+    width = len(terms)
+    if width == 0 or len(words) < width:
+        return False
+    if width == 1:
+        return any(word.startswith(terms[0]) for word in words)
+    return any(
+        all(words[index + offset] == terms[offset] for offset in range(width - 1))
+        and words[index + width - 1].startswith(terms[-1])
+        for index in range(len(words) - width + 1)
+    )
+
+
+def _apply_case_pattern(template: str, form: str) -> str:
+    if template.isupper():
+        return form.upper()
+    if template.istitle():
+        return form[:1].upper() + form[1:]
+    return form
+
+
+def _phrase_expr(words: list[str], suffix: str) -> str:
+    if len(words) == 1:
+        return f'"{words[0]}"{suffix}'
+    if suffix:
+        return " + ".join(f'"{word}"' for word in words[:-1]) + f' + "{words[-1]}"*'
+    return " + ".join(f'"{word}"' for word in words)
+
+
 def _fts(
     groups: list[list[str]],
     match: Match,
     mode: WordMode,
     *,
     accent_insensitive: bool = False,
+    case_sensitive: bool = False,
 ) -> tuple[str, Callable[[str], bool] | None]:
+    # Treat the primary query as a phrase under match="phrase" or when alternatives are given
+    # with match="any" so multi-word multilingual queries never split into stray single words.
+    primary_phrase = match == "phrase" or (match == "any" and len(groups) > 1)
     operator = " AND " if match == "all" else " OR "
-    matcher = None
+    matcher: Callable[[str], bool] | None = None
     if mode == "romanian":
         variants = [
             [_romanian_forms(word, accent_insensitive=accent_insensitive) for word in group]
             for group in groups
         ]
-        # Primary query obeys match ("all"/"any"); multi-word alternatives always require all terms
-        # in FTS5 and contiguous phrase order in the post-filter matcher.
         expressions = []
         for idx, group in enumerate(variants):
-            joiner = operator if idx == 0 else " AND "
+            joiner = " AND " if (idx > 0 or primary_phrase) else operator
             expressions.append(
                 joiner.join(
                     "(" + " OR ".join(f'"{form}"' for form in forms) + ")" for forms in group
                 )
             )
         combine = all if match == "all" else any
-        normalize = _strip_accents if accent_insensitive else _romanian_text
+        if case_sensitive:
+            cased_variants = [
+                [
+                    tuple(_apply_case_pattern(raw, form) for form in forms)
+                    for raw, forms in zip(raw_group, var_group, strict=True)
+                ]
+                for raw_group, var_group in zip(groups, variants, strict=True)
+            ]
+
+            def normalize(text: str) -> str:
+                if accent_insensitive:
+                    return _strip_accents(text, preserve_case=True)
+                return unicodedata.normalize("NFC", text).translate(_CEDILLAS_CASE)
+
+            check_variants = cased_variants
+        else:
+            normalize = _strip_accents if accent_insensitive else _romanian_text
+            check_variants = variants
 
         def matcher(text: str) -> bool:
             words = _words(normalize(text))
-            word_set = set(words)
-            if combine(not word_set.isdisjoint(forms) for forms in variants[0]):
-                return True
-            return any(_has_phrase(words, alt) for alt in variants[1:])
+            if primary_phrase:
+                if _has_phrase(words, check_variants[0]):
+                    return True
+            else:
+                word_set = set(words)
+                if combine(not word_set.isdisjoint(forms) for forms in check_variants[0]):
+                    return True
+            return any(_has_phrase(words, alt) for alt in check_variants[1:])
     elif mode in ("exact", "prefix"):
         suffix = "*" if mode == "prefix" else ""
-        primary = operator.join(f'"{word}"{suffix}' for word in groups[0])
-        expressions = [primary]
-        for alt in groups[1:]:
-            if len(alt) == 1:
-                expressions.append(f'"{alt[0]}"{suffix}')
-            elif suffix:
-                # Phrase match up to final prefix token so multi-word alternatives never split.
-                expressions.append(
-                    " + ".join(f'"{word}"' for word in alt[:-1]) + f' + "{alt[-1]}"*'
-                )
-            else:
-                expressions.append(" + ".join(f'"{word}"' for word in alt))
+        if primary_phrase:
+            primary = _phrase_expr(groups[0], suffix)
+        else:
+            primary = operator.join(f'"{word}"{suffix}' for word in groups[0])
+        expressions = [primary, *(_phrase_expr(alt, suffix) for alt in groups[1:])]
+        if case_sensitive:
+
+            def norm_case(text: str) -> str:
+                if accent_insensitive:
+                    return _strip_accents(text, preserve_case=True)
+                return unicodedata.normalize("NFC", text)
+
+            norm_groups = [[norm_case(word) for word in group] for group in groups]
+            combine = all if match == "all" else any
+            is_prefix = mode == "prefix"
+
+            def matcher(text: str) -> bool:
+                words = _words(norm_case(text))
+                if primary_phrase:
+                    ok = (
+                        _has_prefix_phrase(words, norm_groups[0])
+                        if is_prefix
+                        else _has_phrase(words, [(w,) for w in norm_groups[0]])
+                    )
+                    if ok:
+                        return True
+                elif is_prefix:
+                    if combine(any(w.startswith(term) for w in words) for term in norm_groups[0]):
+                        return True
+                else:
+                    word_set = set(words)
+                    if combine(term in word_set for term in norm_groups[0]):
+                        return True
+                for alt in norm_groups[1:]:
+                    if is_prefix:
+                        if _has_prefix_phrase(words, alt):
+                            return True
+                    elif _has_phrase(words, [(w,) for w in alt]):
+                        return True
+                return False
     else:
         raise ValueError("Expected word_mode exact, prefix, romanian or substring")
     if len(expressions) == 1:
@@ -218,11 +326,26 @@ def _fold(text: str) -> str:
 
 
 def _substring_matcher(
-    groups: list[list[str]], match: Match, *, accent_insensitive: bool = False
+    groups: list[list[str]],
+    match: Match,
+    *,
+    accent_insensitive: bool = False,
+    case_sensitive: bool = False,
 ) -> Callable[[str], bool]:
-    normalize = _strip_accents if accent_insensitive else _fold
+    primary_phrase = match == "phrase" or (match == "any" and len(groups) > 1)
+
+    def normalize(text: str) -> str:
+        if accent_insensitive:
+            return _strip_accents(text, preserve_case=case_sensitive)
+        return unicodedata.normalize("NFC", text) if case_sensitive else _fold(text)
+
     primary = [normalize(word) for word in groups[0]]
     combine = all if match == "all" else any
+    primary_regex = (
+        re.compile(r"[^\w]+".join(re.escape(word) for word in primary))
+        if primary_phrase and len(primary) > 1
+        else None
+    )
     alt_single = [normalize(alt[0]) for alt in groups[1:] if len(alt) == 1]
     alt_phrases = [
         re.compile(r"[^\w]+".join(re.escape(normalize(word)) for word in alt))
@@ -232,13 +355,29 @@ def _substring_matcher(
 
     def matches(text: str) -> bool:
         folded = normalize(text)
-        if combine(word in folded for word in primary):
+        if primary_regex is not None:
+            if primary_regex.search(folded) is not None:
+                return True
+        elif combine(word in folded for word in primary):
             return True
         if any(word in folded for word in alt_single):
             return True
         return any(pattern.search(folded) is not None for pattern in alt_phrases)
 
     return matches
+
+
+def language_condition(language: str) -> tuple[str, list[str]]:
+    tag = TypeAdapter(Language).validate_python(language).lower()
+    glob = tag + "-*"
+    sql = (
+        "((p.language IS NOT NULL AND (lower(p.language)=? OR lower(p.language) GLOB ?)) "
+        "OR (p.language IS NULL AND ("
+        "(s.language IS NOT NULL AND (lower(s.language)=? OR lower(s.language) GLOB ?)) "
+        "OR (s.languages IS NOT NULL AND EXISTS ("
+        "SELECT 1 FROM json_each(s.languages) WHERE lower(value)=? OR lower(value) GLOB ?)))))"
+    )
+    return sql, [tag, glob, tag, glob, tag, glob]
 
 
 def search_clause(
@@ -252,6 +391,7 @@ def search_clause(
     alternatives: Alternatives | None = None,
     videos: list[str] | None = None,
     accent_insensitive: bool = False,
+    case_sensitive: bool = False,
 ) -> tuple[str, list[Any], Callable[[str], bool] | None]:
     conditions = []
     params: list[Any] = []
@@ -270,18 +410,28 @@ def search_clause(
             conditions.append(f"{field}=?")
             params.append(value)
     if language is not None:
-        tag = TypeAdapter(Language).validate_python(language).lower()
-        field = "lower(coalesce(p.language,s.language))"
-        conditions.append(f"({field}=? OR {field} GLOB ?)")
-        params.extend([tag, tag + "-*"])
+        lang_sql, lang_params = language_condition(language)
+        conditions.append(lang_sql)
+        params.extend(lang_params)
 
     groups = _groups(query, alternatives, match)
     if word_mode == "substring":
-        matcher = _substring_matcher(groups, match, accent_insensitive=accent_insensitive)
+        matcher = _substring_matcher(
+            groups,
+            match,
+            accent_insensitive=accent_insensitive,
+            case_sensitive=case_sensitive,
+        )
         join, order = "", "p.id"
     else:
         conditions.append("transcript_fts MATCH ?")
-        expression, matcher = _fts(groups, match, word_mode, accent_insensitive=accent_insensitive)
+        expression, matcher = _fts(
+            groups,
+            match,
+            word_mode,
+            accent_insensitive=accent_insensitive,
+            case_sensitive=case_sensitive,
+        )
         params.append(expression)
         join = "JOIN transcript_fts ON transcript_fts.rowid=p.id "
         order = "bm25(transcript_fts),p.id"

@@ -10,7 +10,17 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from .config import Settings
-from .evidence import ID, Chapters, Language, Origin, Provenance, Receipt, Segment, video_id
+from .evidence import (
+    ID,
+    Chapters,
+    Language,
+    Languages,
+    Origin,
+    Provenance,
+    Receipt,
+    Segment,
+    video_id,
+)
 from .imports import MEDIA, open_import, read_import
 from .investigations import Investigations
 from .jobs import Jobs
@@ -28,12 +38,14 @@ class BatchIngestItem(BaseModel):
     file: str = Field(min_length=1, max_length=1024)
     origin: Origin | None = None
     language: Language | None = None
+    languages: Languages | None = None
     channel: str | None = Field(None, min_length=1, max_length=256)
     title: str | None = Field(None, min_length=1, max_length=256)
     published_at: str | None = Field(None, max_length=64)
     duration: float | None = Field(None, gt=0, le=1e9)
     chapters: Chapters | None = None
     enrich: bool | None = None
+    no_expiry: bool | None = None
 
 
 class BatchIngestRequest(BaseModel):
@@ -49,9 +61,11 @@ class BatchIngestRequest(BaseModel):
     )
     origin: Origin | None = None
     language: Language | None = None
+    languages: Languages | None = None
     channel: str | None = Field(None, min_length=1, max_length=256)
     published_at: str | None = Field(None, max_length=64)
     enrich: bool = False
+    no_expiry: bool = False
     stop_on_error: bool = False
 
     @model_validator(mode="after")
@@ -131,8 +145,10 @@ class Investigator:
         track_id: str | None = None,
         segments: list[Segment] | None = None,
         language: str | None = None,
+        languages: Languages | None = None,
         duration: float | None = None,
         enrich: bool = False,
+        no_expiry: bool = False,
         chapters: Chapters | None = None,
         channel: str | None = None,
         title: str | None = None,
@@ -144,6 +160,8 @@ class Investigator:
             raise ValueError("Supply exactly one of file, track_id or segments")
         if duration is not None and (not file or not file.lower().endswith(".txt")):
             raise ValueError("Duration applies only to .txt imports")
+        if no_expiry and track_id is not None:
+            raise ValueError("no_expiry applies only to local imports, not live YouTube captions")
         if enrich and any(value is not None for value in (channel, title, published_at)):
             raise ValueError("Supply channel/title/published_at or enrich=true, not both")
         if published_at is not None:
@@ -153,15 +171,22 @@ class Investigator:
                 raise ValueError("published_at must be an ISO-8601 date or timestamp") from None
         if language:
             TypeAdapter(Language).validate_python(language)
+        if languages is not None:
+            validated_langs = TypeAdapter(Languages).validate_python(languages)
+            merged = [language, *validated_langs] if language else validated_langs
+            languages = list(dict.fromkeys(merged))
+            if language is None:
+                language = languages[0]
         meta = Provenance(
             origin=origin,
             language=language,
+            languages=languages,
             channel=channel,
             title=title,
             published_at=published_at,
         )
         if track_id is not None:
-            if language is not None:
+            if language is not None or languages is not None:
                 raise ValueError("Caption language comes from the selected track")
             with _caption_import(self.store, v, track_id, origin, enrich) as check_owner:
                 if enrich:
@@ -216,7 +241,13 @@ class Investigator:
                 raise ValueError("Unsupported transcript or media extension")
         assert segments is not None
         return self.store.save(
-            v, segments, meta, chapters=chapters, enriched=enrich, refreshing=_refreshing
+            v,
+            segments,
+            meta,
+            chapters=chapters,
+            enriched=enrich,
+            no_expiry=no_expiry,
+            refreshing=_refreshing,
         )
 
     def ingest_batch(self, request: BatchIngestRequest) -> dict:
@@ -231,6 +262,7 @@ class Investigator:
         failed = 0
         for item in entries:
             item_enrich = request.enrich if item.enrich is None else item.enrich
+            item_no_expiry = request.no_expiry if item.no_expiry is None else item.no_expiry
             item_channel = None if item_enrich else (item.channel or request.channel)
             item_published = None if item_enrich else (item.published_at or request.published_at)
             item_title = None if item_enrich else item.title
@@ -241,9 +273,11 @@ class Investigator:
                     item.origin or request.origin or "",
                     file=item.file,
                     language=item.language or request.language,
+                    languages=item.languages or request.languages,
                     duration=item.duration,
                     chapters=item.chapters,
                     enrich=item_enrich,
+                    no_expiry=item_no_expiry,
                     channel=item_channel,
                     title=item_title,
                     published_at=item_published,

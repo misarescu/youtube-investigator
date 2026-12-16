@@ -1,4 +1,5 @@
 import itertools
+import json
 import re
 from typing import Annotated, Literal
 from urllib.parse import parse_qs, urlsplit
@@ -7,6 +8,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 ID = re.compile(r"[A-Za-z0-9_-]{11}")
 Language = Annotated[str, Field(pattern=r"^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$")]
+Languages = Annotated[list[Language], Field(min_length=1, max_length=16)]
 Origin = Annotated[str, Field(min_length=1, max_length=1024, pattern=r"\S")]
 SourceId = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Limit = Annotated[int, Field(ge=1, le=100)]
@@ -102,6 +104,7 @@ class Provenance(BaseModel):
     title: str | None = Field(None, min_length=1, max_length=256)
     published_at: str | None = Field(None, max_length=64)
     language: Language | None = None
+    languages: Languages | None = None
     extraction_method: str = "import"
     track_id: str | None = None
     model: str | None = None
@@ -113,6 +116,22 @@ class Provenance(BaseModel):
     def parse_acquisition(cls, value):
         # SQLite stores the optional acquisition record as a single JSON value.
         return Acquisition.model_validate_json(value) if isinstance(value, str) else value
+
+    @field_validator("languages", mode="before")
+    @classmethod
+    def parse_languages(cls, value):
+        if isinstance(value, str):
+            value = json.loads(value)
+        if isinstance(value, list):
+            seen = set()
+            deduped = []
+            for item in value:
+                key = item.lower() if isinstance(item, str) else item
+                if key not in seen:
+                    seen.add(key)
+                    deduped.append(item)
+            return deduped
+        return value
 
 
 class Receipt(BaseModel):

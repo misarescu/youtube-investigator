@@ -25,21 +25,27 @@ def test_one_call_and_limits(app):
     result = investigate(app, RunRequest(**PLAN))
     assert result["state"] == "complete" and result["results"]["total"] == 1
     assert result["results"]["items"][0][2] == 12 and not result["incomplete"]
-    local = investigate(app, RunRequest(search={"query": "revenue"}))
+    local = investigate(app, RunRequest(search={"query": "revenue", "limit": 1, "save": True}))
     assert local["results"]["total"] == 2
+    # Paging (partial=True) must not mark coverage as incomplete when search is not truncated.
+    assert local["results"]["partial"] is True and local["results"]["truncated"] is False
     assert local["run_id"] and local["scope"] == "local_index"
     assert local["coverage"]["indexed"] == 2
     assert set(local["coverage"]["accessible"]) == {VIDEO, "bbbbbbbbbbb"}
     assert not local["incomplete"]
-    # Local runs support uniform resume and cancel via run_id.
+    # Local runs support uniform resume (reusing set_id) and cancel via run_id.
     resumed = investigate(app, RunRequest(run_id=local["run_id"]))
     assert resumed["run_id"] == local["run_id"] and resumed["results"]["total"] == 2
+    assert resumed["results"]["set_id"] == local["results"]["set_id"]
     assert investigate(app, RunRequest(run_id=local["run_id"], cancel=True))["state"] == "cancelled"
     with pytest.raises(ValueError, match="cancelled"):
         investigate(app, RunRequest(run_id=local["run_id"]))
     local_ro = investigate(app, RunRequest(search={"query": "revenue", "language": "ro"}))
     assert local_ro["coverage"]["untranslated"] == sorted([VIDEO, "bbbbbbbbbbb"])
     assert local_ro["incomplete"]
+    # Discovery without authorized_tracks labels unattempted videos as not_attempted, not inaccessible.
+    unattempted = investigate(app, RunRequest(discovery=["revenue"], search={"query": "revenue"}))
+    assert unattempted["coverage"]["not_attempted"] == []  # VIDEO already indexed above
     empty = investigate(app, RunRequest(search={"query": "revenue"}, discovery=["nomatch"]))
     assert empty["results"]["total"] == 0
     with pytest.raises(ValueError):
@@ -62,6 +68,14 @@ def test_language_gap_and_discovery_budget(app):
         app, RunRequest(discovery=["one", "two"], daily_budget=1, search={"query": "revenue"})
     )
     assert limited["budget_limited"] and limited["incomplete"] and limited["spent"] == 1
+
+
+def test_discovery_without_tracks_reports_not_attempted_not_inaccessible(app):
+    result = investigate(app, RunRequest(discovery=["revenue"], search={"query": "revenue"}))
+    assert result["coverage"]["inaccessible"] == []
+    assert result["coverage"]["not_attempted"] == [VIDEO]
+    assert result["coverage"]["unindexed"] == [VIDEO]
+    assert result["incomplete"]
 
 
 def test_recovery_and_fencing(app):
@@ -102,7 +116,8 @@ def test_real_stdio_tasks_and_run(app):
             assert claim["task_id"] == created["task_id"]
             found = await call("investigate", **PLAN)
             report = await call("analyze", set_id=found["results"]["set_id"])
-            reference = report["evidence"][0]["evidence_id"]
+            assert report["format"] == "compact"
+            reference = report["claims"][0]["evidence_id"]
             bundle = await call(
                 "export_evidence", confirm=True, evidence_ids=[reference], format="bundle"
             )

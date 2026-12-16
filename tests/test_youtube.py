@@ -257,3 +257,32 @@ def test_disabled_comments():
     with pytest.raises(ProviderError, match="disabled comments") as error:
         yt.comments(V)
     assert error.value.status == 403
+
+
+def test_channel_handle_resolution_and_fixture_channel_notice(app):
+    calls = []
+
+    def handler(request):
+        calls.append((request.url.path.split("/")[-1], dict(request.url.params)))
+        if request.url.path.endswith("/channels"):
+            if request.url.params.get("forHandle") == "@ARTEtvDocumentare":
+                return httpx.Response(200, json={"items": [{"id": CHANNEL}]})
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(200, json={"items": [ITEM]})
+
+    yt = provider(handler)
+    assert yt.resolve_channel(CHANNEL) == CHANNEL
+    assert not calls
+    assert yt.resolve_channel("@ARTEtvDocumentare") == CHANNEL
+    assert yt.resolve_channel("@ARTEtvDocumentare") == CHANNEL
+    assert len(calls) == 1
+    with pytest.raises(ProviderError, match="not found") as err:
+        yt.resolve_channel("@UnknownHandle")
+    assert err.value.status == 404
+
+    # Fixture provider resolves its synthetic handle and reports a clear error for live channels.
+    assert app.provider.resolve_channel("@SyntheticResearchChannel") == CHANNEL
+    with pytest.raises(ProviderError, match="YOUTUBE_PROVIDER=fixture"):
+        app.provider.resolve_channel("@ARTEtvDocumentare")
+    with pytest.raises(ProviderError, match="YOUTUBE_PROVIDER=fixture"):
+        app.provider.search(Discovery(channel_id="UC" + "1" * 22))

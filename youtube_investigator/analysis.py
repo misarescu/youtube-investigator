@@ -20,6 +20,10 @@ class Entity(BaseModel):
     name: Label
     kind: Literal["person", "organization", "place", "legislation", "other"] = "other"
     aliases: list[Label] = Field(default_factory=list, max_length=10)
+    case_sensitive: bool | None = Field(
+        None,
+        description="Match exact case. Default null auto-enables case-sensitive matching for 2–3 letter all-caps acronyms (e.g. AI, IA, EU).",
+    )
 
 
 class SpeakerMapping(BaseModel):
@@ -38,7 +42,7 @@ class AnalysisRequest(BaseModel):
     entities: list[Entity | Label] = Field(default_factory=list, max_length=32)
     speaker_mappings: list[SpeakerMapping] = Field(default_factory=list, max_length=100)
     near_threshold: float = Field(0.75, ge=0.5, le=1, strict=True)
-    format: Literal["full", "compact"] = "full"
+    format: Literal["compact", "full"] = "compact"
 
     @field_validator("entities", mode="after")
     @classmethod
@@ -200,6 +204,79 @@ _NON_PLACE_WORDS = {
     "it",
     "pc",
     "tv",
+    "ia",
+    "home",
+    "home alone",
+    "internet",
+    "web",
+    "christmas",
+    "easter",
+    "crăciun",
+    "paște",
+    "polish",
+    "facebook",
+    "twitter",
+    "tiktok",
+    "instagram",
+    "telegram",
+    "whatsapp",
+    "reddit",
+    "wikipedia",
+    "netflix",
+    "arte",
+    "bbc",
+    "cnn",
+    "janvier",
+    "février",
+    "fevrier",
+    "mars",
+    "avril",
+    "juin",
+    "juillet",
+    "août",
+    "aout",
+    "décembre",
+    "decembre",
+    "lundi",
+    "mardi",
+    "mercredi",
+    "jeudi",
+    "vendredi",
+    "samedi",
+    "dimanche",
+}
+_INSTITUTION_WORDS = {
+    "parlament",
+    "parlamentul",
+    "parlamentului",
+    "parliament",
+    "parlement",
+    "senat",
+    "senatul",
+    "senate",
+    "congress",
+    "congres",
+    "guvern",
+    "guvernul",
+    "government",
+    "gouvernement",
+    "comisia",
+    "commission",
+    "consiliul",
+    "council",
+    "conseil",
+    "ministerul",
+    "ministry",
+    "ministère",
+    "partidul",
+    "party",
+    "parti",
+    "curtea",
+    "court",
+    "tribunal",
+    "nato",
+    "unesco",
+    "unicef",
 }
 _ORG_SUFFIXES = {
     "inc",
@@ -238,17 +315,26 @@ _STOP = set(_STOP_WORDS.split())
 
 
 def _is_place_candidate(
+    text: str,
+    prep_start: int,
+    preposition: str,
     candidate: str,
     start: int,
     end: int,
     non_place_names: set[str],
     non_place_spans: list[tuple[int, int]],
 ) -> bool:
+    # A capitalized preposition inside a proper name (e.g. "Marin La Pen") is not a place cue.
+    if preposition[:1].isupper():
+        before = text[:prep_start].rstrip()
+        if before and before[-1] not in ".!?:;\n([\"'“‘—–-":
+            return False
     folded = candidate.casefold()
     if folded in _NON_PLACE_WORDS or folded in non_place_names:
         return False
     tokens = re.split(r"[ -]+", candidate)
-    if tokens[-1].casefold() in _ORG_SUFFIXES:
+    folded_tokens = [token.casefold() for token in tokens]
+    if folded_tokens[-1] in _ORG_SUFFIXES or any(t in _INSTITUTION_WORDS for t in folded_tokens):
         return False
     if all(token.isupper() for token in tokens) and candidate not in _PLACE_ABBREVS:
         return False
@@ -284,8 +370,16 @@ def _facts(
     masked = _FACT.sub(record, text)
     for match in _PLACE.finditer(text):
         candidate = match[1]
+        preposition = match[0].split(None, 1)[0]
         if _is_place_candidate(
-            candidate, match.start(1), match.end(1), non_place_names, non_place_spans
+            text,
+            match.start(),
+            preposition,
+            candidate,
+            match.start(1),
+            match.end(1),
+            non_place_names,
+            non_place_spans,
         ):
             facts.append(
                 {
@@ -298,14 +392,31 @@ def _facts(
     return sorted(facts, key=lambda item: item["start"]), masked
 
 
+def _entity_is_case_sensitive(term: str, explicit: bool | None) -> bool:
+    if explicit is not None:
+        return explicit
+    return 2 <= len(term) <= 3 and term.isalpha() and term.isupper()
+
+
 def _dictionary(entities: list[Entity]) -> list[tuple[re.Pattern, list[int]]]:
-    names = {}
+    names: dict[tuple[str, bool], list[int]] = {}
     for index, entity in enumerate(entities):
-        for name in dict.fromkeys(n.lower() for n in [entity.name, *entity.aliases]):
-            names.setdefault(name, []).append(index)
+        seen: set[tuple[str, bool]] = set()
+        for raw in [entity.name, *entity.aliases]:
+            sensitive = _entity_is_case_sensitive(raw, entity.case_sensitive)
+            key = (raw if sensitive else raw.lower(), sensitive)
+            if key not in seen:
+                seen.add(key)
+                names.setdefault(key, []).append(index)
     return [
-        (re.compile(r"(?<!\w)" + re.escape(name) + r"(?!\w)", re.IGNORECASE), candidates)
-        for name, candidates in names.items()
+        (
+            re.compile(
+                r"(?<!\w)" + re.escape(name) + r"(?!\w)",
+                0 if sensitive else re.IGNORECASE,
+            ),
+            candidates,
+        )
+        for (name, sensitive), candidates in names.items()
     ]
 
 

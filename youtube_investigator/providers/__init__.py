@@ -7,6 +7,14 @@ from ..config import Settings
 from ..evidence import Language
 
 ChannelId = Annotated[str, Field(pattern=r"^UC[a-zA-Z0-9_-]{22}$", max_length=24)]
+ChannelRef = Annotated[
+    str,
+    Field(
+        pattern=r"^(?:UC[a-zA-Z0-9_-]{22}|@[a-zA-Z0-9_.-]{3,30})$",
+        max_length=31,
+        description="YouTube channel ID (UC...) or @handle.",
+    ),
+]
 PageSize = Annotated[int, Field(ge=1, le=50)]
 PageToken = Annotated[str, Field(min_length=1, max_length=512)]
 TrackId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,256}={0,2}$")]
@@ -78,6 +86,7 @@ class Provider(Protocol):
         """Call reserve once immediately before an uncached search request."""
         ...
 
+    def resolve_channel(self, channel: str) -> str: ...
     def metadata(self, video: str, *, fresh: bool = False) -> dict: ...
     def comments(self, video: str, limit: int, page_token: str | None) -> CommentPage: ...
     def tracks(self, video: str) -> list[Track]: ...

@@ -42,7 +42,7 @@ Romanian mode expands the `-ărie` and `-itate` families and selected consonant 
 
 Substring mode bypasses the FTS5 word boundaries for scripts without spaces. A connection-local SQLite function applies Unicode case folding and NFC normalization to each candidate and tests the same groups before pagination. It scans in passage ID order, without BM25 ranking. Language inventory and filters use segment tags with a source fallback. Inventory groups by the full lowercased tag. Search matches that tag and descendants separated by a hyphen. Neither operation infers language or requests translations from an external service.
 
-## Multi-agent migrations in v0.10–v0.11
+## Multi-agent migrations in v0.10–v0.12
 
 The core search, lookup, transcript and context readers admit `READER_POOL_SIZE`
 simultaneous SQLite connections per process per absolute database path (default
@@ -57,7 +57,7 @@ Other paths, including writes, still use per-operation connections. Stop clients
 before restoring or replacing a database. This optimization does not pool across
 stdio subprocesses or provide a shared filesystem protocol.
 
-Schema 6 adds subscriber handles for existing job IDs, shared provider coordination and citation-only result sets. Schema 7 adds bounded runs, cooperative tasks, dependencies and history. Schema 8 adds findings and independent reviews. Deleting any referenced source removes the entire dependent interpretation and review history. Reads check all referenced deadlines. Schema 9 adds monitor state, deltas and a transactional metadata change feed. Schema 10 adds audit records and counters. Schema 11 adds nullable `title` and `enriched` (default 0, backfilled to 1 for previously enriched expiring non-caption sources) to `sources`, allowing local imports to carry caller-supplied `channel`/`title`/`published_at` without triggering the 30-day API deadline. All upgrades run in the same migration transaction without recomputing source hashes or citation ordinals. Keep a pre-upgrade backup; there is no downgrade command.
+Schema 6 adds subscriber handles for existing job IDs, shared provider coordination and citation-only result sets. Schema 7 adds bounded runs, cooperative tasks, dependencies and history. Schema 8 adds findings and independent reviews. Deleting any referenced source removes the entire dependent interpretation and review history. Reads check all referenced deadlines. Schema 9 adds monitor state, deltas and a transactional metadata change feed. Schema 10 adds audit records and counters. Schema 11 adds nullable `title` and `enriched` (default 0, backfilled to 1 for previously enriched expiring non-caption sources) to `sources`, allowing local imports to carry caller-supplied `channel`/`title`/`published_at` without triggering the 30-day API deadline. Schema 12 adds nullable JSON `languages` to `sources` for mixed-language recordings; `search.py`, `sources.py` and `semantic.py` match both `s.language` and `json_each(s.languages)` when no per-segment `p.language` override is present. All upgrades run in the same migration transaction without recomputing source hashes or citation ordinals. Keep a pre-upgrade backup; there is no downgrade command.
 
 New v0.11 imports sort segments stably by `start` only so equal-start cues preserve input order; existing upgraded databases keep their stored ordinals and hashes unchanged. Search phrase-matches multi-word alternatives even with `match="any"`, strips English possessives (`'s`), rejects uppercase boolean `OR` with a hint, returns friendly empty-query errors, and adds `accent_insensitive=true` for `romanian` and `substring` modes. Local-only `investigate` persists a zero-budget completed run row so `run_id`, resume, cancel and `coverage` work uniformly. `MCP_TEXT_CONTENT` (`pretty`, `compact`, `omit`) controls duplicate text blocks alongside `structuredContent`. Worker children apply `WORKER_NICE`, `WHISPER_CPU_THREADS`, `FFMPEG_THREADS` and optional `JOB_CPU_SECONDS`.
 
@@ -204,7 +204,19 @@ to schema 11, preserving existing citations, hashes and `enriched` flags, and
 verified rollback on failure. The [pooled HTTP benchmark](docs/benchmark.md#v011-pooled-http-concurrency-check)
 passed all steady targets over in-process ASGI with WAL and an 8-connection read
 pool (80.6 calls/s at 8 clients, 160.5 calls/s at 32 clients, 82.8% compact byte
-reduction with clickable `youtu.be` URLs and zero errors). Docker matrix,
-container image builds, loopback TCP `--http` benchmarks outside the sandbox,
-live YouTube OAuth caption downloads, fresh speech-model inference and
-container vulnerability scans remain unverified in this run.
+reduction with clickable `youtu.be` URLs and zero errors). Docker matrix, container image builds, loopback TCP `--http` benchmarks outside
+the sandbox, live YouTube OAuth caption downloads, fresh speech-model inference
+and container vulnerability scans remain unverified in this run.
+
+### v0.12 local verification on 2026-12-16
+
+On macOS arm64 with Python 3.12.16 and SQLite 3.54.1, `sh scripts/check.sh` passed
+303 pytest cases (including both FFmpeg `fd` cases and the NumPy Whisper adapter
+case, zero skips), three compatibility unittests, both Ruff checks, and the
+offline MCP and fixture caption smoke examples. All 44 MCP tools advertised
+structured output schemas and replayed `contracts/v3.json` cleanly while
+preserving `contracts/v2.json`, `contracts/v1.json`, and all v0.1/v0.11 source
+hashes. Schema upgrade tests verified transactional migrations from schemas
+3, 4, 5 and 10 to schema 12. Live YouTube `@handle` resolution, container builds,
+live OAuth captions, fresh speech-model inference and container vulnerability
+scans remain unverified in this run.

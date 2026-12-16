@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .evidence import Language, Limit, Offset, SourceId, video_id
 from .operations import savings
-from .search import Alternatives, Match, WordMode
+from .search import Alternatives, Match, WordMode, acronym_warnings
 from .storage import Store
 
 SCHEMA = (
@@ -31,6 +31,7 @@ class ResultRequest(BaseModel):
     word_mode: WordMode = "exact"
     match: Match = "all"
     accent_insensitive: bool = False
+    case_sensitive: bool = False
     evidence_ids: list[Citation] | None = Field(None, min_length=1, max_length=100)
     set_id: SetId | None = None
     operation: Literal["union", "intersection", "exclude"] | None = None
@@ -59,6 +60,7 @@ class ResultRequest(BaseModel):
             or self.word_mode != "exact"
             or self.match != "all"
             or self.accent_insensitive
+            or self.case_sensitive
         ):
             raise ValueError("Search controls require query")
         if self.video is not None:
@@ -191,10 +193,24 @@ def page(
     return best
 
 
+def _matches_language(row: dict, language: str) -> bool:
+    prefix = language.lower() + "-"
+    primary = row.get("language")
+    if primary and (primary.lower() + "-").startswith(prefix):
+        return True
+    langs = row.get("languages") or []
+    return any((tag.lower() + "-").startswith(prefix) for tag in langs)
+
+
 def research_results(
-    store: Store, request: ResultRequest, *, videos: list[str] | None = None
+    store: Store,
+    request: ResultRequest,
+    *,
+    videos: list[str] | None = None,
+    reuse_set_id: str | None = None,
 ) -> dict:
     truncated = False
+    warnings: list[str] = []
     if request.query is not None:
         if not request.query.strip():
             raise ValueError("Search query cannot be empty. Provide at least one word to search.")
@@ -209,9 +225,13 @@ def research_results(
             match=request.match,
             word_mode=request.word_mode,
             accent_insensitive=request.accent_insensitive,
+            case_sensitive=request.case_sensitive,
         )
         ids = [row["evidence_id"] for row in hits[:100]]
         truncated = len(hits) > 100
+        warnings = acronym_warnings(
+            request.query, request.alternatives, case_sensitive=request.case_sensitive
+        )
     elif request.set_id:
         ids, truncated = load_set(store, request.set_id)
     else:
@@ -233,10 +253,7 @@ def research_results(
             if value is not None:
                 rows = [row for row in rows if row[field] == value]
         if request.language:
-            prefix = request.language.lower() + "-"
-            rows = [
-                row for row in rows if ((row["language"] or "").lower() + "-").startswith(prefix)
-            ]
+            rows = [row for row in rows if _matches_language(row, request.language)]
     if request.sort == "time":
         rows.sort(
             key=lambda row: (row["video_id"], row["start"], int(row["evidence_id"].split(":")[1]))
@@ -253,5 +270,16 @@ def research_results(
         is_query_search=bool(request.query and not request.other_id),
     )
     if request.save:
-        result["set_id"] = save_set(store, [row["evidence_id"] for row in rows], truncated)
+        final_ids = [row["evidence_id"] for row in rows]
+        reused = None
+        if reuse_set_id:
+            try:
+                existing_ids, existing_truncated = load_set(store, reuse_set_id)
+                if existing_ids == final_ids and existing_truncated == truncated:
+                    reused = reuse_set_id
+            except ValueError:
+                reused = None
+        result["set_id"] = reused or save_set(store, final_ids, truncated)
+    if warnings:
+        result["warnings"] = warnings
     return result

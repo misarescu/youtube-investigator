@@ -32,6 +32,7 @@ def test_annotated_claims_and_originals(app):
     original = store.resolve(ids)
     request = AnalysisRequest(
         set_id=save_set(store, ids, partial=True),
+        format="full",
         entities=[
             {"name": "First", "kind": "organization", "aliases": ["A+B"]},
             {"name": "Second", "kind": "person", "aliases": ["a+b"]},
@@ -74,7 +75,7 @@ def test_comparisons_and_version_scoped_speakers(app):
         "Fictional revision",
     )
     ids = [first, second, third, fourth, first]
-    result = analyze(store, AnalysisRequest(evidence_ids=ids, near_threshold=0.5))
+    result = analyze(store, AnalysisRequest(evidence_ids=ids, near_threshold=0.5, format="full"))
     assert [r["evidence_id"] for r in result["evidence"]] == ids[:-1]
     assert result["format"] == "full"
     (cluster,) = result["repeated_quotes"]
@@ -90,6 +91,7 @@ def test_comparisons_and_version_scoped_speakers(app):
         store,
         AnalysisRequest(
             evidence_ids=[first, third],
+            format="full",
             speaker_mappings=[
                 {"source_id": key.split(":")[0], "speaker": "S1", "name": "Example speaker"}
                 for key in (first, third)
@@ -142,31 +144,43 @@ def test_analyze_clusters_compact_entities_and_place_filtering(app):
         "What a time to be alive, my dear fellow scholars!",
         "What a time to be alive, dear fellow scholars today!",
         "In Ianuarie at Acme Corp in Bucharest.",
+        "Marin La Pen a vorbit în Parlamentul European și în Parlament, nu la Home Alone.",
+        "Mais j'ai vu et Ai zice că AI schimbă totul.",
     ]
     ids = _save(store, texts)
     full = analyze(
         store,
         AnalysisRequest(
             evidence_ids=ids,
-            entities=["Deep Mind", {"name": "Acme Corp", "kind": "organization"}],
+            entities=["Deep Mind", "AI", {"name": "Acme Corp", "kind": "organization"}],
             near_threshold=0.75,
+            format="full",
         ),
     )
-    assert full["entities"][0] == {"name": "Deep Mind", "kind": "other", "aliases": []}
+    assert full["entities"][0] == {
+        "name": "Deep Mind",
+        "kind": "other",
+        "aliases": [],
+        "case_sensitive": None,
+    }
     places_0 = [f["text"] for f in full["claims"][0]["facts"] if f["kind"] == "place"]
     assert places_0 == ["Cluj"]
     places_5 = [f["text"] for f in full["claims"][5]["facts"] if f["kind"] == "place"]
     assert places_5 == ["Bucharest"]
+    places_6 = [f["text"] for f in full["claims"][6]["facts"] if f["kind"] == "place"]
+    assert places_6 == []
+    # Short all-caps entity "AI" matches only uppercase "AI", not "j'ai" or "Ai zice".
+    assert [m["text"] for m in full["claims"][7]["mentions"]] == ["AI"]
     # 4 similar passages cluster into 1 cluster instead of 6 pairs.
     assert len(full["repeated_quotes"]) == 1
     assert full["repeated_quotes"][0]["evidence_ids"] == ids[1:5]
+    # Compact is the default format.
     compact = analyze(
         store,
         AnalysisRequest(
             evidence_ids=ids,
-            entities=["Deep Mind", {"name": "Acme Corp", "kind": "organization"}],
+            entities=["Deep Mind", "AI", {"name": "Acme Corp", "kind": "organization"}],
             near_threshold=0.75,
-            format="compact",
         ),
     )
     assert compact["format"] == "compact"

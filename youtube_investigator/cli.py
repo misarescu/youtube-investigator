@@ -104,12 +104,20 @@ def parser() -> argparse.ArgumentParser:
     ingest.add_argument("--track-id")
     ingest.add_argument("--origin", required=True)
     ingest.add_argument("--language")
+    ingest.add_argument(
+        "--languages", help="Comma-separated BCP-47 tags for mixed-language sources (e.g. fr,pl)"
+    )
     ingest.add_argument("--duration", type=float)
     ingest.add_argument("--channel", help="Caller-supplied channel label (no 30-day API expiry)")
     ingest.add_argument("--title", help="Caller-supplied video title (no 30-day API expiry)")
     ingest.add_argument("--published-at", help="Caller-supplied ISO-8601 publication date/time")
     ingest.add_argument(
         "--enrich", action="store_true", help="Fetch channel and publication date from the provider"
+    )
+    ingest.add_argument(
+        "--no-expiry",
+        action="store_true",
+        help="Opt out of automatic 30-day expiry on enriched local imports (never live captions)",
     )
     inventory = commands.add_parser("sources")
     languages = commands.add_parser("languages", help="Count active segments by language tag")
@@ -170,6 +178,11 @@ def parser() -> argparse.ArgumentParser:
         "--accent-insensitive",
         action="store_true",
         help="Fold diacritics in romanian or substring word modes",
+    )
+    search.add_argument(
+        "--case-sensitive",
+        action="store_true",
+        help="Match exact letter case (recommended for short acronyms like AI or IA)",
     )
     for key in ("video", "source-id", "channel", "language"):
         search.add_argument("--" + key)
@@ -238,6 +251,8 @@ def run(args: argparse.Namespace):
         case "investigation-status":
             return app.investigations.status(**params).model_dump(mode="json")
         case "discover":
+            if params.get("channel_id"):
+                params["channel_id"] = app.provider.resolve_channel(params["channel_id"])
             return app.provider.search(Discovery(**params)).model_dump()
         case "metadata":
             return app.provider.metadata(args.video)
@@ -246,6 +261,10 @@ def run(args: argparse.Namespace):
         case "comments":
             return app.provider.comments(**params).model_dump()
         case "ingest":
+            if params.get("languages"):
+                params["languages"] = [
+                    tag.strip() for tag in params["languages"].split(",") if tag.strip()
+                ]
             return app.ingest(**params).model_dump()
         case "search":
             return app.store.search(**params)

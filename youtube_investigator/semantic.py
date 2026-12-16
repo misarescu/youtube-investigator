@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import sources
 from .evidence import Language, Limit, SourceId, video_id
 from .imports import read_import
-from .search import _fold, _words, keywords
+from .search import _fold, _words, keywords, language_condition
 from .storage import Store
 
 Phrase = Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
@@ -125,10 +125,9 @@ def _candidates(store: Store, request: SemanticRequest, expression: str):
         filters.append("s.video=?")
         params.append(video_id(request.video))
     if request.language:
-        field = "lower(coalesce(p.language,s.language))"
-        filters.append(f"({field}=? OR {field} GLOB ?)")
-        tag = request.language.lower()
-        params.extend([tag, tag + "-*"])
+        lang_sql, lang_params = language_condition(request.language)
+        filters.append(lang_sql)
+        params.extend(lang_params)
     with closing(store.connect()) as db:
         stamp = sources.read_snapshot(db, request.source_id)
         if not db.in_transaction:

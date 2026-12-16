@@ -22,7 +22,13 @@ Some tools advertise an open object. Runtime checks such as requiring a segment
 to end after it starts and enforcing mutually exclusive arguments also require
 behavioral tests.
 
-## Replay version 2 (v0.11+)
+## Replay version 3 (v0.12+)
+
+[The v3 golden sequence](../contracts/v3.json) supersedes the archived [v2](../contracts/v2.json) and [v1](../contracts/v1.json) sequences for v0.12+:
+
+- `Provenance`, `Source` and `Evidence` include an optional `languages` list for mixed-language sources (`null` when unset). All v2 and legacy v0.1 SHA-256 source IDs remain byte-identical.
+
+## Replay version 2 (archived v0.11)
 
 [The v2 golden sequence](../contracts/v2.json) supersedes the archived [v1 sequence](../contracts/v1.json) for v0.11+:
 

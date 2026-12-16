@@ -326,3 +326,49 @@ def test_youtube_show_transcript_parser_both_layouts_and_batch_intake(app, tmp_p
     )
     assert mixed["duplicates"] == 1 and mixed["failed"] == 1
     assert mixed["results"][1]["status"] == "error"
+
+
+def test_raw_youtube_clipboard_glued_cues_chapters_and_unparsed_rejection(app, tmp_path):
+    from youtube_investigator.parsers import parse_document
+
+    raw_clipboard = (
+        "Search transcript\n\n"
+        "Chapter 1: Opening\n"
+        "0:033 secondsAceastă filmare arată Parlamentul.\n"
+        "1:091 minute, 9 seconds[lang:fr] Mais j'ai vu la suite.\n"
+        "Chapter 2: Politicians and influencers\n"
+        "2:002 minutes[lang:pl] Dzień dobry.\n"
+        "1:02:051 hour, 2 minutes, 5 secondsClosing remarks.\n"
+    )
+    rows, chapters = parse_document(raw_clipboard.encode(), "txt", duration=3750)
+    assert [(r.start, r.end, r.text, r.language) for r in rows] == [
+        (3.0, 69.0, "Această filmare arată Parlamentul.", None),
+        (69.0, 120.0, "[lang:fr] Mais j'ai vu la suite.", "fr"),
+        (120.0, 3725.0, "[lang:pl] Dzień dobry.", "pl"),
+        (3725.0, 3750.0, "Closing remarks.", None),
+    ]
+    assert [(c.start, c.title) for c in chapters] == [
+        (3.0, "Opening"),
+        (120.0, "Politicians and influencers"),
+    ]
+    # Also ensure chapter lines inside standard timestamp-line panel TXT are not glued to cues.
+    panel_with_chapters = (
+        "Chapter 1: Intro\n"
+        "0:00\nFirst sentence.\n"
+        "0:10\nBut\n"
+        "Chapter 2: Politicians and influencers\n"
+        "0:20\nNext sentence.\n"
+    )
+    (tmp_path / "YeGbwLskmCI.txt").write_text(panel_with_chapters, encoding="utf-8")
+    receipt = app.ingest("YeGbwLskmCI", "YouTube panel", file="YeGbwLskmCI.txt")
+    cues = app.store.transcript(receipt.source_id)
+    assert [c["text"] for c in cues] == ["First sentence.", "But", "Next sentence."]
+    source = app.sources.inspect(receipt.source_id)
+    assert [(c.start, c.title) for c in source.chapters] == [
+        (0.0, "Intro"),
+        (20.0, "Politicians and influencers"),
+    ]
+    # Unrecognized timestamped text must fail visibly instead of silently storing 1 giant cue.
+    unrecognized = "Unknown custom header\n0:01foo\n0:02bar\n0:03baz\n"
+    with pytest.raises(ValueError, match="timestamped lines"):
+        parse_document(unrecognized.encode(), "txt", duration=100)

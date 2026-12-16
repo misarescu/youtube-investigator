@@ -37,17 +37,21 @@ recordings. Synchronous legacy media imports do not use that queue.
   defaults to 16. The same operator can resume with `{"run_id":"…"}` or cancel
   with `{"run_id":"…","cancel":true}`. Keep the discovery cursor under this
   workflow's control. Completed imports and previous quota charges remain.
-- Check `state`, `retry_after`, `incomplete` and `coverage`. Do not retry
-  access denial without fixing authorization. Terminal import errors are
-  reported by ID, not silently retried. Start a corrected plan if needed.
-  `budget_limited` flags a paused discovery. Completed coverage lists
-  `accessible` and `inaccessible` videos based on active local evidence.
-  A missing source may mean no import was requested. Check `failed` for
-  access denials and other import errors. With a search language, `untranslated`
-  lists indexed videos lacking any passage tagged in that language or a
-  matching subtag. No automatic translation occurs. A single tagged passage
-  cannot establish full coverage. No hits does not prove absence. A completed run can be
-  searched again against current evidence; it is not an immutable export.
+- Check `state`, `retry_after`, `incomplete` and `coverage`. `incomplete`
+  reflects coverage gaps or a truncated 100-hit search window, **not** result
+  pagination (`limit` < `total`). Resuming a local run with `save: true`
+  reuses its existing `set_id` when the matching citations have not changed.
+  Do not retry access denial without fixing authorization. Terminal import
+  errors are reported by ID, not silently retried. Start a corrected plan if
+  needed. `budget_limited` flags a paused discovery. Completed coverage lists
+  `accessible` videos, `inaccessible` videos (attempted imports that failed),
+  and `not_attempted` videos (discovered but not listed in `authorized_tracks`).
+  Check `failed` for access denials and other import errors. With a search
+  language, `untranslated` lists indexed videos lacking any passage tagged in
+  that language or a matching subtag. No automatic translation occurs. A single
+  tagged passage cannot establish full coverage. No hits does not prove absence.
+  A completed run can be searched again against current evidence; it is not an
+  immutable export.
 - For manual coordination use [leased tasks](coordination.md). Tasks describe
   work for an agent; titles and checkpoints never launch arbitrary operations.
 
@@ -105,10 +109,15 @@ and transcript offsets. Query by finding_id, evidence_id, kind or entity.
 Reviews are newest first; use reviews_limit and reviews_offset for history.
 Authenticity, quotation, attribution, corroboration and context are separate
 axes. Append a withdrawn verdict to reverse an assessment without deleting
-history. Local identity is self-asserted; remote reviewer roles are operator
-assigned. Neither review nor analysis changes an original verification status.
-All referenced sources must remain available. Deleting a source deletes
-dependent findings and reviews, not external exports.
+history. **Important:** `review_finding` only records the reviewer's attributed
+verdict and checks that referenced sources exist — it does **not** verify
+whether the cited passages actually support the finding or statement. Similarly,
+`audit_citations` checks only mechanical citation resolution, literal substring
+quotes, timestamps and adjacent context, never semantic claim support. Local
+identity is self-asserted; remote reviewer roles are operator assigned. Neither
+review nor analysis changes an original verification status. All referenced
+sources must remain available. Deleting a source deletes dependent findings and
+reviews, not external exports.
 
 ## Operations
 

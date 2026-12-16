@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Annotated
 from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, field_validator
 
 from .evidence import Chapters, Language, Limit, Offset, Provenance, SourceId, video_id
+from .search import language_condition
 
 if TYPE_CHECKING:
     from .storage import Store
@@ -40,11 +41,13 @@ def now() -> datetime:
 
 
 def deadlines(
-    meta: Provenance, stamp: datetime, *, enriched: bool = False
+    meta: Provenance, stamp: datetime, *, enriched: bool = False, no_expiry: bool = False
 ) -> tuple[str | None, ...]:
-    if meta.extraction_method == "youtube_captions" or (
-        enriched and meta.extraction_method != "fixture"
-    ):
+    if meta.extraction_method == "youtube_captions":
+        return tuple(
+            (stamp + timedelta(days=n)).isoformat(timespec="microseconds") for n in (0, 25, 30)
+        )
+    if enriched and not no_expiry and meta.extraction_method != "fixture":
         return tuple(
             (stamp + timedelta(days=n)).isoformat(timespec="microseconds") for n in (0, 25, 30)
         )
@@ -92,12 +95,10 @@ class Sources:
         language_filter = ""
         tags = []
         if language is not None:
-            tag = TypeAdapter(Language).validate_python(language).lower()
-            tags = [tag, tag + "-*"]
-            language_filter = """ AND EXISTS (
-                SELECT 1 FROM passages p WHERE p.source_id=s.id AND
-                (lower(coalesce(p.language,s.language))=? OR
-                 lower(coalesce(p.language,s.language)) GLOB ?))"""
+            lang_sql, tags = language_condition(language)
+            language_filter = (
+                f" AND EXISTS (SELECT 1 FROM passages p WHERE p.source_id=s.id AND {lang_sql})"
+            )
         with closing(self.store.connect()) as db:
             active = {
                 row[0]
@@ -125,21 +126,30 @@ class Sources:
         if source_id is not None:
             conditions.append("s.id=?")
             params.append(source_id)
+        where = " AND ".join(conditions)
         sql = (
-            """SELECT lower(coalesce(p.language,s.language)) AS tag, count(*) AS total
-            FROM passages p JOIN sources s ON s.id=p.source_id WHERE """
-            + " AND ".join(conditions)
-            + " GROUP BY tag ORDER BY total DESC,tag LIMIT ? OFFSET ?"
+            f"WITH tags AS ("
+            f"SELECT lower(p.language) AS tag FROM passages p JOIN sources s ON s.id=p.source_id "
+            f"WHERE {where} AND p.language IS NOT NULL "
+            f"UNION ALL "
+            f"SELECT lower(j.value) AS tag FROM passages p JOIN sources s ON s.id=p.source_id, "
+            f"json_each(s.languages) j WHERE {where} AND p.language IS NULL AND s.languages IS NOT NULL "
+            f"UNION ALL "
+            f"SELECT lower(s.language) AS tag FROM passages p JOIN sources s ON s.id=p.source_id "
+            f"WHERE {where} AND p.language IS NULL AND s.languages IS NULL"
+            f") SELECT tag, count(*) AS total FROM tags GROUP BY tag ORDER BY total DESC,tag LIMIT ? OFFSET ?"
         )
         with closing(self.store.connect()) as db:
             stamp = read_snapshot(db, source_id)
+            branch_params = [stamp, *params]
             return [
                 LanguageCount(language=row["tag"], segments=row["total"])
                 for row in db.execute(
                     sql,
                     [
-                        stamp,
-                        *params,
+                        *branch_params,
+                        *branch_params,
+                        *branch_params,
                         TypeAdapter(Limit).validate_python(limit),
                         TypeAdapter(Offset).validate_python(offset),
                     ],
@@ -183,9 +193,9 @@ class Sources:
                 conditions.append(clause)
                 params.append(date.astimezone(UTC).isoformat())
         sql = (
-            """SELECT s.id source_id,s.video video_id,s.added,s.origin,s.language,s.channel,
-            s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,
-            s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,s.chapters,
+            """SELECT s.id source_id,s.video video_id,s.added,s.origin,s.language,s.languages,
+            s.channel,s.title,s.published_at,s.extraction_method,s.track_id,s.model,
+            s.model_revision,s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,s.chapters,
             (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments
             FROM sources s WHERE """
             + " AND ".join(conditions)

@@ -7,12 +7,31 @@ from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from .evidence import Chapters, Segment
+from .evidence import Chapter, Chapters, Segment
 
 Format = Literal["json", "srt", "vtt", "txt", "yt_transcript"]
 _TIME = re.compile(r"(?:(\d{2,5}):)?([0-5]\d):([0-5]\d)([.,])(\d{3})", re.ASCII)
+_YT_TS_PREFIX = re.compile(r"^[ \t]*(\d{1,3}):([0-5]\d)(?::([0-5]\d))?", re.ASCII)
 _YT_TIME_LINE = re.compile(r"^[ \t]*(\d{1,3}):([0-5]\d)(?::([0-5]\d))?[ \t]*$", re.ASCII)
 _YT_INLINE = re.compile(r"^[ \t]*(\d{1,3}):([0-5]\d)(?::([0-5]\d))?[ \t]+(\S.*)$", re.ASCII)
+_YT_CHAPTER = re.compile(
+    r"^[ \t]*(?:chapter|capitolul|chapitre|kapitel|capítulo)\s+\d+\s*[:\-–—]\s*(\S.*)$",
+    re.IGNORECASE,
+)
+_YT_UI_HEADERS = {
+    "search transcript",
+    "transcript",
+    "in this video",
+    "caută în transcriere",
+    "rechercher dans la transcription",
+    "transkript durchsuchen",
+    "buscar en la transcripción",
+}
+_LANG_TAG = re.compile(r"^\[lang:([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8}){0,4})\](?:\s|$)")
+_HOUR_UNIT = r"(?:hours?|heures?|ore|oră|ora|stunden?|horas?)"
+_MIN_UNIT = r"(?:minutes?|minute|minut|minuten?|minutos?)"
+_SEC_UNIT = r"(?:seconds?|secondes?|secunde|secundă|secunda|sekunden?|segundos?)"
+_LABEL_SEP = r"(?:,\s*|\s+(?:and|et|și|si|und|y)\s+|\s+)"
 
 
 def _reason(error: ValidationError) -> str:
@@ -27,63 +46,174 @@ def _seconds(value: str, vtt: bool) -> float:
     return int(match[1] or 0) * 3600 + int(match[2]) * 60 + int(match[3]) + int(match[5]) / 1000
 
 
-def _yt_seconds(match: re.Match) -> float:
+def _yt_hms(match: re.Match) -> tuple[int, int, int]:
     first, second, third = match.group(1), match.group(2), match.group(3)
     if third is not None:
-        return float(int(first) * 3600 + int(second) * 60 + int(third))
-    return float(int(first) * 60 + int(second))
+        return int(first), int(second), int(third)
+    return 0, int(first), int(second)
+
+
+def _yt_seconds(match: re.Match) -> float:
+    hours, minutes, seconds = _yt_hms(match)
+    return float(hours * 3600 + minutes * 60 + seconds)
+
+
+def _spoken_label_regex(hours: int, minutes: int, seconds: int) -> re.Pattern:
+    parts: list[str] = []
+    if hours:
+        parts.append(rf"{hours}\s+{_HOUR_UNIT}")
+    if minutes:
+        parts.append(rf"{minutes}\s+{_MIN_UNIT}")
+    elif hours and not seconds:
+        parts.append(rf"(?:0\s+{_MIN_UNIT})?")
+    if seconds or not (hours or minutes):
+        parts.append(rf"{seconds}\s+{_SEC_UNIT}")
+    required = [p for p in parts if not p.startswith("(?:")]
+    pattern = _LABEL_SEP.join(required)
+    if (hours or minutes) and not seconds:
+        pattern = rf"{pattern}(?:{_LABEL_SEP}0\s+{_SEC_UNIT})?"
+    return re.compile(rf"^{pattern}", re.IGNORECASE)
+
+
+def _match_glued_cue(line: str) -> tuple[float, str] | None:
+    """Match YouTube clipboard cues like '0:033 secondsText' or '1:091 minute, 9 secondsText'."""
+    ts = _YT_TS_PREFIX.match(line)
+    if not ts:
+        return None
+    rest = line[ts.end() :].lstrip(" \t")
+    if not rest:
+        return None
+    hours, minutes, seconds = _yt_hms(ts)
+    label = _spoken_label_regex(hours, minutes, seconds).match(rest)
+    if not label:
+        return None
+    body = rest[label.end() :].lstrip(" \t")
+    return float(hours * 3600 + minutes * 60 + seconds), body
+
+
+def _is_ui_header(line: str) -> bool:
+    return line.strip().casefold() in _YT_UI_HEADERS
 
 
 def is_youtube_transcript(text: str) -> bool:
-    """Detect YouTube 'Show transcript' panel text (timestamp-line or inline layout)."""
+    """Detect YouTube 'Show transcript' panel text (standalone, inline or glued clipboard layout)."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = [line for line in normalized.split("\n") if line.strip()]
-    if not lines:
+    idx = 0
+    while idx < len(lines) and (_is_ui_header(lines[idx]) or _YT_CHAPTER.match(lines[idx])):
+        idx += 1
+    if idx >= len(lines):
         return False
-    if _YT_TIME_LINE.match(lines[0]):
+    first = lines[idx]
+    if _YT_TIME_LINE.match(first) or _match_glued_cue(first) is not None:
         return True
-    if _YT_INLINE.match(lines[0]):
-        timed = sum(bool(_YT_INLINE.match(line) or _YT_TIME_LINE.match(line)) for line in lines)
+    if _YT_INLINE.match(first):
+        timed = sum(
+            bool(
+                _YT_INLINE.match(line)
+                or _YT_TIME_LINE.match(line)
+                or _match_glued_cue(line) is not None
+            )
+            for line in lines[idx:]
+        )
         return timed >= 2
     return False
 
 
+def _looks_like_unparsed_timestamped_text(text: str) -> bool:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    count = sum(bool(_YT_TS_PREFIX.match(line)) for line in normalized.split("\n"))
+    return count >= 3
+
+
 def _youtube_transcript(
     text: str, *, max_segments: int, duration: float | None = None
-) -> list[Segment]:
+) -> tuple[list[Segment], Chapters]:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    entries: list[tuple[float, list[str]]] = []
+    entries: list[tuple[float, tuple[int, int, int], list[str]]] = []
+    chapters: list[Chapter] = []
+    pending_chapter: str | None = None
+    seen_content = False
+
+    def attach_chapter(start: float) -> None:
+        nonlocal pending_chapter
+        if pending_chapter is None:
+            return
+        try:
+            chapters.append(Chapter(start=start, title=pending_chapter))
+        except ValidationError as exc:
+            raise ValueError(f"Invalid chapter heading. {_reason(exc)}") from None
+        pending_chapter = None
+
     for line in normalized.split("\n"):
-        if match := _YT_TIME_LINE.match(line):
-            if entries and not entries[-1][1]:
-                raise ValueError(f"Empty cue in YouTube transcript entry {len(entries)}")
-            if len(entries) >= max_segments:
-                raise ValueError("Too many segments")
-            entries.append((_yt_seconds(match), []))
-        elif match := _YT_INLINE.match(line):
-            if entries and not entries[-1][1]:
-                raise ValueError(f"Empty cue in YouTube transcript entry {len(entries)}")
-            if len(entries) >= max_segments:
-                raise ValueError("Too many segments")
-            entries.append((_yt_seconds(match), [match.group(4)]))
-        elif not line.strip():
+        if not line.strip():
             continue
-        else:
-            if not entries:
-                raise ValueError("Expected a timestamp before YouTube transcript text")
-            entries[-1][1].append(line)
+        if not seen_content and _is_ui_header(line):
+            continue
+        if chap := _YT_CHAPTER.match(line):
+            seen_content = True
+            if entries and not entries[-1][2]:
+                raise ValueError(f"Empty cue in YouTube transcript entry {len(entries)}")
+            if pending_chapter is not None:
+                raise ValueError("Consecutive chapter headings without transcript cues")
+            pending_chapter = chap.group(1).strip()
+            continue
+        glued = _match_glued_cue(line)
+        if glued is not None:
+            seen_content = True
+            if entries and not entries[-1][2]:
+                raise ValueError(f"Empty cue in YouTube transcript entry {len(entries)}")
+            if len(entries) >= max_segments:
+                raise ValueError("Too many segments")
+            start, body = glued
+            attach_chapter(start)
+            ts = _YT_TS_PREFIX.match(line)
+            assert ts is not None
+            entries.append((start, _yt_hms(ts), [body] if body else []))
+            continue
+        if match := _YT_TIME_LINE.match(line):
+            seen_content = True
+            if entries and not entries[-1][2]:
+                raise ValueError(f"Empty cue in YouTube transcript entry {len(entries)}")
+            if len(entries) >= max_segments:
+                raise ValueError("Too many segments")
+            start = _yt_seconds(match)
+            attach_chapter(start)
+            entries.append((start, _yt_hms(match), []))
+            continue
+        if match := _YT_INLINE.match(line):
+            seen_content = True
+            if entries and not entries[-1][2]:
+                raise ValueError(f"Empty cue in YouTube transcript entry {len(entries)}")
+            if len(entries) >= max_segments:
+                raise ValueError("Too many segments")
+            start = _yt_seconds(match)
+            attach_chapter(start)
+            entries.append((start, _yt_hms(match), [match.group(4)]))
+            continue
+        if not entries:
+            raise ValueError("Expected a timestamp before YouTube transcript text")
+        # Skip standalone aria-label lines like "3 seconds" immediately under a timestamp line.
+        if not entries[-1][2]:
+            hms = entries[-1][1]
+            if _spoken_label_regex(*hms).fullmatch(line.strip()):
+                continue
+        entries[-1][2].append(line)
+
+    if pending_chapter is not None:
+        raise ValueError("Chapter heading at end of transcript has no following cue")
     if not entries:
         raise ValueError("No transcript segments found")
-    if not entries[-1][1]:
+    if not entries[-1][2]:
         raise ValueError(f"Empty cue in YouTube transcript entry {len(entries)}")
     for idx in range(1, len(entries)):
         if entries[idx][0] < entries[idx - 1][0]:
             raise ValueError(f"Timestamps must not decrease in cue {idx + 1}")
-    starts = [start for start, _ in entries]
+    starts = [start for start, _, _ in entries]
     if duration is not None and (not math.isfinite(duration) or duration <= starts[-1]):
         raise ValueError("Duration must be greater than the final cue start time")
     rows = []
-    for idx, (start, body_lines) in enumerate(entries):
+    for idx, (start, _, body_lines) in enumerate(entries):
         next_start = next((s for s in starts[idx + 1 :] if s > start), None)
         if next_start is not None:
             end = next_start
@@ -91,11 +221,24 @@ def _youtube_transcript(
             end = duration
         else:
             end = start + 1.0
+        body = "\n".join(body_lines)
+        lang_match = _LANG_TAG.match(body)
         try:
-            rows.append(Segment(start=start, end=end, text="\n".join(body_lines)))
+            rows.append(
+                Segment(
+                    start=start,
+                    end=end,
+                    text=body,
+                    language=lang_match.group(1) if lang_match else None,
+                )
+            )
         except ValidationError as exc:
             raise ValueError(f"Invalid cue in entry {idx + 1}. {_reason(exc)}") from None
-    return rows
+    try:
+        validated_chapters = TypeAdapter(Chapters).validate_python(chapters)
+    except ValidationError as exc:
+        raise ValueError(f"Invalid chapters. {_reason(exc)}") from None
+    return rows, validated_chapters
 
 
 def _subtitles(text: str, vtt: bool, max_segments: int) -> list[Segment]:
@@ -148,7 +291,7 @@ def parse_transcript(
 def parse_document(
     data: bytes, fmt: Format, *, max_segments: int = 100_000, duration: float | None = None
 ) -> tuple[list[Segment], Chapters]:
-    chapters = []
+    chapters: Chapters = []
     try:
         text = data.decode("utf-8-sig")
     except UnicodeError:
@@ -177,10 +320,15 @@ def parse_document(
             text.replace("\r\n", "\n").replace("\r", "\n"), fmt == "vtt", max_segments
         )
     elif fmt == "yt_transcript":
-        rows = _youtube_transcript(text, max_segments=max_segments, duration=duration)
+        rows, chapters = _youtube_transcript(text, max_segments=max_segments, duration=duration)
     elif fmt == "txt":
         if is_youtube_transcript(text):
-            rows = _youtube_transcript(text, max_segments=max_segments, duration=duration)
+            rows, chapters = _youtube_transcript(text, max_segments=max_segments, duration=duration)
+        elif _looks_like_unparsed_timestamped_text(text):
+            raise ValueError(
+                "Input contains timestamped lines that could not be parsed as a YouTube transcript. "
+                "Check the header/timestamp format or import as SRT/VTT/JSON."
+            )
         else:
             if duration is None:
                 raise ValueError("Plain text requires the known duration in seconds")

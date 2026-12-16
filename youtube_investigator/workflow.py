@@ -63,6 +63,7 @@ class RunRequest(BaseModel):
             self.search.word_mode,
             self.search.alternatives,
             accent_insensitive=self.search.accent_insensitive,
+            case_sensitive=self.search.case_sensitive,
         )
         if self.discovery:
             Discovery(
@@ -189,7 +190,10 @@ def investigate(app: Investigator, request: RunRequest) -> dict:
             )
             untranslated = [video for video in accessible if video not in matching]
             not_examined = len(all_videos) - len(accessible)
-            results = research_results(store, plan.search)
+            results = research_results(store, plan.search, reuse_set_id=progress.get("set_id"))
+            if results.get("set_id") and results["set_id"] != progress.get("set_id"):
+                progress["set_id"] = results["set_id"]
+                _checkpoint(store, key, lease, progress)
             return {
                 "run_id": key,
                 "state": "complete",
@@ -199,6 +203,7 @@ def investigate(app: Investigator, request: RunRequest) -> dict:
                     "indexed": len(all_videos),
                     "accessible": accessible,
                     "inaccessible": [],
+                    "not_attempted": [],
                     "untranslated": untranslated,
                     "requested_language": plan.search.language,
                     "unindexed": [],
@@ -206,7 +211,7 @@ def investigate(app: Investigator, request: RunRequest) -> dict:
                     "not_examined": not_examined,
                     "translation": "not_attempted",
                 },
-                "incomplete": bool(untranslated or not_examined or results["partial"]),
+                "incomplete": bool(untranslated or not_examined or results["truncated"]),
             }
         deadline = time.monotonic() + request.seconds
         remaining = request.steps
@@ -273,6 +278,8 @@ def investigate(app: Investigator, request: RunRequest) -> dict:
         )
         untranslated = [video for video in available if video not in matching]
         failures = {video: state for video, state in progress.items() if state != "imported"}
+        inaccessible = [video for video in missing if video in failures]
+        not_attempted = [video for video in missing if video not in failures]
         _checkpoint(store, key, lease, progress)
         results = research_results(store, plan.search, videos=available)
         return {
@@ -281,7 +288,8 @@ def investigate(app: Investigator, request: RunRequest) -> dict:
             "coverage": {
                 "indexed": len(available),
                 "accessible": available,
-                "inaccessible": missing,
+                "inaccessible": inaccessible,
+                "not_attempted": not_attempted,
                 "untranslated": untranslated,
                 "requested_language": plan.search.language,
                 "unindexed": missing,
@@ -294,6 +302,6 @@ def investigate(app: Investigator, request: RunRequest) -> dict:
                 or untranslated
                 or failures
                 or status.total_videos > len(videos)
-                or results["partial"]
+                or results["truncated"]
             ),
         }

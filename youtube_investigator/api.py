@@ -60,10 +60,11 @@ def create_app(service: Investigator | None = None) -> FastAPI:
         published_after: str | None = None,
         published_before: str | None = None,
     ) -> VideoPage:
+        resolved = investigator.provider.resolve_channel(channel_id) if channel_id else None
         return investigator.provider.search(
             Discovery(
                 query=query,
-                channel_id=channel_id,
+                channel_id=resolved,
                 limit=limit,
                 page_token=page_token,
                 published_after=published_after,
@@ -88,6 +89,7 @@ def create_app(service: Investigator | None = None) -> FastAPI:
         word_mode: WordMode = "exact",
         alternatives: Annotated[Alternatives | None, Query()] = None,
         accent_insensitive: bool = False,
+        case_sensitive: bool = False,
     ) -> list[Evidence]:
         return investigator.store.search(
             query,
@@ -101,6 +103,7 @@ def create_app(service: Investigator | None = None) -> FastAPI:
             word_mode=word_mode,
             alternatives=alternatives,
             accent_insensitive=accent_insensitive,
+            case_sensitive=case_sensitive,
         )
 
     @app.get("/context")
