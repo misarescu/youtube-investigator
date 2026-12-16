@@ -1,0 +1,568 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::db::Store;
+use crate::error::{Error, Result};
+use crate::evidence::{
+    Evidence, citation_re, set_id_re, source_url, validate_limit, validate_offset,
+    validate_source_id,
+};
+use crate::results::{json_size, load_set};
+use crate::sources;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRequest {
+    pub confirm: bool,
+    #[serde(default)]
+    pub set_id: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Option<Vec<String>>,
+    #[serde(default = "default_format")]
+    pub format: String,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    #[serde(default)]
+    pub offset: i64,
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: usize,
+}
+
+fn default_format() -> String {
+    "json".to_string()
+}
+fn default_limit() -> i64 {
+    100
+}
+fn default_max_bytes() -> usize {
+    2_097_152
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportCitation {
+    pub evidence_id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
+    #[serde(default)]
+    pub start: Option<f64>,
+    #[serde(default)]
+    pub end: Option<f64>,
+    #[serde(default)]
+    pub timestamp_url: Option<String>,
+    #[serde(default)]
+    pub context_before: Option<String>,
+    #[serde(default)]
+    pub context_after: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportClaim {
+    pub text: String,
+    #[serde(default)]
+    pub citations: Vec<ReportCitation>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRequest {
+    pub claims: Vec<ReportClaim>,
+}
+
+fn canonical_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<&String, Value> = BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k, canonical_value(val));
+            }
+            let mut out = Map::new();
+            for (k, val) in sorted {
+                out.insert(k.clone(), val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonical_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn compact_sorted_json(value: &Value) -> String {
+    serde_json::to_string(&canonical_value(value)).unwrap_or_default()
+}
+
+fn sha256_hex(content: &str) -> String {
+    hex::encode(Sha256::digest(content.as_bytes()))
+}
+
+fn safe_csv_cell(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => {
+            for ch in s.chars() {
+                let nfkc: String = ch.nfkc().collect();
+                if matches!(ch, '\t' | '\r' | '\n')
+                    || matches!(nfkc.as_str(), "=" | "+" | "-" | "@")
+                {
+                    return format!("'{s}");
+                }
+                if !ch.is_whitespace() && !ch.is_control() {
+                    break;
+                }
+            }
+            s.clone()
+        }
+        other => compact_sorted_json(other),
+    }
+}
+
+fn render_csv(rows: &[Value]) -> Result<String> {
+    let keys: Vec<String> = {
+        let mut ks: Vec<String> = rows[0]
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        ks.sort();
+        ks
+    };
+    let mut wtr = csv::WriterBuilder::new()
+        .quote_style(csv::QuoteStyle::Always)
+        .from_writer(Vec::new());
+    wtr.write_record(&keys)
+        .map_err(|e| Error::runtime(e.to_string()))?;
+    for row in rows {
+        let rec: Vec<String> = keys
+            .iter()
+            .map(|k| safe_csv_cell(row.get(k).unwrap_or(&Value::Null)))
+            .collect();
+        wtr.write_record(&rec)
+            .map_err(|e| Error::runtime(e.to_string()))?;
+    }
+    let bytes = wtr.into_inner().map_err(|e| Error::runtime(e.to_string()))?;
+    String::from_utf8(bytes).map_err(|e| Error::runtime(e.to_string()))
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_graphml(rows: &[Evidence], row_vals: &[Value]) -> String {
+    let mut out = String::from(
+        "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\
+         <key id=\"record\" for=\"node\" attr.name=\"record\" attr.type=\"string\" />\
+         <graph edgedefault=\"directed\">",
+    );
+    let mut seen = HashSet::new();
+    for r in rows {
+        if seen.insert(r.source_id.as_str()) {
+            let rec = compact_sorted_json(&json!({"source_id": r.source_id}));
+            out.push_str(&format!(
+                "<node id=\"s{}\"><data key=\"record\">{}</data></node>",
+                xml_escape(&r.source_id),
+                xml_escape(&rec)
+            ));
+        }
+    }
+    for (idx, rv) in row_vals.iter().enumerate() {
+        let rec = compact_sorted_json(rv);
+        out.push_str(&format!(
+            "<node id=\"p{idx}\"><data key=\"record\">{}</data></node>",
+            xml_escape(&rec)
+        ));
+    }
+    for (idx, r) in rows.iter().enumerate() {
+        out.push_str(&format!(
+            "<edge source=\"s{}\" target=\"p{idx}\" />",
+            xml_escape(&r.source_id)
+        ));
+    }
+    out.push_str("</graph></graphml>");
+    out
+}
+
+fn render_report(rows: &[Evidence], row_vals: &[Value], web: bool) -> String {
+    let title = "Unverified evidence";
+    let mut output: Vec<String> = if web {
+        vec![
+            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">".into(),
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'\">".into(),
+            format!("<title>{title}</title><body><h1>{title}</h1>"),
+        ]
+    } else {
+        vec![format!("# {title}\n")]
+    };
+    for (row, rv) in rows.iter().zip(row_vals.iter()) {
+        let heading = format!("{} ({}–{} s)", row.evidence_id, row.start, row.end);
+        let url = &row.timestamp_url;
+        let mut details_map = rv.as_object().cloned().unwrap_or_default();
+        details_map.remove("text");
+        let details = compact_sorted_json(&Value::Object(details_map));
+        if web {
+            output.push(format!(
+                "<h2><a href=\"{}\">{heading}</a></h2><pre>{}</pre><pre>{}</pre>",
+                xml_escape(url),
+                xml_escape(&row.text),
+                xml_escape(&details)
+            ));
+        } else {
+            let literal = format!("{}\n\n{details}", row.text)
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
+            output.push(format!(
+                "## [{heading}]({url})\n\n    {}\n",
+                literal.replace('\n', "\n    ")
+            ));
+        }
+    }
+    if web {
+        output.push("</body></html>".into());
+    }
+    output.join("\n")
+}
+
+pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
+    if !req.confirm {
+        return Err(Error::validation(
+            "Confirm permission to export with confirm=true",
+        ));
+    }
+    if req.set_id.is_some() == req.evidence_ids.is_some() {
+        return Err(Error::validation(
+            "Supply exactly one of set_id or evidence_ids",
+        ));
+    }
+    if !matches!(
+        req.format.as_str(),
+        "json" | "jsonl" | "csv" | "markdown" | "html" | "graphml" | "bundle"
+    ) {
+        return Err(Error::validation("Unsupported export format"));
+    }
+    let limit = validate_limit(req.limit)?;
+    let offset = validate_offset(req.offset)?;
+    if !(512..=2_097_152).contains(&req.max_bytes) {
+        return Err(Error::validation("max_bytes must be between 512 and 2097152"));
+    }
+
+    let (ids, partial) = if let Some(ref sid) = req.set_id {
+        if !set_id_re().is_match(sid) {
+            return Err(Error::validation("Invalid set_id"));
+        }
+        load_set(store, sid)?
+    } else {
+        let raw = req.evidence_ids.unwrap_or_default();
+        if raw.is_empty() || raw.len() > 100 {
+            return Err(Error::validation("Expected 1–100 evidence_ids"));
+        }
+        let mut seen = HashSet::new();
+        let mut dedup = Vec::new();
+        for cid in raw {
+            if !citation_re().is_match(&cid) {
+                return Err(Error::validation("Invalid citation"));
+            }
+            if seen.insert(cid.clone()) {
+                dedup.push(cid);
+            }
+        }
+        (dedup, false)
+    };
+
+    let start = offset.min(ids.len());
+    let end = (start + limit).min(ids.len());
+    let page = &ids[start..end];
+    if page.is_empty() {
+        return Err(Error::validation("No evidence to export at this offset"));
+    }
+    let rows = store.resolve(page)?;
+    let row_vals: Vec<Value> = rows
+        .iter()
+        .map(|r| serde_json::to_value(r).unwrap())
+        .collect();
+    let end_idx = offset + rows.len();
+    let next_offset = if end_idx < ids.len() {
+        Some(end_idx)
+    } else {
+        None
+    };
+
+    let mut cmap = Map::new();
+    for (index, row) in rows.iter().enumerate() {
+        cmap.insert(
+            row.evidence_id.clone(),
+            json!({
+                "index": index,
+                "source_id": row.source_id,
+                "video_id": row.video_id,
+                "start": row.start,
+                "end": row.end,
+                "timestamp_url": row.timestamp_url,
+                "extracted_at": row.extracted_at,
+                "text_sha256": sha256_hex(&row.text),
+            }),
+        );
+    }
+
+    let content = match req.format.as_str() {
+        "json" => compact_sorted_json(&Value::Array(row_vals.clone())),
+        "csv" => render_csv(&row_vals)?,
+        "graphml" => render_graphml(&rows, &row_vals),
+        "markdown" => render_report(&rows, &row_vals, false),
+        "html" => render_report(&rows, &row_vals, true),
+        "jsonl" => row_vals
+            .iter()
+            .map(|r| format!("{}\n", compact_sorted_json(r)))
+            .collect::<String>(),
+        "bundle" => {
+            let lines: String = row_vals
+                .iter()
+                .map(|r| format!("{}\n", compact_sorted_json(r)))
+                .collect();
+            let cits_json = compact_sorted_json(&Value::Object(cmap.clone()));
+            let manifest = json!({
+                "schema": 1,
+                "format": req.format,
+                "count": rows.len(),
+                "offset": offset,
+                "total": ids.len(),
+                "next_offset": next_offset,
+                "partial": partial,
+                "verification_status": "unverified",
+                "sha256": {
+                    "evidence.jsonl": sha256_hex(&lines),
+                    "citations.json": sha256_hex(&cits_json),
+                },
+            });
+            compact_sorted_json(&json!({
+                "manifest": manifest,
+                "files": {
+                    "evidence.jsonl": lines,
+                    "citations.json": cits_json,
+                }
+            }))
+        }
+        _ => unreachable!(),
+    };
+
+    let result = json!({
+        "format": req.format,
+        "count": rows.len(),
+        "offset": offset,
+        "total": ids.len(),
+        "next_offset": next_offset,
+        "partial": partial,
+        "verification_status": "unverified",
+        "citation_map": cmap,
+        "content": content,
+        "sha256": sha256_hex(&content),
+    });
+    if json_size(&result) > req.max_bytes {
+        return Err(Error::validation(
+            "Export exceeds max_bytes. Reduce limit or raise the byte budget",
+        ));
+    }
+    Ok(result)
+}
+
+fn validate_text(s: &str) -> Result<()> {
+    let n = s.chars().count();
+    if n == 0 || n > 20_000 || s.trim().is_empty() {
+        return Err(Error::validation("Invalid non-empty text field"));
+    }
+    Ok(())
+}
+
+pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
+    if req.claims.is_empty() || req.claims.len() > 100 {
+        return Err(Error::validation("Expected 1–100 claims"));
+    }
+    let total_cits: usize = req.claims.iter().map(|c| c.citations.len()).sum();
+    if total_cits > 100 {
+        return Err(Error::validation("Audit at most 100 citations per request"));
+    }
+    for claim in &req.claims {
+        validate_text(&claim.text)?;
+        if claim.citations.len() > 10 {
+            return Err(Error::validation("At most 10 citations per claim"));
+        }
+        for cit in &claim.citations {
+            if !citation_re().is_match(&cit.evidence_id) {
+                return Err(Error::validation("Invalid citation"));
+            }
+            if let Some(ref sid) = cit.source_id {
+                validate_source_id(sid)?;
+            }
+            if let Some(ref q) = cit.quote {
+                validate_text(q)?;
+            }
+            if let Some(ref cb) = cit.context_before {
+                validate_text(cb)?;
+            }
+            if let Some(ref ca) = cit.context_after {
+                validate_text(ca)?;
+            }
+            if let Some(st) = cit.start {
+                if !st.is_finite() || !(0.0..=1e9).contains(&st) {
+                    return Err(Error::validation("Invalid start"));
+                }
+            }
+            if let Some(en) = cit.end {
+                if !en.is_finite() || !(0.0..=1e9).contains(&en) {
+                    return Err(Error::validation("Invalid end"));
+                }
+            }
+        }
+    }
+
+    let db = store.connect()?;
+    db.execute_batch("BEGIN")?;
+    let stamp = sources::read_snapshot(&db, None)?;
+    let sql = format!(
+        "SELECT p.ordinal,p.start,p.end,p.text,p.source_id,s.video \
+         FROM passages p JOIN sources s ON s.id=p.source_id \
+         WHERE p.source_id=? AND p.ordinal BETWEEN ? AND ? AND {}",
+        sources::ACTIVE
+    );
+    let mut stmt = db.prepare(&sql)?;
+
+    let mut out_claims = Vec::with_capacity(req.claims.len());
+    let mut counts: Map<String, Value> = Map::new();
+    let mut count_map: HashMap<&'static str, usize> = HashMap::new();
+
+    for (index, claim) in req.claims.iter().enumerate() {
+        let mut cit_results = Vec::with_capacity(claim.citations.len());
+        let mut statuses: HashSet<&'static str> = HashSet::new();
+        for cit in &claim.citations {
+            let (src, ord_s) = cit.evidence_id.split_once(':').unwrap();
+            let number: i64 = ord_s.parse().unwrap_or(0);
+            let mut cues: HashMap<i64, (f64, f64, String, String, String)> = HashMap::new();
+            let rows = stmt.query_map(
+                rusqlite::params![src, number - 1, number + 1, &stamp],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (ord, st, en, txt, sid, vid) = row?;
+                cues.insert(ord, (st, en, txt, sid, vid));
+            }
+            let Some((st, en, txt, sid, vid)) = cues.get(&number) else {
+                statuses.insert("unavailable");
+                cit_results.push(json!({
+                    "evidence_id": cit.evidence_id,
+                    "status": "unavailable",
+                    "mismatches": [],
+                }));
+                continue;
+            };
+            let ts_url = format!("{}&t={}s", source_url(vid)?, st.floor() as i64);
+            let mut checked: Vec<&'static str> = Vec::new();
+            let mut mismatches: Vec<&'static str> = Vec::new();
+
+            if let Some(ref c_sid) = cit.source_id {
+                checked.push("source_id");
+                if c_sid != sid {
+                    mismatches.push("source_id");
+                }
+            }
+            if let Some(c_st) = cit.start {
+                checked.push("start");
+                if c_st != *st {
+                    mismatches.push("start");
+                }
+            }
+            if let Some(c_en) = cit.end {
+                checked.push("end");
+                if c_en != *en {
+                    mismatches.push("end");
+                }
+            }
+            if let Some(ref c_url) = cit.timestamp_url {
+                checked.push("timestamp_url");
+                if c_url != &ts_url {
+                    mismatches.push("timestamp_url");
+                }
+            }
+            if let Some(ref q) = cit.quote {
+                checked.push("quote");
+                if !txt.contains(q.as_str()) {
+                    mismatches.push("quote");
+                }
+            }
+            if let Some(ref cb) = cit.context_before {
+                checked.push("context_before");
+                let ok = cues
+                    .get(&(number - 1))
+                    .is_some_and(|n| n.2.contains(cb.as_str()));
+                if !ok {
+                    mismatches.push("context_before");
+                }
+            }
+            if let Some(ref ca) = cit.context_after {
+                checked.push("context_after");
+                let ok = cues
+                    .get(&(number + 1))
+                    .is_some_and(|n| n.2.contains(ca.as_str()));
+                if !ok {
+                    mismatches.push("context_after");
+                }
+            }
+            let status = if !mismatches.is_empty() {
+                "mismatch"
+            } else if cit.quote.is_some() {
+                "quote_matched"
+            } else {
+                "unverifiable"
+            };
+            statuses.insert(status);
+            cit_results.push(json!({
+                "evidence_id": cit.evidence_id,
+                "status": status,
+                "checked": checked,
+                "mismatches": mismatches,
+            }));
+        }
+        let claim_status = ["unavailable", "mismatch", "unverifiable", "quote_matched"]
+            .into_iter()
+            .find(|s| statuses.contains(s))
+            .unwrap_or("uncited");
+        *count_map.entry(claim_status).or_insert(0) += 1;
+        out_claims.push(json!({
+            "index": index,
+            "status": claim_status,
+            "citations": cit_results,
+        }));
+    }
+    for (k, v) in count_map {
+        counts.insert(k.to_string(), json!(v));
+    }
+    Ok(json!({
+        "claims": out_claims,
+        "counts": counts,
+        "verification_status": "unverified",
+        "claim_support": "not_assessed",
+    }))
+}

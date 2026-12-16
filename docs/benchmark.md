@@ -78,6 +78,33 @@ On 2026-12-16 (macOS arm64, 10 logical CPUs, Python 3.12.16, SQLite 3.54.1, 10,0
 
 All calls succeeded with zero errors. Compact results now include clickable `https://youtu.be/{video_id}?t={start}` URLs and a parallel `videos` array while preserving >82% structured byte savings over full records.
 
+### v1.0 standalone Rust runtime vs. v0.13 Python baseline
+
+See [v1-evaluation.md](v1-evaluation.md) for the complete 100k, 1M, and 10M before/after profiling tables (layers, UDFs, parsers, semantic search, analysis, and transport costs). Reproducible commands driving the compiled Rust binaries:
+
+```sh
+cargo build --release --locked --bins
+cargo run --release --example rust_bench -- --videos 200 --passages-per-video 500 --iters 200
+python scripts/benchmark_swarm.py --mode stdio --clients 8 --videos 200 \
+  --passages-per-video 500 --rounds 5 --research --rust-bin target/release/yt-investigator-mcp
+python scripts/benchmark_service.py --clients 100 --videos 10000 \
+  --passages-per-video 1000 --rounds 10 --period 1 --wal --pool-size 8 --text-content omit \
+  --rust-bin target/release/yt-investigator --require-targets
+```
+
+On macOS arm64 (Apple M1 Pro, 10 logical CPUs, 16 GiB RAM, 10,000,000 synthetic passages, 3.45 GB DB, 100 authenticated clients, WAL + 8-connection read pool, `MCP_TEXT_CONTENT=omit`), the standalone Rust Streamable HTTP MCP server (`axum`, over **real loopback TCP sockets**) passed `--require-targets` with 0 errors across all 4,200 calls:
+
+| Phase (10M passages) | Python v0.13 (ASGI) p50 / p95 ms | Rust v1.0 (loopback TCP) p50 / p95 ms | Rust calls/s | Mean structured bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Targeted search | 7.32 / 12.17 | **5.15 / 7.77** | 100.0 | 4,134.4 |
+| Citation lookup | 4.45 / 9.72 | **3.44 / 10.15** | 100.1 | 834.5 |
+| Compact results | 6.96 / 9.62 | **4.07 / 5.42** | 100.0 | 725.4 (−82.9%) |
+| Full results | 2,071.99 / 3,697.02 | **4.15 / 7.58** | 100.0 | 4,244.4 |
+| Burst search (100) | 169.97 / 259.09 | **163.89 / 266.81** | 363.7 | 4,134.2 |
+| Burst lookup (100) | 227.53 / 303.56 | **65.31 / 71.92** | 1,381.0 | 829.5 |
+
+At 100k passages over loopback TCP (`--clients 32 --rounds 5 --period 0.2`, 160 req/s target, WAL, `omit`), Rust eliminated the Python `compact`/`full` saturation cliff (p95 **4.32 / 4.62 ms** vs. 1,538 / 1,343 ms) and increased 32-client lookup burst throughput 11.3× (**1,926/s**, p95 16.5 ms vs. 170/s, p95 186.7 ms). Over 8 concurrent `stdio` MCP subprocesses (`benchmark_swarm.py --research`, 100k passages), Rust reached **4,989/s** compact (p95 2.10 ms) and **4,720/s** full (p95 2.04 ms) vs. 1,947 / 1,976/s on Python.
+
 ## Reproduce a core or stdio run
 
 ```sh

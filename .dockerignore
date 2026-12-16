@@ -10,3 +10,7 @@ youtube_investigator/**/__pycache__/
 !LICENSE
 !locks/
 !locks/*.txt
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**

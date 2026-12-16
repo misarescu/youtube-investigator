@@ -1,0 +1,661 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::db::Store;
+use crate::error::{Error, Result};
+use crate::evidence::{
+    Evidence, citation_re, set_id_re, validate_language, validate_source_id, video_id,
+};
+use crate::operations::record_savings;
+use crate::search::{MatchMode, SearchOptions, WordMode, acronym_warnings};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResultFormat {
+    #[default]
+    Compact,
+    Standard,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    #[default]
+    Rank,
+    Time,
+    Publication,
+    Channel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBy {
+    Channel,
+    VideoId,
+    Language,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SetOp {
+    Union,
+    Intersection,
+    Exclude,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultRequest {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub alternatives: Option<Vec<String>>,
+    #[serde(default)]
+    pub word_mode: WordMode,
+    #[serde(default, rename = "match")]
+    pub match_mode: MatchMode,
+    #[serde(default)]
+    pub accent_insensitive: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub evidence_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub set_id: Option<String>,
+    #[serde(default)]
+    pub operation: Option<SetOp>,
+    #[serde(default)]
+    pub other_id: Option<String>,
+    #[serde(default)]
+    pub video: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub sort: SortOrder,
+    #[serde(default)]
+    pub group_by: Option<GroupBy>,
+    #[serde(default)]
+    pub format: ResultFormat,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: usize,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+}
+
+fn default_limit() -> usize {
+    20
+}
+fn default_max_bytes() -> usize {
+    262_144
+}
+
+impl ResultRequest {
+    pub fn validate(&mut self) -> Result<()> {
+        let inputs = usize::from(self.query.is_some())
+            + usize::from(self.set_id.is_some())
+            + usize::from(self.evidence_ids.is_some());
+        if inputs != 1 {
+            return Err(Error::validation("Supply query, set_id or evidence_ids"));
+        }
+        if self.operation.is_some() != self.other_id.is_some() {
+            return Err(Error::validation("Supply operation and other_id together"));
+        }
+        if self.query.is_none()
+            && (self.alternatives.is_some()
+                || self.word_mode != WordMode::Exact
+                || self.match_mode != MatchMode::All
+                || self.accent_insensitive
+                || self.case_sensitive)
+        {
+            return Err(Error::validation("Search controls require query"));
+        }
+        if let Some(q) = &self.query {
+            if q.chars().count() > 1024 {
+                return Err(Error::validation("Query exceeds 1024 characters"));
+            }
+        }
+        if let Some(ids) = &self.evidence_ids {
+            if ids.is_empty() || ids.len() > 100 {
+                return Err(Error::validation("Expected 1–100 evidence_ids"));
+            }
+            for cid in ids {
+                if !citation_re().is_match(cid) {
+                    return Err(Error::validation("Invalid citation format"));
+                }
+            }
+        }
+        if let Some(sid) = &self.set_id {
+            if !set_id_re().is_match(sid) {
+                return Err(Error::validation("Invalid set_id"));
+            }
+        }
+        if let Some(oid) = &self.other_id {
+            if !set_id_re().is_match(oid) {
+                return Err(Error::validation("Invalid other_id"));
+            }
+        }
+        if let Some(v) = &self.video {
+            self.video = Some(video_id(v)?);
+        }
+        if let Some(sid) = &self.source_id {
+            validate_source_id(sid)?;
+        }
+        if let Some(ch) = &self.channel {
+            if ch.chars().count() > 256 {
+                return Err(Error::validation("Channel exceeds 256 characters"));
+            }
+        }
+        if let Some(lang) = &self.language {
+            validate_language(lang)?;
+        }
+        if !(1..=100).contains(&self.limit) {
+            return Err(Error::validation("Limit must be between 1 and 100"));
+        }
+        if self.offset > 10_000_000 {
+            return Err(Error::validation("Offset exceeds 10000000"));
+        }
+        if !(512..=2_097_152).contains(&self.max_bytes) {
+            return Err(Error::validation("max_bytes must be between 512 and 2097152"));
+        }
+        if let Some(mt) = self.max_tokens {
+            if !(128..=524_288).contains(&mt) {
+                return Err(Error::validation("max_tokens must be between 128 and 524288"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn json_size(value: &Value) -> usize {
+    serde_json::to_vec(value).map(|b| b.len()).unwrap_or(0)
+}
+
+fn now_unix() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+pub fn save_set(store: &Store, ids: &[String], partial: bool) -> Result<String> {
+    if ids.len() > 1000 {
+        return Err(Error::validation(
+            "Result set exceeds 1000 citations; narrow the filters",
+        ));
+    }
+    let key = Uuid::new_v4().simple().to_string();
+    let db = store.connect()?;
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let res = (|| -> Result<String> {
+        let now = now_unix();
+        db.execute("DELETE FROM result_sets WHERE expires<=?", [now])?;
+        let count: i64 = db.query_row("SELECT count(*) FROM result_sets", [], |r| r.get(0))?;
+        if count >= 10_000 {
+            return Err(Error::validation("Result set capacity reached"));
+        }
+        let ids_json = serde_json::to_string(ids).map_err(|e| Error::runtime(e.to_string()))?;
+        db.execute(
+            "INSERT INTO result_sets VALUES(?,?,?,?)",
+            rusqlite::params![&key, now + 86_400.0, ids_json, i64::from(partial)],
+        )?;
+        Ok(key)
+    })();
+    match res {
+        Ok(k) => {
+            db.execute_batch("COMMIT")?;
+            Ok(k)
+        }
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+pub fn load_set(store: &Store, key: &str) -> Result<(Vec<String>, bool)> {
+    let db = store.connect()?;
+    let now = now_unix();
+    let row: Option<(String, i64)> = db
+        .query_row(
+            "SELECT citations,partial FROM result_sets WHERE id=? AND expires>?",
+            rusqlite::params![key, now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((raw, partial)) = row else {
+        return Err(Error::validation("Result set unavailable or expired"));
+    };
+    let ids: Vec<String> = serde_json::from_str(&raw).map_err(|e| Error::runtime(e.to_string()))?;
+    Ok((ids, partial != 0))
+}
+
+pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
+    let mut map = Map::new();
+    match mode {
+        ResultFormat::Full => {
+            map.insert(
+                "items".into(),
+                serde_json::to_value(rows).unwrap_or(Value::Array(Vec::new())),
+            );
+        }
+        ResultFormat::Standard => {
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "evidence_id": r.evidence_id,
+                        "video_id": r.video_id,
+                        "text": r.text,
+                        "start": r.start,
+                        "end": r.end,
+                        "timestamp_url": r.timestamp_url,
+                        "speaker": r.speaker,
+                        "language": r.language,
+                        "origin": r.origin,
+                        "extraction_method": r.extraction_method,
+                    })
+                })
+                .collect();
+            map.insert("items".into(), Value::Array(items));
+        }
+        ResultFormat::Compact => {
+            let mut src_index: HashMap<&str, usize> = HashMap::new();
+            let mut sources: Vec<Value> = Vec::new();
+            let mut videos: Vec<Value> = Vec::new();
+            let mut items: Vec<Value> = Vec::with_capacity(rows.len());
+            for row in rows {
+                let idx = if let Some(&existing) = src_index.get(row.source_id.as_str()) {
+                    existing
+                } else {
+                    let next = sources.len();
+                    src_index.insert(&row.source_id, next);
+                    sources.push(Value::String(row.source_id.clone()));
+                    videos.push(Value::String(row.video_id.clone()));
+                    next
+                };
+                let ordinal: i64 = row
+                    .evidence_id
+                    .split_once(':')
+                    .and_then(|(_, o)| o.parse().ok())
+                    .unwrap_or(0);
+                let short_url = format!("https://youtu.be/{}?t={}", row.video_id, row.start.floor() as i64);
+                items.push(json!([idx, ordinal, row.start, row.end, row.text, short_url]));
+            }
+            map.insert("sources".into(), Value::Array(sources));
+            map.insert("videos".into(), Value::Array(videos));
+            map.insert(
+                "columns".into(),
+                json!(["source_index", "ordinal", "start", "end", "text", "url"]),
+            );
+            map.insert("items".into(), Value::Array(items));
+        }
+    }
+    map
+}
+
+fn page_slice(
+    candidates: &[Evidence],
+    total: usize,
+    request: &ResultRequest,
+    truncated: bool,
+    key: Option<&str>,
+    groups: Option<Vec<Value>>,
+    is_query_search: bool,
+) -> Result<Map<String, Value>> {
+    let budget = request
+        .max_tokens
+        .map(|t| request.max_bytes.min(4 * t))
+        .unwrap_or(request.max_bytes);
+    let mut meta = Map::new();
+    meta.insert(
+        "format".into(),
+        Value::String(
+            match request.format {
+                ResultFormat::Compact => "compact",
+                ResultFormat::Standard => "standard",
+                ResultFormat::Full => "full",
+            }
+            .to_string(),
+        ),
+    );
+    meta.insert("total".into(), json!(total));
+    meta.insert("truncated".into(), Value::Bool(truncated));
+    meta.insert(
+        "verification_status".into(),
+        Value::String("unverified".into()),
+    );
+    if let Some(k) = key {
+        meta.insert("set_id".into(), Value::String(k.to_string()));
+    }
+    if let Some(g) = groups {
+        meta.insert("groups".into(), Value::Array(g));
+    }
+
+    let start = request.offset;
+    let build = |count: usize| -> Map<String, Value> {
+        let end = start + count;
+        let next_offset = if end < total { Some(end) } else { None };
+        let mut obj = meta.clone();
+        obj.insert(
+            "partial".into(),
+            Value::Bool(next_offset.is_some() || (is_query_search && truncated)),
+        );
+        obj.insert(
+            "next_offset".into(),
+            next_offset.map(|v| json!(v)).unwrap_or(Value::Null),
+        );
+        for (k, v) in render(&candidates[..count], request.format) {
+            obj.insert(k, v);
+        }
+        obj
+    };
+
+    let full_page = build(candidates.len());
+    let full_val = Value::Object(full_page.clone());
+    let best = if json_size(&full_val) <= budget {
+        Some(full_page)
+    } else if candidates.is_empty() {
+        None
+    } else {
+        let mut low: usize = 0;
+        let mut high: usize = candidates.len() - 1;
+        let mut found = None;
+        while low <= high {
+            let mid = (low + high) / 2;
+            let cand = build(mid);
+            if json_size(&Value::Object(cand.clone())) <= budget {
+                found = Some(cand);
+                low = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                high = mid - 1;
+            }
+        }
+        found
+    };
+    let best = best.ok_or_else(|| {
+        Error::validation("Increase response budget to fit metadata and one complete passage")
+    })?;
+    let item_count = best
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if !candidates.is_empty() && item_count == 0 {
+        return Err(Error::validation(
+            "Increase response budget to fit metadata and one complete passage",
+        ));
+    }
+    if request.format != ResultFormat::Full {
+        let full_sz = json_size(&Value::Object(render(&candidates[..item_count], ResultFormat::Full)));
+        let cur_sz = json_size(&Value::Object(render(&candidates[..item_count], request.format)));
+        record_savings(full_sz as i64 - cur_sz as i64);
+    }
+    Ok(best)
+}
+
+fn matches_language(row: &Evidence, language: &str) -> bool {
+    let prefix = format!("{}-", language.to_ascii_lowercase());
+    if let Some(primary) = &row.language {
+        if format!("{}-", primary.to_ascii_lowercase()).starts_with(&prefix) {
+            return true;
+        }
+    }
+    if let Some(langs) = &row.languages {
+        return langs
+            .iter()
+            .any(|tag| format!("{}-", tag.to_ascii_lowercase()).starts_with(&prefix));
+    }
+    false
+}
+
+pub fn research_results(
+    store: &Store,
+    mut request: ResultRequest,
+    videos: Option<&[String]>,
+    reuse_set_id: Option<&str>,
+) -> Result<Value> {
+    request.validate()?;
+    let mut truncated = false;
+    let mut warnings = Vec::new();
+    let is_query_only = request.query.is_some() && request.other_id.is_none();
+
+    // Fast path: query-only, rank sort, no group_by, not saving -> avoid materializing 101 full rows!
+    if is_query_only
+        && request.sort == SortOrder::Rank
+        && request.group_by.is_none()
+        && !request.save
+    {
+        let q = request.query.as_deref().unwrap();
+        if q.trim().is_empty() {
+            return Err(Error::validation(
+                "Search query cannot be empty. Provide at least one word to search.",
+            ));
+        }
+        let opts = SearchOptions {
+            video: request.video.as_deref(),
+            channel: request.channel.as_deref(),
+            language: request.language.as_deref(),
+            source_id: request.source_id.as_deref(),
+            match_mode: request.match_mode,
+            word_mode: request.word_mode,
+            alternatives: request.alternatives.as_deref(),
+            videos,
+            accent_insensitive: request.accent_insensitive,
+            case_sensitive: request.case_sensitive,
+        };
+        let (page_rows, total, trunc) =
+            store.search_window_fast(q, &opts, request.limit, request.offset)?;
+        warnings = acronym_warnings(q, request.alternatives.as_deref(), request.case_sensitive);
+        let mut out = page_slice(&page_rows, total, &request, trunc, None, None, true)?;
+        if !warnings.is_empty() {
+            out.insert("warnings".into(), json!(warnings));
+        }
+        return Ok(Value::Object(out));
+    }
+
+    let mut rows: Vec<Evidence> = if let Some(q) = &request.query {
+        if q.trim().is_empty() {
+            return Err(Error::validation(
+                "Search query cannot be empty. Provide at least one word to search.",
+            ));
+        }
+        let opts = SearchOptions {
+            video: request.video.as_deref(),
+            channel: request.channel.as_deref(),
+            language: request.language.as_deref(),
+            source_id: request.source_id.as_deref(),
+            match_mode: request.match_mode,
+            word_mode: request.word_mode,
+            alternatives: request.alternatives.as_deref(),
+            videos,
+            accent_insensitive: request.accent_insensitive,
+            case_sensitive: request.case_sensitive,
+        };
+        let mut hits = store.search_window(q, &opts)?;
+        truncated = hits.len() > 100;
+        hits.truncate(100);
+        warnings = acronym_warnings(q, request.alternatives.as_deref(), request.case_sensitive);
+        if request.other_id.is_none() {
+            hits
+        } else {
+            let ids: Vec<String> = hits.into_iter().map(|r| r.evidence_id).collect();
+            let merged = apply_set_op(store, ids, &request, &mut truncated)?;
+            store.resolve(&merged)?
+        }
+    } else if let Some(sid) = &request.set_id {
+        let (ids, t) = load_set(store, sid)?;
+        truncated = t;
+        let merged = apply_set_op(store, ids, &request, &mut truncated)?;
+        store.resolve(&merged)?
+    } else {
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for id in request.evidence_ids.as_ref().unwrap() {
+            if seen.insert(id.clone()) {
+                ids.push(id.clone());
+            }
+        }
+        let merged = apply_set_op(store, ids, &request, &mut truncated)?;
+        store.resolve(&merged)?
+    };
+
+    if !is_query_only {
+        if let Some(v) = &request.video {
+            rows.retain(|r| &r.video == v);
+        }
+        if let Some(sid) = &request.source_id {
+            rows.retain(|r| &r.source_id == sid);
+        }
+        if let Some(ch) = &request.channel {
+            rows.retain(|r| r.channel.as_deref() == Some(ch.as_str()));
+        }
+        if let Some(lang) = &request.language {
+            rows.retain(|r| matches_language(r, lang));
+        }
+    }
+
+    match request.sort {
+        SortOrder::Rank => {}
+        SortOrder::Time => {
+            rows.sort_by(|a, b| {
+                let oa: i64 = a
+                    .evidence_id
+                    .split_once(':')
+                    .and_then(|(_, o)| o.parse().ok())
+                    .unwrap_or(0);
+                let ob: i64 = b
+                    .evidence_id
+                    .split_once(':')
+                    .and_then(|(_, o)| o.parse().ok())
+                    .unwrap_or(0);
+                a.video_id
+                    .cmp(&b.video_id)
+                    .then_with(|| a.start.total_cmp(&b.start))
+                    .then_with(|| oa.cmp(&ob))
+            });
+        }
+        SortOrder::Publication => {
+            rows.sort_by(|a, b| {
+                let pa = a.published_at.as_deref().unwrap_or("");
+                let pb = b.published_at.as_deref().unwrap_or("");
+                pb.cmp(pa)
+            });
+        }
+        SortOrder::Channel => {
+            rows.sort_by(|a, b| {
+                let ca = a.channel.as_deref().unwrap_or("");
+                let cb = b.channel.as_deref().unwrap_or("");
+                ca.cmp(cb)
+            });
+        }
+    }
+
+    let groups = request.group_by.map(|gb| {
+        let mut counts: Vec<(Option<String>, usize)> = Vec::new();
+        let mut idx_map: HashMap<Option<String>, usize> = HashMap::new();
+        for row in &rows {
+            let key = match gb {
+                GroupBy::Channel => row.channel.clone(),
+                GroupBy::VideoId => Some(row.video_id.clone()),
+                GroupBy::Language => row.language.clone(),
+            };
+            if let Some(&pos) = idx_map.get(&key) {
+                counts[pos].1 += 1;
+            } else {
+                idx_map.insert(key.clone(), counts.len());
+                counts.push((key, 1));
+            }
+        }
+        counts.into_iter().map(|(k, c)| json!([k, c])).collect()
+    });
+
+    let total = rows.len();
+    let start = request.offset.min(total);
+    let end = (start + request.limit).min(total);
+    let placeholder = if request.save {
+        Some("00000000000000000000000000000000")
+    } else {
+        None
+    };
+    let mut out = page_slice(
+        &rows[start..end],
+        total,
+        &request,
+        truncated,
+        placeholder,
+        groups,
+        is_query_only,
+    )?;
+
+    if request.save {
+        let final_ids: Vec<String> = rows.iter().map(|r| r.evidence_id.clone()).collect();
+        let mut reused = None;
+        if let Some(prev) = reuse_set_id {
+            if let Ok((existing_ids, existing_trunc)) = load_set(store, prev) {
+                if existing_ids == final_ids && existing_trunc == truncated {
+                    reused = Some(prev.to_string());
+                }
+            }
+        }
+        let sid = match reused {
+            Some(r) => r,
+            None => save_set(store, &final_ids, truncated)?,
+        };
+        out.insert("set_id".into(), Value::String(sid));
+    }
+    if !warnings.is_empty() {
+        out.insert("warnings".into(), json!(warnings));
+    }
+    Ok(Value::Object(out))
+}
+
+fn apply_set_op(
+    store: &Store,
+    ids: Vec<String>,
+    request: &ResultRequest,
+    truncated: &mut bool,
+) -> Result<Vec<String>> {
+    let Some(other_id) = &request.other_id else {
+        return Ok(ids);
+    };
+    let (other, incomplete) = load_set(store, other_id)?;
+    *truncated = *truncated || incomplete;
+    let membership: HashSet<String> = other.iter().cloned().collect();
+    match request.operation.unwrap() {
+        SetOp::Union => {
+            let mut seen = HashSet::new();
+            let mut merged = Vec::new();
+            for item in ids.into_iter().chain(other) {
+                if seen.insert(item.clone()) {
+                    merged.push(item);
+                }
+            }
+            Ok(merged)
+        }
+        SetOp::Intersection => Ok(ids
+            .into_iter()
+            .filter(|k| membership.contains(k))
+            .collect()),
+        SetOp::Exclude => Ok(ids
+            .into_iter()
+            .filter(|k| !membership.contains(k))
+            .collect()),
+    }
+}

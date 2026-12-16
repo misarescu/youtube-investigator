@@ -6,7 +6,24 @@ A local, timestamped evidence index for YouTube research. Discover videos, impor
 
 ## Quick start
 
-Requires Python 3.11+, SQLite 3.25+ (FTS5), and a POSIX host for local file imports.
+### Standalone Rust binaries (v1.0)
+
+Build the self-contained `yt-investigator` CLI and `yt-investigator-mcp` stdio server (bundled SQLite/FTS5, zero runtime dependencies, POSIX host required for local file imports):
+
+```sh
+cargo build --release --locked --bins
+export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$PWD/demo.sqlite3"
+./target/release/yt-investigator discover revenue
+./target/release/yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic demo' --enrich
+./target/release/yt-investigator search revenue
+./target/release/yt-investigator research-results '{"query":"revenue","format":"compact","save":true}'
+```
+
+Start `./target/release/yt-investigator-mcp` for stdio MCP, `./target/release/yt-investigator remote` for multi-agent Streamable HTTP MCP, or `./target/release/yt-investigator api` for the read-only local HTTP API.
+
+### Python environment & compatibility wrappers
+
+Python 3.11+ (with SQLite 3.25+ FTS5) remains supported for the v0.1–v0.13 compatibility wrappers (`core.py`, `cli.py`, `server.py`), test harness, benchmarks, and optional local Whisper media extra:
 
 ```sh
 python3.12 -m venv .venv
@@ -16,16 +33,6 @@ python examples/offline_mcp.py
 ```
 
 The offline demo starts a real stdio MCP server against a temporary database with no API keys, imports a fictional caption track, searches it, and resolves a timestamped citation.
-
-To try the CLI with a persistent local fixture database:
-
-```sh
-export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$PWD/demo.sqlite3"
-yt-investigator discover revenue
-yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic demo' --enrich
-yt-investigator search revenue
-yt-investigator research-results '{"query":"revenue","format":"compact","save":true}'
-```
 
 Run `yt-investigator --help` or `<subcommand> --help` for options. JSON subcommands (like `investigate`, `research-results`, `analyze`, `ingest-batch`) accept a JSON argument or `-` for stdin (256 KiB limit).
 
@@ -64,7 +71,7 @@ Start `yt-investigator-mcp` over stdio using [examples/mcp.json](examples/mcp.js
 | **Live YouTube** | [Live API, discovery & retention](docs/youtube-live.md) · [Shared provider limits](docs/shared-provider.md) · [Monitors](docs/monitor.md) |
 | **Search & analysis** | [Workspace, result sets & ledger](docs/workspace.md) · [Offline analysis](docs/analysis.md) · [Local semantic search](docs/semantic.md) · [Exports & citation audits](docs/reports.md) |
 | **Multi-agent & ops** | [Remote HTTP MCP](docs/remote.md) · [Task coordination](docs/coordination.md) · [Deployment, HTTP API & Docker](docs/deployment.md) · [Maintenance](docs/maintenance.md) |
-| **Contracts & internals** | [Portable contracts](docs/contracts.md) · [Offline benchmarks](docs/benchmark.md) · [Architecture & audit](ARCHITECTURE.md) · [Configuration (.env.example)](.env.example) |
+| **Contracts & internals** | [Portable contracts](docs/contracts.md) · [Offline benchmarks](docs/benchmark.md) · [v1.0 evaluation](docs/v1-evaluation.md) · [Architecture & audit](ARCHITECTURE.md) · [Configuration (.env.example)](.env.example) |
 
 ## Verification and license
 
