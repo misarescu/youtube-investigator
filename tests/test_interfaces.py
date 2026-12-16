@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 V = "abcdefghijk"
 
 
-def test_stdio_tools_and_workflow(tmp_path):
+def test_stdio_tools_and_workflow(tmp_path, owner_archive):
     async def workflow():
         server = StdioServerParameters(
             command=sys.executable,
@@ -21,6 +21,7 @@ def test_stdio_tools_and_workflow(tmp_path):
                 "YOUTUBE_PROVIDER": "fixture",
                 "EVIDENCE_DB": str(tmp_path / "mcp.sqlite3"),
                 "IMPORT_ROOT": str(tmp_path),
+                "AUDIO_ARCHIVE_ROOT": str(owner_archive),
             },
         )
         async with stdio_client(server) as (read, write), ClientSession(read, write) as session:
@@ -137,7 +138,13 @@ def test_stdio_tools_and_workflow(tmp_path):
             assert await call("list_jobs", state="queued") == [job]
             assert await call("job_status", job_id=job["job_id"]) == job
             assert (await call("cancel_job", job_id=job["job_id"]))["state"] == "cancelled"
+            acquired = await call("acquire_audio", video=V, confirm=True, language="en")
+            assert acquired["input_kind"] == "owner_archive"
+            assert (await call("job_status", job_id=acquired["job_id"])) == acquired
+            assert (await call("cancel_job", job_id=acquired["job_id"]))["state"] == "cancelled"
             for name, invalid in [
+                ("acquire_audio", {"video": V}),
+                ("acquire_audio", {"video": "ZXCVBNMasdf", "confirm": True}),
                 ("retry_job", {"job_id": job["job_id"]}),
                 ("submit_job", {"video": V, "origin": "synthetic", "file": "../audio.wav"}),
                 ("start_investigation", {"queries": []}),
@@ -212,7 +219,7 @@ def test_redacted_smoke_command():
     assert V not in missing.stderr and "private" not in missing.stderr
 
 
-def test_cli_job_queue(tmp_path):
+def test_cli_job_queue(tmp_path, owner_archive):
     (tmp_path / "test.wav").write_bytes(b"synthetic")
 
     def run(*args):
@@ -225,6 +232,7 @@ def test_cli_job_queue(tmp_path):
                     **os.environ,
                     "EVIDENCE_DB": str(tmp_path / "jobs.db"),
                     "IMPORT_ROOT": str(tmp_path),
+                    "AUDIO_ARCHIVE_ROOT": str(owner_archive),
                 },
             )
         )
@@ -233,4 +241,7 @@ def test_cli_job_queue(tmp_path):
     assert run("job-status", job["job_id"]) == job
     assert run("jobs", "--state", "queued") == [job]
     assert run("cancel-job", job["job_id"])["state"] == "cancelled"
+    acquired = run("acquire-audio", V, "--confirm", "--language", "en")
+    assert acquired["input_kind"] == "owner_archive" and acquired["language"] == "en"
+    assert run("cancel-job", acquired["job_id"])["state"] == "cancelled"
     assert run("worker", "--once") == {"started": 0}

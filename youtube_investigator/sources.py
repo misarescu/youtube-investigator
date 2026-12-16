@@ -92,7 +92,7 @@ class Sources:
         sql = (
             """SELECT s.id source_id,s.video video_id,s.added,s.origin,s.language,s.channel,
             s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,
-            s.refreshed_at,s.refresh_after,s.expires_at,
+            s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,
             (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments
             FROM sources s WHERE """
             + " AND ".join(conditions)

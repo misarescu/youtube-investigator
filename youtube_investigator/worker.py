@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from .acquisition import ArchiveError
 from .config import Settings
 from .jobs import Jobs
 from .storage import Store
@@ -71,6 +72,8 @@ def run_job(jobs: Jobs, lease: str) -> None:
     try:
         local = settings.model_copy(update={"whisper_model": str(model)})
         jobs.execute(lease, Whisper(local), revision)
+    except ArchiveError as exc:
+        jobs.fail(lease, str(exc))
     except (ValueError, RuntimeError, OSError, ImportError, MemoryError):
         jobs.fail(lease, "Transcription failed. Check input, language, model and limits")
 
@@ -84,6 +87,7 @@ def launch(jobs: Jobs, lease: str) -> subprocess.Popen:
     }
     for key in (
         "import_root",
+        "audio_archive_root",
         "whisper_model",
         "max_media_bytes",
         "max_media_seconds",
@@ -93,7 +97,9 @@ def launch(jobs: Jobs, lease: str) -> subprocess.Popen:
         "job_memory_mb",
         "job_timeout",
     ):
-        env[key.upper()] = str(getattr(settings, key))
+        value = getattr(settings, key)
+        if value is not None:
+            env[key.upper()] = str(value)
     env.update(
         EVIDENCE_DB=str(jobs.store.path),
         JOB_LEASE=lease,
@@ -145,8 +151,10 @@ def stop(process: subprocess.Popen) -> None:
 
 
 def supervise(jobs: Jobs, once: bool = False) -> dict:
-    if sys.platform not in ("darwin", "linux") or jobs.settings.import_root is None:
-        raise ValueError("The worker requires Linux or macOS and an explicit IMPORT_ROOT")
+    if sys.platform not in ("darwin", "linux") or not (
+        jobs.settings.import_root or jobs.settings.audio_archive_root
+    ):
+        raise ValueError("The worker requires Linux or macOS and IMPORT_ROOT or AUDIO_ARCHIVE_ROOT")
     active: dict[str, subprocess.Popen] = {}
     started = 0
     try:

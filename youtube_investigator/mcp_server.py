@@ -193,6 +193,13 @@ def create_server(service: Investigator | None = None) -> FastMCP:
         return app.jobs.submit(video, file, origin, language)
 
     @server.tool()
+    def acquire_audio(
+        video: VideoRef, confirm: bool = False, language: Language | None = None
+    ) -> Job:
+        """Queue a matching owner archive recording for local transcription. Requires operator permission, confirm=true and a worker. No YouTube audio download."""
+        return app.jobs.acquire_audio(video, confirm, language)
+
+    @server.tool()
     def job_status(job_id: JobId) -> Job:
         """Read job status, sanitized failure or the completed source ID."""
         return app.jobs.status(job_id)

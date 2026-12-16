@@ -53,6 +53,7 @@ Use [examples/mcp.json](examples/mcp.json) with absolute paths and an existing d
 | refresh_source | Fetch the authorized caption track or enriched metadata again. Requires the original provider and permissions. |
 | delete_source, expire_sources | Delete one source_id with confirm=true, or preview a batch of expired IDs. Applying expiry requires dry_run=false. |
 | submit_job, job_status, list_jobs | Queue authorized local media with video, file, origin and optional language. Track a job_id or page by state. |
+| acquire_audio | Queue a rights-holder archive recording by video ID or supported URL with confirm=true and optional language. Requires AUDIO_ARCHIVE_ROOT. |
 | cancel_job, retry_job | Cancel queued or running work, or explicitly retry a failed job with the same input. |
 
 The v0.1 aliases discover and metadata remain available. Read MCP structuredContent directly for object results and its result field for lists. Use limit 1–100 and zero-based offset for local result pages. Advance by the number returned until a short page. Search accepts 1–30 words in up to 1,024 characters. It treats punctuation as separators and offers no raw FTS syntax. The [example client](examples/offline_mcp.py) demonstrates one-off searches with client-side merging.
@@ -109,6 +110,45 @@ yt-investigator ingest VIDEO_ID recording.mp4 --origin 'Authorized original reco
 ```
 
 Omit --language to detect language. Use Whisper language codes such as en or ro. Accepted extensions include WAV, MP3, FLAC, OGG, AAC, MP4, M4A, MOV, WebM and MKV. FFmpeg reads only the first audio stream. Inference uses local CPU int8 and never uploads media. Timestamps are model estimates. Confidence is absent unless supplied by the source.
+
+### Acquire audio for a video without usable captions
+
+The first v0.4 acquisition interface is a **read-only owner archive** on a local POSIX filesystem. Use it when the publisher or rights holder has authorized local acquisition, transcription and indexing. Their publishing workflow can export a catalog that points to existing masters in place. Agents can then queue a discovered ID without staging each recording in IMPORT_ROOT. A public video, API key or caption token alone grants no audio access. This operation makes no YouTube requests and never runs automatically after a caption failure.
+
+Set AUDIO_ARCHIVE_ROOT to a dedicated archive outside the checkout and separate from IMPORT_ROOT. Keep write access with the trusted publisher. Mount the same archive read-only for the CLI, MCP server and worker. If only using the archive, leave IMPORT_ROOT unset. Install the media extra, FFmpeg and a local model as above.
+
+The publisher supplies one UTF-8 JSON file at `catalog/VIDEO_ID.json` under the archive root (16 KiB maximum). This fictional entry illustrates the fields. Replace the illustrative digest with the lowercase SHA-256 of the entire original file.
+
+```json
+{
+  "video_id": "abcdefghijk",
+  "file": "masters/hearing.mp4",
+  "origin": "Fictional publisher, final upload master",
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "authorized": true,
+  "alignment": "same_timeline",
+  "video_duration_ms": 612340
+}
+```
+
+Use the exact case-sensitive video ID, a relative archive path without symlinks, and a non-sensitive origin label. The owner must check that the first decoded audio sample corresponds to video time zero, the entire published cut is present without edits or drift, and the duration in milliseconds comes from the published timeline. Set `alignment` to `unknown` if unsure. The worker rejects uncertain alignment, a mismatched digest, decoded duration more than 50 ms from the declared duration, or any segment extending beyond either duration. Matching lengths cannot independently establish a shared timeline. Wrong owner declarations or later YouTube edits can invalidate links. All evidence remains unverified.
+
+```sh
+export AUDIO_ARCHIVE_ROOT=/mnt/owner-archive WHISPER_MODEL="$PWD/models/tiny"
+export EVIDENCE_DB="$PWD/archive.sqlite3"
+yt-investigator acquire-audio VIDEO_ID --confirm --language en
+yt-investigator worker --once
+yt-investigator job-status JOB_ID
+yt-investigator source SOURCE_ID
+yt-investigator search TERM --source-id SOURCE_ID
+yt-investigator evidence EVIDENCE_ID
+```
+
+Replace placeholders with the requested ID, returned identifiers and a known term. Omit the language to detect it. Confirm only with permission. The archive must independently allow that video. Missing access, missing media and invalid entries return errors. Check the job's `input_kind`, `state` and `error` for worker failures. Source and evidence results carry a separate `acquisition` record with the digest, alignment basis, declared duration and decoded sample count. No media path is returned.
+
+Use the same cancellation, retry and resource controls as background transcription. Retries recheck the original catalog entry. Submit a new job after changing it. The worker reads the original through a file descriptor and holds decoded audio in memory. There is no temporary media copy to clean up. On revocation, disable the entry, cancel outstanding jobs and remove affected sources and backups according to your rights obligations. Catalog changes alone do not delete stored transcripts.
+
+For a redacted end-to-end check, set AUDIO_ARCHIVE_ROOT, WHISPER_MODEL (a directory), SMOKE_VIDEO_ID, SMOKE_TERM and optionally SMOKE_LANGUAGE in the process environment. Run `python examples/audio_smoke.py --confirm` with an authorized captionless recording. It uses a temporary database, real MCP subprocess and local worker, then checks search, provenance and citation resolution. It reports the date, outcome and failing step on error. It does not check live caption availability.
 
 ### Background transcription
 
@@ -197,7 +237,7 @@ The last command starts the stdio server. Keep stdin attached without a TTY. The
 
 [.env.example](.env.example) lists configuration. Settings are read from the process environment. No dotenv file is automatically loaded. Defaults are 8 MiB per transcript, 100,000 segments, 256 MiB per media file, 3,600 decoded seconds and a 120-second FFmpeg timeout. Normalized segment data also has to fit the transcript limit. The provider caches public responses in memory for 300 seconds and admits 30 requests per minute per process. Short-lived CLI invocations do not share these controls.
 
-Back up existing databases, including any schema 2 development index, before first use. Opening one performs a one-way transactional upgrade to schema 3. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
+Back up existing databases, including schema 3 indexes from v0.3, before first use. Opening one performs a one-way transactional upgrade to schema 4. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
 
 
 ## Release checks and license

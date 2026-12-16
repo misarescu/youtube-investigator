@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     youtube_api_key: SecretStr | None = None
     youtube_oauth_token: SecretStr | None = None
     import_root: Path | None = None
+    audio_archive_root: Path | None = None
     whisper_model: str = "tiny"
     max_segments: int = Field(100_000, ge=1, le=500_000)
     max_transcript_bytes: int = Field(8_388_608, ge=1, le=64 * 1024**2)

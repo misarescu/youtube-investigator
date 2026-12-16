@@ -2,7 +2,7 @@ import re
 from typing import Annotated, Literal
 from urllib.parse import parse_qs, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ID = re.compile(r"[A-Za-z0-9_-]{11}")
 Language = Annotated[str, Field(pattern=r"^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$")]
@@ -57,6 +57,17 @@ class Segment(BaseModel):
         return self
 
 
+class Acquisition(BaseModel):
+    """Recording checks, independent of speech recognition and factual verification."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    method: Literal["owner_archive"] = "owner_archive"
+    sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    alignment: Literal["owner_attested_zero_offset"] = "owner_attested_zero_offset"
+    video_duration_ms: int = Field(gt=0)
+    decoded_samples_16khz: int = Field(gt=0)
+
+
 class Provenance(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, validate_assignment=True)
     origin: Origin
@@ -67,6 +78,13 @@ class Provenance(BaseModel):
     track_id: str | None = None
     model: str | None = None
     model_revision: str | None = None
+    acquisition: Acquisition | None = None
+
+    @field_validator("acquisition", mode="before")
+    @classmethod
+    def parse_acquisition(cls, value):
+        # SQLite stores the optional acquisition record as a single JSON value.
+        return Acquisition.model_validate_json(value) if isinstance(value, str) else value
 
 
 class Receipt(BaseModel):

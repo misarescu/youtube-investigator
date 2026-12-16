@@ -10,6 +10,12 @@ class Transcriber(Protocol):
     def transcribe(self, media: BinaryIO, language: str | None) -> tuple[list[Segment], str]: ...
 
 
+class WorkerTranscriber(Transcriber, Protocol):
+    def transcribe_pcm(self, pcm: bytes, language: str | None) -> tuple[list[Segment], str]:
+        """Transcribe already checked 16 kHz mono signed 16-bit little-endian samples."""
+        ...
+
+
 def decode(media: BinaryIO, settings: Settings) -> bytes:
     # A seekable descriptor supports MP4 with trailing metadata without accepting URLs or paths.
     command = [
@@ -64,13 +70,17 @@ class Whisper:
         self.settings = settings
 
     def transcribe(self, media: BinaryIO, language: str | None) -> tuple[list[Segment], str]:
+        return self.transcribe_pcm(decode(media, self.settings), language)
+
+    def transcribe_pcm(self, pcm: bytes, language: str | None) -> tuple[list[Segment], str]:
         try:
             import numpy as np
             from faster_whisper import WhisperModel
             from faster_whisper.utils import download_model
         except ImportError:
             raise ValueError("Install youtube-investigator[media] to transcribe files") from None
-        audio = np.frombuffer(decode(media, self.settings), dtype="<i2").astype(np.float32) / 32768
+        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+        del pcm
         try:
             model_path = Path(self.settings.whisper_model)
             if not model_path.is_dir():

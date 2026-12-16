@@ -19,7 +19,8 @@ log = logging.getLogger(__name__)
 _SELECT = (
     """SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,
     coalesce(p.language,s.language) language,s.video,s.origin,s.added,s.channel,s.published_at,
-    s.extraction_method,s.track_id,s.model,s.model_revision FROM passages p JOIN sources s ON s.id=p.source_id AND """
+    s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition
+    FROM passages p JOIN sources s ON s.id=p.source_id AND """
     + sources.ACTIVE
     + " "
 )
@@ -42,7 +43,7 @@ def migrate(db: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version in (1, 2, 3):
+    if version in (1, 2, 3, 4):
         expected = {"sources", "passages", "transcript_fts"}
         if version >= 2:
             expected.update(
@@ -66,6 +67,10 @@ def migrate(db: sqlite3.Connection) -> None:
         _create_investigations(db)
     if version < 3:
         _create_lifecycle(db)
+    if version < 4:
+        db.execute("ALTER TABLE sources ADD COLUMN acquisition TEXT")
+        db.execute("ALTER TABLE media_jobs ADD COLUMN input_kind TEXT NOT NULL DEFAULT 'local'")
+        db.execute("PRAGMA user_version=4")
 
 
 def _create_lifecycle(db: sqlite3.Connection) -> None:
@@ -225,8 +230,8 @@ class Store:
                 raise ValueError("Source unavailable or expired during refresh")
             cur = db.execute(
                 """INSERT INTO sources(id,video,origin,added,channel,published_at,language,
-                extraction_method,track_id,model,model_revision,refreshed_at,refresh_after,expires_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                extraction_method,track_id,model,model_revision,refreshed_at,refresh_after,expires_at,
+                acquisition) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
                 (
                     sid,
                     v,
@@ -235,6 +240,7 @@ class Store:
                     *(getattr(provenance, k) for k in _SOURCE_COLUMNS),
                     provenance.model_revision,
                     *sources.deadlines(provenance, stamp),
+                    provenance.acquisition.model_dump_json() if provenance.acquisition else None,
                 ),
             )
             duplicate = cur.rowcount == 0

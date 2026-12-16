@@ -10,22 +10,24 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, TypeAdapter
 
+from . import acquisition
 from .evidence import Language, Limit, Offset, Origin, Provenance, SourceId, video_id
 from .imports import MEDIA, open_import
 from .storage import Store
-from .transcription import Transcriber
+from .transcription import WorkerTranscriber
 
 JobId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 MediaFile = Annotated[str, Field(min_length=1, max_length=1024)]
 State = Literal["queued", "running", "completed", "failed", "cancelled"]
 LEASE_SECONDS = 30
-COLUMNS = """SELECT id job_id,video video_id,language,model_revision,state,error,created,source_id
+COLUMNS = """SELECT id job_id,video video_id,input_kind,language,model_revision,state,error,created,source_id
     FROM media_jobs"""
 
 
 class Job(BaseModel):
     job_id: JobId
     video_id: str
+    input_kind: Literal["local", "owner_archive"]
     language: Language | None
     model_revision: str | None
     extraction_method: Literal["faster-whisper"] = "faster-whisper"
@@ -82,6 +84,24 @@ class Jobs:
                 """INSERT INTO media_jobs(id,video,file,identity,origin,language,state,created)
                 VALUES(?,?,?,?,?,?,'queued',?)""",
                 (key, v, file, signature, meta.origin, meta.language, time.time()),
+            )
+            return self._get(db, key)
+
+    def acquire_audio(
+        self, video: str, confirm: bool = False, language: Language | None = None
+    ) -> Job:
+        if confirm is not True:
+            raise ValueError("Confirm permission to acquire and transcribe this recording")
+        language = TypeAdapter(Language | None).validate_python(language)
+        entry = acquisition.authorize(self.settings, video)
+        with acquisition.open_recording(self.settings, entry):
+            pass  # Check availability now. Only the supervised worker reads media bytes.
+        key = uuid4().hex
+        with self.transaction() as db:
+            db.execute(
+                """INSERT INTO media_jobs(id,video,input_kind,identity,language,state,created)
+                VALUES(?,?,'owner_archive',?,?,'queued',?)""",
+                (key, entry.video_id, entry.fingerprint(), language, time.time()),
             )
             return self._get(db, key)
 
@@ -162,7 +182,7 @@ class Jobs:
                 (message, lease),
             )
 
-    def execute(self, lease: str, transcriber: Transcriber, revision: str) -> None:
+    def execute(self, lease: str, transcriber: WorkerTranscriber, revision: str) -> None:
         with self.transaction() as db:
             row = db.execute(
                 "SELECT * FROM media_jobs WHERE lease=? AND state='running'", (lease,)
@@ -170,16 +190,33 @@ class Jobs:
             if not row:
                 return
             db.execute("UPDATE media_jobs SET model_revision=? WHERE lease=?", (revision, lease))
-        with open_import(
-            self.settings.import_root, row["file"], self.settings.max_media_bytes
-        ) as media:
-            if identity(media) != row["identity"]:
-                raise ValueError("Input changed")
-            segments, language = transcriber.transcribe(media, row["language"])
-            if identity(media) != row["identity"]:
-                raise ValueError("Input changed")
+        recording = None
+        origin = row["origin"]
+        if row["input_kind"] == "owner_archive":
+            entry = acquisition.authorize(self.settings, row["video"], row["identity"])
+            pcm, recording = acquisition.acquire(self.settings, entry)
+            if not self.heartbeat(lease):
+                return
+            acquisition.authorize(self.settings, row["video"], row["identity"])
+            origin = entry.origin
+            segments, language = transcriber.transcribe_pcm(pcm, row["language"])
+            del pcm
+            duration = min(recording.decoded_samples_16khz / 16000, entry.video_duration_ms / 1000)
+            if any(s.end > duration for s in segments):
+                raise acquisition.ArchiveError("Transcript extends beyond the recording timeline")
+            acquisition.authorize(self.settings, row["video"], row["identity"])
+        else:
+            with open_import(
+                self.settings.import_root, row["file"], self.settings.max_media_bytes
+            ) as media:
+                if identity(media) != row["identity"]:
+                    raise ValueError("Input changed")
+                segments, language = transcriber.transcribe(media, row["language"])
+                if identity(media) != row["identity"]:
+                    raise ValueError("Input changed")
         meta = Provenance(
-            origin=row["origin"],
+            origin=origin,
+            acquisition=recording,
             language=language,
             extraction_method="faster-whisper",
             model=Path(self.settings.whisper_model).name,

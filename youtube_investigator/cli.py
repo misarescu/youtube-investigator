@@ -69,6 +69,10 @@ def parser() -> argparse.ArgumentParser:
     submit.add_argument("file")
     submit.add_argument("--origin", required=True)
     submit.add_argument("--language")
+    acquire = commands.add_parser("acquire-audio", help="Queue a rights-holder archive recording")
+    acquire.add_argument("video")
+    acquire.add_argument("--language")
+    acquire.add_argument("--confirm", action="store_true", help="Confirm permission to transcribe")
     for name in ("job-status", "cancel-job", "retry-job"):
         commands.add_parser(name).add_argument("job_id")
     jobs = commands.add_parser("jobs")
@@ -114,6 +118,8 @@ def run(args: argparse.Namespace):
             return app.sources.expire(**params).model_dump()
         case "submit-job":
             return app.jobs.submit(**params).model_dump()
+        case "acquire-audio":
+            return app.jobs.acquire_audio(**params).model_dump()
         case "job-status":
             return app.jobs.status(**params).model_dump()
         case "jobs":

@@ -3,6 +3,12 @@ ARG WITH_MEDIA=0
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     EVIDENCE_DB=/data/evidence.sqlite3 IMPORT_ROOT=/imports
 WORKDIR /app
+# Security updates newer than the pinned Python base, shared by both profiles.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libc-bin=2.41-12+deb13u6 libc6=2.41-12+deb13u6 \
+        libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1 \
+        openssl-provider-legacy=3.5.10-1~deb13u1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY locks/ ./locks/
 RUN set -eu; case "$WITH_MEDIA" in \
     0) profile=core ;; \
