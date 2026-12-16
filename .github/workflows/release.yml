@@ -32,14 +32,10 @@ jobs:
             run_tests: true
           - os: macos-latest
             target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
             archive: tar.gz
             deb_rpm_flatpak: false
             run_tests: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            deb_rpm_flatpak: false
-            run_tests: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
@@ -65,17 +61,24 @@ jobs:
             cargo test --locked
           fi
           cargo build --release --locked --target "${{ matrix.target }}" --bins
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            rustup target add "${{ matrix.extra_target }}"
+            cargo build --release --locked --target "${{ matrix.extra_target }}" --bins
+          fi
 
       - name: Package portable archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          mkdir -p dist stage
-          cp "target/${{ matrix.target }}/release/yt-investigator" \
-             "target/${{ matrix.target }}/release/yt-investigator-mcp" \
-             LICENSE README.md stage/
-          tar -czf "dist/youtube-investigator-${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz" \
-            -C stage yt-investigator yt-investigator-mcp LICENSE README.md
+          mkdir -p dist
+          for tgt in "${{ matrix.target }}" ${{ matrix.extra_target }}; do
+            rm -rf stage && mkdir -p stage
+            cp "target/${tgt}/release/yt-investigator" \
+               "target/${tgt}/release/yt-investigator-mcp" \
+               LICENSE README.md stage/
+            tar -czf "dist/youtube-investigator-${{ steps.meta.outputs.version }}-${tgt}.tar.gz" \
+              -C stage yt-investigator yt-investigator-mcp LICENSE README.md
+          done
 
       - name: Package portable archive (Windows)
         if: matrix.archive == 'zip'
