@@ -33,40 +33,75 @@ async def run(args: argparse.Namespace, db: Path, sources: list[str]) -> dict:
         }
         for index, token in enumerate(tokens)
     ]
+    rust_bin = getattr(args, "rust_bin", None)
+    use_http = bool(args.http or rust_bin)
     port = 8765
-    if args.http:
+    if use_http:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-    app = create_app(
-        RemoteSettings(
-            evidence_db=db,
-            remote_actors=roles,
-            youtube_provider="fixture",
-            remote_wal=args.wal,
-            remote_port=port,
-            reader_pool_size=args.pool_size,
-        )
-    )
     server = None
     thread = None
-    if args.http:
-        config = uvicorn.Config(
-            app, host="127.0.0.1", port=port, access_log=False, log_level="error", ws="none"
+    rust_proc = None
+    app = None
+    if rust_bin:
+        env = {
+            "YOUTUBE_PROVIDER": "fixture",
+            "EVIDENCE_DB": str(db),
+            "REMOTE_WAL": "true" if args.wal else "false",
+            "REMOTE_PORT": str(port),
+            "READER_POOL_SIZE": str(args.pool_size),
+            "REMOTE_ACTORS": json.dumps(roles),
+            "MCP_TEXT_CONTENT": getattr(args, "text_content", "pretty"),
+        }
+        rust_proc = await asyncio.create_subprocess_exec(
+            str(rust_bin),
+            "remote",
+            env=env,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
-        server = uvicorn.Server(config)
-        thread = threading.Thread(target=server.run, daemon=True)
-        thread.start()
         deadline = perf_counter() + 10
-        while not server.started and perf_counter() < deadline:
-            await asyncio.sleep(0.02)
-        if not server.started:
-            raise RuntimeError("HTTP benchmark server did not start")
+        while perf_counter() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                    break
+            except OSError:
+                await asyncio.sleep(0.02)
+        else:
+            err = (
+                (await rust_proc.stderr.read()).decode(errors="replace") if rust_proc.stderr else ""
+            )
+            raise RuntimeError(f"Rust HTTP benchmark server did not start: {err}")
+    else:
+        app = create_app(
+            RemoteSettings(
+                evidence_db=db,
+                remote_actors=roles,
+                youtube_provider="fixture",
+                remote_wal=args.wal,
+                remote_port=port,
+                reader_pool_size=args.pool_size,
+                mcp_text_content=getattr(args, "text_content", "pretty"),
+            )
+        )
+        if args.http:
+            config = uvicorn.Config(
+                app, host="127.0.0.1", port=port, access_log=False, log_level="error", ws="none"
+            )
+            server = uvicorn.Server(config)
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            deadline = perf_counter() + 10
+            while not server.started and perf_counter() < deadline:
+                await asyncio.sleep(0.02)
+            if not server.started:
+                raise RuntimeError("HTTP benchmark server did not start")
     phases = {}
     citations = {}
     try:
         async with AsyncExitStack() as stack:
-            if not args.http:
+            if not use_http and app is not None:
                 await stack.enter_async_context(app.lifespan_context(app))
             clients = []
             for token in tokens:
@@ -79,7 +114,7 @@ async def run(args: argparse.Namespace, db: Path, sources: list[str]) -> dict:
                     },
                     "trust_env": False,
                 }
-                if not args.http:
+                if not use_http:
                     client_kwargs["transport"] = httpx.ASGITransport(app=app)
                 client = await stack.enter_async_context(httpx.AsyncClient(**client_kwargs))
                 response = await client.post(
@@ -170,6 +205,9 @@ async def run(args: argparse.Namespace, db: Path, sources: list[str]) -> dict:
                 )
                 phases[phase] = summarize(samples)
     finally:
+        if rust_proc is not None:
+            rust_proc.terminate()
+            await asyncio.wait_for(rust_proc.wait(), timeout=5)
         if server is not None:
             server.should_exit = True
         if thread is not None:
@@ -185,7 +223,11 @@ async def run(args: argparse.Namespace, db: Path, sources: list[str]) -> dict:
         "steady_targets_met": passed,
         "synthetic": True,
         "transport": (
-            "Streamable HTTP MCP via loopback TCP" if args.http else "Streamable HTTP MCP via ASGI"
+            "Rust Streamable HTTP MCP via loopback TCP"
+            if rust_bin
+            else "Streamable HTTP MCP via loopback TCP"
+            if args.http
+            else "Streamable HTTP MCP via ASGI"
         ),
         "config": vars(args),
         "python": platform.python_version(),
@@ -214,6 +256,17 @@ def main():
         type=int,
         default=8,
         help="SQLite read connection pool size (1–32)",
+    )
+    parser.add_argument(
+        "--text-content",
+        choices=("pretty", "compact", "omit"),
+        default="pretty",
+        help="MCP_TEXT_CONTENT mode for duplicate text blocks",
+    )
+    parser.add_argument(
+        "--rust-bin",
+        default=None,
+        help="Path to compiled Rust yt-investigator binary to benchmark over loopback TCP",
     )
     parser.add_argument(
         "--require-targets",

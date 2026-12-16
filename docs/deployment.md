@@ -2,9 +2,13 @@
 
 ## Read-only local HTTP API
 
-Run the optional unauthenticated read-only API on loopback only — never expose it to other users or networks. For multi-agent or remote access, use the [authenticated Streamable HTTP MCP service](remote.md).
+Run the optional unauthenticated read-only API on loopback only — never expose it to other users or networks. For multi-agent or remote access, use the [authenticated Streamable HTTP MCP service](remote.md) (`yt-investigator remote`).
 
 ```sh
+# Standalone Rust binary (v1.0)
+yt-investigator api --host 127.0.0.1 --port 8000
+
+# Python compatibility wrapper
 uvicorn youtube_investigator.api:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
@@ -12,7 +16,7 @@ Endpoints: `GET /videos?query=revenue` (or `channel_id=@handle`), `/metadata?vid
 
 ## Docker
 
-The container runs as non-root UID `10001`. Build with `--build-arg WITH_MEDIA=1` for FFmpeg and Faster-Whisper, mount authorized files read-only at `/imports` and a local model at `/model` (`WHISPER_MODEL=/model`), and use a separate `/data` volume per investigation.
+The multi-stage [Dockerfile](../Dockerfile) builds the standalone Rust binaries (`yt-investigator` and `yt-investigator-mcp`) with `cargo build --release --locked --bins` and runs as non-root UID `10001`. The default core image (`WITH_MEDIA=0`) is minimal `debian:trixie-slim` with no Python runtime. Build with `--build-arg WITH_MEDIA=1` for FFmpeg and Faster-Whisper, mount authorized files read-only at `/imports` and a local model at `/model` (`WHISPER_MODEL=/model`), and use a separate `/data` volume per investigation.
 
 ```sh
 docker build -t youtube-investigator:local .

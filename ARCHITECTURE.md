@@ -110,6 +110,31 @@ Checked upstream documentation, package metadata and releases on 2026-12-16. Ver
 
 Subtitle alternatives reviewed were [pysubs2](https://pysubs2.readthedocs.io/) 1.9.1, [webvtt-py](https://webvtt-py.readthedocs.io/) 0.9.0 and [srt](https://github.com/cdown/srt) 3.5.3, all MIT. The first two had 2026 releases, the last a 2023 release. Tolerant parsing and formatting transformations complicate evidence preservation. The narrow parser enforces per-block failures and keeps original cue markup. It is not a full subtitle rendering engine.
 
+## Standalone Rust runtime (v1.0)
+
+In v1.0, the primary production runtime is a compiled standalone Rust codebase ([Cargo.toml](Cargo.toml), locked by [Cargo.lock](Cargo.lock), edition 2024) producing two self-contained stripped binaries:
+
+- **`yt-investigator`** (`src/bin/yt_investigator.rs`): CLI, `remote` multi-core `axum` Streamable HTTP MCP server (`src/remote.rs`), and `api` read-only local HTTP server (`src/api.rs`).
+- **`yt-investigator-mcp`** (`src/bin/yt_investigator_mcp.rs`): stdio MCP `2025-11-25` JSON-RPC 2.0 server (`src/mcp.rs`) embedding the exact 45-tool `contracts/v3.json` schemas (`src/mcp_schemas.json`).
+
+The Rust runtime uses bundled SQLite/FTS5 (`rusqlite 0.32` with `bundled`, `functions`, `backup`, `vtab`), native Rust SQLite `matches_query` UDFs with `unicode61` fast-path bypass (`src/search.rs`), POSIX `openat`/`O_NOFOLLOW` confined file imports (`src/imports.rs`), persistent mutex-serialized WAL `synchronous=NORMAL` audit writes (`src/operations.rs`), O(N) `yt_transcript` parsing (`src/parsers.rs`), cached semantic model loading with bounded FTS5 range scans (`src/semantic.rs`), and exact bit-for-bit v0.1–v0.13 SHA-256 hashing (`src/evidence.rs`) plus transactional schema 0–12 migrations (`src/db/migrate.rs`). The Python package (`youtube_investigator/`) and v0.1 entry points (`core.py`, `cli.py`, `server.py`) remain intact for compatibility, test/benchmark harnesses, and optional local Whisper media inference (`locks/media.txt`).
+
+### Rust crate dependency review (v1.0)
+
+Checked crate releases and licenses via [Cargo.lock](Cargo.lock) on 2026-12-16 (Rust `1.100.1`, edition 2024):
+
+| Crate | Version and license | Role |
+| --- | --- | --- |
+| `rusqlite` / `libsqlite3-sys` | 0.32.1 / 0.30.1, MIT (SQLite public domain) | Bundled SQLite/FTS5, custom UDFs, online backup API |
+| `axum` / `tokio` | 0.8.9 / 1.54.2, MIT | Multi-core Streamable HTTP MCP (`remote`) and local read-only REST API (`api`) |
+| `reqwest` / `rustls` | 0.12.28 / 0.23.49, MIT OR Apache-2.0 | HTTPS-only YouTube Data API v3 client (no OpenSSL dependency) |
+| `serde` / `serde_json` | 1.0.230 / 1.0.157, MIT OR Apache-2.0 | Strict boundary validation and key-order-preserving JSON |
+| `clap` | 4.6.10, MIT OR Apache-2.0 | CLI argument parsing |
+| `chrono` / `chrono-tz` | 0.4.46 / 0.10.4, MIT OR Apache-2.0 | UTC timestamps and `America/Los_Angeles` quota day boundaries |
+| `regex` / `unicode-normalization` | 1.13.2 / 0.1.26, MIT OR Apache-2.0 | Subtitle/transcript parsers, analysis cues, NFC/NFD normalization |
+| `sha2` / `hex` / `subtle` | 0.10.9 / 0.4.3 / 2.6.1, MIT OR Apache-2.0 / BSD-3-Clause | Immutable v0.1–v0.13 source SHA-256 digests and constant-time bearer comparison |
+| `libc` / `csv` / `httpdate` / `url` / `uuid` / `thiserror` | Locked in `Cargo.lock`, MIT OR Apache-2.0 | POSIX `openat`/`O_NOFOLLOW`, CSV export, `Retry-After`, URL parsing, job/run IDs |
+
 ## Release and rollback
 
 **Build inputs.** Development targets CPython 3.11 through 3.15. The deployment image uses a digest-pinned CPython 3.12 Debian trixie base. Linux arm64 and amd64 wheel hashes are in the build, core and media profiles under [locks](locks/). Build isolation is disabled only after installing the locked build backend. The local package installs with no network or dependency resolution. The Dockerfile pins glibc and OpenSSL security updates in both profiles and FFmpeg and libgomp1 in the media profile. Debian transitive dependencies still resolve from the configured archive. Rebuilds can differ as the archive changes or fail when a pin is retired. Preserve tested image digests for exact rollback.
@@ -235,3 +260,43 @@ in `results.page()`, and stdio reader pooling in `mcp_server.main()` cut the
 Live YouTube `@handle` calls, container builds, live OAuth captions, fresh
 speech-model inference and container vulnerability scans remain unverified in
 this run.
+
+### v1.0 local verification on 2026-12-16
+
+On macOS arm64 (Apple M1 Pro, 10 logical CPUs, 16 GiB RAM) with Rust `1.100.1`,
+Python `3.12.16`, and SQLite `3.54.1`:
+
+- `cargo test --offline` passed all 9 Rust unit and integration tests (0 warnings).
+- `sh scripts/check.sh` passed **317 pytest cases (0 skips)** — including all 13
+  cross-implementation Rust parity tests (`tests/test_rust_parity.py`: exact 45-tool
+  MCP schema match against `scripts/contracts.py`, full `contracts/v3.json`, `v2.json`,
+  and `v1.json` stdio replays, bit-for-bit v0.1–v0.13 SHA-256 parity, schema 0/3/4/5/10 → 12
+  transactional upgrades and broken-migration rollbacks, Romanian/substring/case-sensitive
+  native Rust UDF checks, and loopback TCP Streamable HTTP MCP with bearer auth, RBAC,
+  Origin rejection, WAL, and `MCP_TEXT_CONTENT=omit`), both FFmpeg `fd` tests, the NumPy
+  Whisper adapter test, 3 legacy compatibility unittests, Ruff check/format, and both
+  offline MCP and fixture caption examples.
+- `sh scripts/matrix.sh` passed 301 core tests, 3 compatibility unittests, Ruff, and both
+  offline examples on each of **Python 3.11, 3.12, 3.13, 3.14, and 3.15** in network-disabled
+  Linux arm64 containers (16 expected skips per minimal Python container: 2 FFmpeg, 1 NumPy,
+  13 Rust-binary parity tests).
+- `sh scripts/images.sh` built and verified both digest-pinned multi-stage Linux arm64
+  containers under `--network none` as UID 10001:
+  - `youtube-investigator:v1-0` (pure Rust core, `debian:trixie-slim`, zero Python runtime,
+    56 MB compressed / 134 MB uncompressed, 112 packages) passed all fixture CLI checks.
+  - `youtube-investigator:v1-1` (Rust binaries + pinned `ffmpeg` `fd` + `libgomp1` + locked
+    `locks/media.txt` `faster-whisper`/`numpy`, 370 MB compressed / 907 MB uncompressed,
+    536 packages) passed all fixture CLI and media checks.
+- **Container vulnerability scan (`docker scout cves --only-severity critical,high`)**:
+  - `youtube-investigator:v1-0`: **0 Critical, 0 fixable High, 0 Rust crate CVEs** (after
+    pinning `libc-bin=2.41-12+deb13u6 libc6=2.41-12+deb13u6` in `runtime-0`); 1 unfixed
+    High remains in Debian base `perl 5.40.1-6+deb13u1` (`CVE-2026-148636`).
+  - `youtube-investigator:v1-1`: **0 Critical, 0 fixable High, 0 Rust crate CVEs**; 10
+    unfixed Highs remain in Debian packages (`expat`, `krb5`, `perl`, `speex`).
+- **Benchmarks**: Full before/after measurements across 100k, 1M, and 10M synthetic passages
+  (including 100-client 10M-passage loopback TCP Streamable HTTP MCP, 32-client 100k loopback
+  TCP, 8-client `stdio`, native Rust UDFs, parsers, semantic search, and analysis) are
+  recorded in [docs/v1-evaluation.md](docs/v1-evaluation.md) and [docs/benchmark.md](docs/benchmark.md).
+- **Explicitly unverified in this run**: live YouTube Data API / `@handle` calls, live OAuth
+  caption downloads, fresh local Whisper model inference on speech audio, native `linux/amd64`
+  container execution, and hosted CI runs.

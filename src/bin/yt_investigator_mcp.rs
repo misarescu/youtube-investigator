@@ -1,0 +1,13 @@
+use youtube_investigator::config::Settings;
+use youtube_investigator::ingestion::Investigator;
+use youtube_investigator::mcp::serve_stdio;
+
+fn main() {
+    let res = Settings::from_env()
+        .and_then(Investigator::new)
+        .and_then(|app| serve_stdio(&app));
+    if let Err(err) = res {
+        eprintln!("ERROR yt-investigator-mcp {err}");
+        std::process::exit(2);
+    }
+}

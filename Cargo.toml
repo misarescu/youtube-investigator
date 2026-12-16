@@ -1,0 +1,50 @@
+[package]
+name = "youtube-investigator"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Local timestamped YouTube evidence for research agents"
+readme = "README.md"
+default-run = "yt-investigator"
+
+[lib]
+name = "youtube_investigator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yt-investigator"
+path = "src/bin/yt_investigator.rs"
+
+[[bin]]
+name = "yt-investigator-mcp"
+path = "src/bin/yt_investigator_mcp.rs"
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+hex = "0.4"
+httpdate = "1"
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions", "backup", "vtab"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal", "process"] }
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

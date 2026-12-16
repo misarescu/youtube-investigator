@@ -1,0 +1,386 @@
+use std::collections::HashSet;
+use std::env;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Youtube,
+    Fixture,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpProfile {
+    Essential,
+    Research,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextContentMode {
+    Pretty,
+    Compact,
+    Omit,
+}
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub evidence_db: PathBuf,
+    pub youtube_provider: ProviderKind,
+    pub youtube_api_key: Option<String>,
+    pub youtube_oauth_token: Option<String>,
+    pub import_root: Option<PathBuf>,
+    pub audio_archive_root: Option<PathBuf>,
+    pub whisper_model: String,
+    pub semantic_model: Option<PathBuf>,
+    pub notification_url: Option<String>,
+    pub notification_token: Option<String>,
+
+    pub max_segments: usize,
+    pub max_transcript_bytes: usize,
+    pub max_media_bytes: usize,
+    pub max_media_seconds: u64,
+    pub worker_concurrency: usize,
+    pub worker_nice: i32,
+    pub whisper_cpu_threads: usize,
+    pub ffmpeg_threads: usize,
+    pub job_cpu_seconds: u64,
+    pub max_queued_jobs: usize,
+    pub mcp_profile: McpProfile,
+    pub mcp_text_content: TextContentMode,
+    pub reader_pool_size: usize,
+    pub agent_name: String,
+    pub max_active_runs: usize,
+    pub audit_calls: bool,
+    pub actor_requests_per_minute: usize,
+    pub job_timeout: u64,
+    pub job_memory_mb: u64,
+    pub decode_timeout: u64,
+    pub youtube_requests_per_minute: usize,
+    pub youtube_cache_seconds: u64,
+    pub discovery_daily_budget: i64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            evidence_db: PathBuf::from("evidence.sqlite3"),
+            youtube_provider: ProviderKind::Youtube,
+            youtube_api_key: None,
+            youtube_oauth_token: None,
+            import_root: None,
+            audio_archive_root: None,
+            whisper_model: "tiny".to_string(),
+            semantic_model: None,
+            notification_url: None,
+            notification_token: None,
+            max_segments: 100_000,
+            max_transcript_bytes: 8_388_608,
+            max_media_bytes: 256 * 1024 * 1024,
+            max_media_seconds: 3600,
+            worker_concurrency: 1,
+            worker_nice: 10,
+            whisper_cpu_threads: 2,
+            ffmpeg_threads: 1,
+            job_cpu_seconds: 0,
+            max_queued_jobs: 1000,
+            mcp_profile: McpProfile::Complete,
+            mcp_text_content: TextContentMode::Pretty,
+            reader_pool_size: 4,
+            agent_name: "local".to_string(),
+            max_active_runs: 16,
+            audit_calls: false,
+            actor_requests_per_minute: 0,
+            job_timeout: 1800,
+            job_memory_mb: 4096,
+            decode_timeout: 120,
+            youtube_requests_per_minute: 30,
+            youtube_cache_seconds: 300,
+            discovery_daily_budget: 100,
+        }
+    }
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn parse_bool(key: &str, default: bool) -> Result<bool> {
+    let Some(raw) = env_nonempty(key) else {
+        return Ok(default);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(Error::validation(format!("Invalid boolean for {key}"))),
+    }
+}
+
+fn parse_range_usize(key: &str, default: usize, min: usize, max: usize) -> Result<usize> {
+    let Some(raw) = env_nonempty(key) else {
+        return Ok(default);
+    };
+    let val: usize = raw
+        .parse()
+        .map_err(|_| Error::validation(format!("Invalid integer for {key}")))?;
+    if !(min..=max).contains(&val) {
+        return Err(Error::validation(format!("{key} out of range [{min}, {max}]")));
+    }
+    Ok(val)
+}
+
+fn parse_range_u64(key: &str, default: u64, min: u64, max: u64) -> Result<u64> {
+    let Some(raw) = env_nonempty(key) else {
+        return Ok(default);
+    };
+    let val: u64 = raw
+        .parse()
+        .map_err(|_| Error::validation(format!("Invalid integer for {key}")))?;
+    if !(min..=max).contains(&val) {
+        return Err(Error::validation(format!("{key} out of range [{min}, {max}]")));
+    }
+    Ok(val)
+}
+
+fn parse_range_i32(key: &str, default: i32, min: i32, max: i32) -> Result<i32> {
+    let Some(raw) = env_nonempty(key) else {
+        return Ok(default);
+    };
+    let val: i32 = raw
+        .parse()
+        .map_err(|_| Error::validation(format!("Invalid integer for {key}")))?;
+    if !(min..=max).contains(&val) {
+        return Err(Error::validation(format!("{key} out of range [{min}, {max}]")));
+    }
+    Ok(val)
+}
+
+pub fn validate_notification_url(raw: &str) -> Result<String> {
+    let parsed = Url::parse(raw).map_err(|_| {
+        Error::validation(
+            "Notification destination must use HTTPS without credentials, query or fragment",
+        )
+    })?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.host_str().is_none()
+    {
+        return Err(Error::validation(
+            "Notification destination must use HTTPS without credentials, query or fragment",
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+fn agent_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9_.@-]{1,128}$").unwrap())
+}
+
+impl Settings {
+    pub fn from_env() -> Result<Self> {
+        let mut s = Self::default();
+        if let Some(p) = env_nonempty("EVIDENCE_DB") {
+            s.evidence_db = PathBuf::from(p);
+        }
+        if let Some(p) = env_nonempty("YOUTUBE_PROVIDER") {
+            s.youtube_provider = match p.as_str() {
+                "youtube" => ProviderKind::Youtube,
+                "fixture" => ProviderKind::Fixture,
+                _ => return Err(Error::validation("YOUTUBE_PROVIDER must be youtube or fixture")),
+            };
+        }
+        s.youtube_api_key = env_nonempty("YOUTUBE_API_KEY");
+        s.youtube_oauth_token = env_nonempty("YOUTUBE_OAUTH_TOKEN");
+        s.import_root = env_nonempty("IMPORT_ROOT").map(PathBuf::from);
+        s.audio_archive_root = env_nonempty("AUDIO_ARCHIVE_ROOT").map(PathBuf::from);
+        if let Some(m) = env_nonempty("WHISPER_MODEL") {
+            s.whisper_model = m;
+        }
+        s.semantic_model = env_nonempty("SEMANTIC_MODEL").map(PathBuf::from);
+        if let Some(u) = env_nonempty("NOTIFICATION_URL") {
+            s.notification_url = Some(validate_notification_url(&u)?);
+        }
+        s.notification_token = env_nonempty("NOTIFICATION_TOKEN");
+
+        s.max_segments = parse_range_usize("MAX_SEGMENTS", s.max_segments, 1, 500_000)?;
+        s.max_transcript_bytes =
+            parse_range_usize("MAX_TRANSCRIPT_BYTES", s.max_transcript_bytes, 1, 64 * 1024 * 1024)?;
+        s.max_media_bytes =
+            parse_range_usize("MAX_MEDIA_BYTES", s.max_media_bytes, 1, 2 * 1024 * 1024 * 1024)?;
+        s.max_media_seconds =
+            parse_range_u64("MAX_MEDIA_SECONDS", s.max_media_seconds, 1, 14_400)?;
+        s.worker_concurrency =
+            parse_range_usize("WORKER_CONCURRENCY", s.worker_concurrency, 1, 8)?;
+        s.worker_nice = parse_range_i32("WORKER_NICE", s.worker_nice, 0, 19)?;
+        s.whisper_cpu_threads =
+            parse_range_usize("WHISPER_CPU_THREADS", s.whisper_cpu_threads, 1, 32)?;
+        s.ffmpeg_threads = parse_range_usize("FFMPEG_THREADS", s.ffmpeg_threads, 1, 16)?;
+        s.job_cpu_seconds = parse_range_u64("JOB_CPU_SECONDS", s.job_cpu_seconds, 0, 86_400)?;
+        s.max_queued_jobs = parse_range_usize("MAX_QUEUED_JOBS", s.max_queued_jobs, 1, 100_000)?;
+
+        if let Some(p) = env_nonempty("MCP_PROFILE") {
+            s.mcp_profile = match p.as_str() {
+                "essential" => McpProfile::Essential,
+                "research" => McpProfile::Research,
+                "complete" => McpProfile::Complete,
+                _ => {
+                    return Err(Error::validation(
+                        "MCP_PROFILE must be essential, research or complete",
+                    ));
+                }
+            };
+        }
+        if let Some(m) = env_nonempty("MCP_TEXT_CONTENT") {
+            s.mcp_text_content = match m.as_str() {
+                "pretty" => TextContentMode::Pretty,
+                "compact" => TextContentMode::Compact,
+                "omit" => TextContentMode::Omit,
+                _ => {
+                    return Err(Error::validation(
+                        "MCP_TEXT_CONTENT must be pretty, compact or omit",
+                    ));
+                }
+            };
+        }
+        s.reader_pool_size = parse_range_usize("READER_POOL_SIZE", s.reader_pool_size, 1, 32)?;
+        if let Some(name) = env_nonempty("AGENT_NAME") {
+            if !agent_re().is_match(&name) {
+                return Err(Error::validation("Invalid AGENT_NAME"));
+            }
+            s.agent_name = name;
+        }
+        s.max_active_runs = parse_range_usize("MAX_ACTIVE_RUNS", s.max_active_runs, 1, 256)?;
+        s.audit_calls = parse_bool("AUDIT_CALLS", s.audit_calls)?;
+        s.actor_requests_per_minute =
+            parse_range_usize("ACTOR_REQUESTS_PER_MINUTE", s.actor_requests_per_minute, 0, 100_000)?;
+        s.job_timeout = parse_range_u64("JOB_TIMEOUT", s.job_timeout, 1, 86_400)?;
+        s.job_memory_mb = parse_range_u64("JOB_MEMORY_MB", s.job_memory_mb, 128, 131_072)?;
+        s.decode_timeout = parse_range_u64("DECODE_TIMEOUT", s.decode_timeout, 1, 600)?;
+        s.youtube_requests_per_minute = parse_range_usize(
+            "YOUTUBE_REQUESTS_PER_MINUTE",
+            s.youtube_requests_per_minute,
+            1,
+            600,
+        )?;
+        s.youtube_cache_seconds =
+            parse_range_u64("YOUTUBE_CACHE_SECONDS", s.youtube_cache_seconds, 0, 3600)?;
+        s.discovery_daily_budget = parse_range_u64(
+            "DISCOVERY_DAILY_BUDGET",
+            s.discovery_daily_budget as u64,
+            1,
+            1_000_000,
+        )? as i64;
+        Ok(s)
+    }
+
+    pub fn provider_name(&self) -> &'static str {
+        match self.youtube_provider {
+            ProviderKind::Youtube => "youtube",
+            ProviderKind::Fixture => "fixture",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Reader,
+    Investigator,
+    Worker,
+    Reviewer,
+    Administrator,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Actor {
+    pub name: String,
+    pub role: Role,
+    #[serde(default = "default_rpm")]
+    pub requests_per_minute: usize,
+    pub sha256: String,
+}
+
+fn default_rpm() -> usize {
+    120
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteSettings {
+    pub base: Settings,
+    pub remote_wal: bool,
+    pub remote_port: u16,
+    pub remote_actors: Vec<Actor>,
+}
+
+fn sha256_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-f0-9]{64}$").unwrap())
+}
+
+impl RemoteSettings {
+    pub fn from_env() -> Result<Self> {
+        let mut base = Settings::from_env()?;
+        let db = env_nonempty("EVIDENCE_DB")
+            .ok_or_else(|| Error::validation("EVIDENCE_DB is required for remote mode"))?;
+        base.evidence_db = PathBuf::from(db);
+        if env_nonempty("READER_POOL_SIZE").is_none() {
+            base.reader_pool_size = 8;
+        }
+        let remote_wal = parse_bool("REMOTE_WAL", false)?;
+        let remote_port = parse_range_u64("REMOTE_PORT", 8765, 1024, 65535)? as u16;
+        let actors_raw = env_nonempty("REMOTE_ACTORS")
+            .ok_or_else(|| Error::validation("REMOTE_ACTORS is required for remote mode"))?;
+        let remote_actors: Vec<Actor> = serde_json::from_str(&actors_raw)
+            .map_err(|_| Error::validation("Invalid REMOTE_ACTORS JSON"))?;
+        let settings = Self {
+            base,
+            remote_wal,
+            remote_port,
+            remote_actors,
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.base.evidence_db.is_absolute() {
+            return Err(Error::validation("Require an absolute workspace database path"));
+        }
+        if self.remote_actors.is_empty() || self.remote_actors.len() > 128 {
+            return Err(Error::validation("REMOTE_ACTORS requires 1–128 entries"));
+        }
+        let mut names = HashSet::new();
+        let mut keys = HashSet::new();
+        for actor in &self.remote_actors {
+            if !agent_re().is_match(&actor.name)
+                || actor.name == "local"
+                || !(1..=10_000).contains(&actor.requests_per_minute)
+                || !sha256_re().is_match(&actor.sha256)
+            {
+                return Err(Error::validation("Invalid remote actor definition"));
+            }
+            names.insert(actor.name.as_str());
+            keys.insert(actor.sha256.as_str());
+        }
+        if names.len() != self.remote_actors.len() || keys.len() != self.remote_actors.len() {
+            return Err(Error::validation(
+                "Require unique remote identities and keys, excluding local",
+            ));
+        }
+        Ok(())
+    }
+}

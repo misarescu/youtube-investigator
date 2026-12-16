@@ -1,0 +1,460 @@
+use std::collections::HashSet;
+
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use rusqlite::{Connection, params_from_iter};
+use serde::{Deserialize, Serialize};
+
+use crate::db::Store;
+use crate::error::{Error, Result};
+use crate::evidence::{
+    Acquisition, Chapter, Provenance, validate_language, validate_languages, validate_limit,
+    validate_offset, validate_source_id, video_id,
+};
+use crate::search::language_condition;
+
+pub const ACTIVE: &str = "(s.expires_at IS NULL OR s.expires_at>?)";
+
+pub fn now_utc() -> DateTime<Utc> {
+    Utc::now()
+}
+
+pub fn iso_micros(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, false)
+}
+
+pub fn read_snapshot(db: &Connection, source_id: Option<&str>) -> Result<String> {
+    let stamp = iso_micros(now_utc());
+    let Some(sid) = source_id else {
+        return Ok(stamp);
+    };
+    let sid = validate_source_id(sid)?;
+    db.execute_batch("BEGIN")?;
+    let sql = format!("SELECT 1 FROM sources s WHERE s.id=? AND {ACTIVE}");
+    let exists: Option<i64> = db
+        .query_row(&sql, rusqlite::params![sid, &stamp], |r| r.get(0))
+        .ok();
+    if exists.is_none() {
+        return Err(Error::source_unavailable("Source unavailable or expired"));
+    }
+    Ok(stamp)
+}
+
+pub fn deadlines(
+    meta: &Provenance,
+    stamp: DateTime<Utc>,
+    enriched: bool,
+    no_expiry: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if meta.extraction_method == "youtube_captions"
+        || (enriched && !no_expiry && meta.extraction_method != "fixture")
+    {
+        return (
+            Some(iso_micros(stamp)),
+            Some(iso_micros(stamp + Duration::days(25))),
+            Some(iso_micros(stamp + Duration::days(30))),
+        );
+    }
+    (None, None, None)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Source {
+    pub origin: String,
+    pub channel: Option<String>,
+    pub title: Option<String>,
+    pub published_at: Option<String>,
+    pub language: Option<String>,
+    pub languages: Option<Vec<String>>,
+    pub extraction_method: String,
+    pub track_id: Option<String>,
+    pub model: Option<String>,
+    pub model_revision: Option<String>,
+    pub acquisition: Option<Acquisition>,
+    pub source_id: String,
+    pub video_id: String,
+    pub added: String,
+    pub segments: i64,
+    pub chapters: Vec<Chapter>,
+    pub refreshed_at: Option<String>,
+    pub refresh_after: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Removal {
+    pub dry_run: bool,
+    pub source_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanguageCount {
+    pub language: Option<String>,
+    pub segments: i64,
+}
+
+pub struct Sources {
+    store: Store,
+}
+
+impl Sources {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    pub fn indexed_videos(&self, videos: &[String], language: Option<&str>) -> Result<Vec<String>> {
+        if videos.is_empty() {
+            return Ok(Vec::new());
+        }
+        if videos.len() > 100 {
+            return Err(Error::validation("Too many videos"));
+        }
+        let ids: Vec<String> = videos
+            .iter()
+            .map(|v| video_id(v))
+            .collect::<Result<Vec<_>>>()?;
+        let marks = vec!["?"; ids.len()].join(",");
+        let mut lang_filter = String::new();
+        let mut lang_params = Vec::new();
+        if let Some(lang) = language {
+            let (lsql, lparams) = language_condition(lang)?;
+            lang_filter = format!(
+                " AND EXISTS (SELECT 1 FROM passages p WHERE p.source_id=s.id AND {lsql})"
+            );
+            lang_params = lparams;
+        }
+        let db = self.store.connect()?;
+        let stamp = read_snapshot(&db, None)?;
+        let sql = format!(
+            "SELECT DISTINCT s.video FROM sources s WHERE s.video IN ({marks}) AND {ACTIVE}{lang_filter}"
+        );
+        let mut params: Vec<String> = Vec::with_capacity(ids.len() + 1 + lang_params.len());
+        params.extend(ids.iter().cloned());
+        params.push(stamp);
+        params.extend(lang_params);
+        let mut stmt = db.prepare(&sql)?;
+        let active: HashSet<String> = stmt
+            .query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(ids.into_iter().filter(|v| active.contains(v)).collect())
+    }
+
+    pub fn list_languages(
+        &self,
+        video: Option<&str>,
+        source_id: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<LanguageCount>> {
+        let limit = validate_limit(limit)? as i64;
+        let offset = validate_offset(offset)? as i64;
+        let mut conditions = vec![ACTIVE.to_string()];
+        let mut params: Vec<String> = Vec::new();
+        if let Some(v) = video {
+            conditions.push("s.video=?".into());
+            params.push(video_id(v)?);
+        }
+        if let Some(sid) = source_id {
+            conditions.push("s.id=?".into());
+            params.push(validate_source_id(sid)?);
+        }
+        let where_clause = conditions.join(" AND ");
+        let sql = format!(
+            "WITH tags AS (\
+                SELECT lower(p.language) AS tag FROM passages p JOIN sources s ON s.id=p.source_id \
+                WHERE {where_clause} AND p.language IS NOT NULL \
+                UNION ALL \
+                SELECT lower(j.value) AS tag FROM passages p JOIN sources s ON s.id=p.source_id, \
+                json_each(s.languages) j WHERE {where_clause} AND p.language IS NULL AND s.languages IS NOT NULL \
+                UNION ALL \
+                SELECT lower(s.language) AS tag FROM passages p JOIN sources s ON s.id=p.source_id \
+                WHERE {where_clause} AND p.language IS NULL AND s.languages IS NULL\
+            ) SELECT tag, count(*) AS total FROM tags GROUP BY tag ORDER BY total DESC,tag LIMIT ? OFFSET ?"
+        );
+        let db = self.store.connect()?;
+        let stamp = read_snapshot(&db, source_id)?;
+        let mut all_params: Vec<rusqlite::types::Value> = Vec::new();
+        for _ in 0..3 {
+            all_params.push(rusqlite::types::Value::Text(stamp.clone()));
+            for p in &params {
+                all_params.push(rusqlite::types::Value::Text(p.clone()));
+            }
+        }
+        all_params.push(rusqlite::types::Value::Integer(limit));
+        all_params.push(rusqlite::types::Value::Integer(offset));
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(all_params.iter()), |r| {
+                Ok(LanguageCount {
+                    language: r.get(0)?,
+                    segments: r.get(1)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_sources(
+        &self,
+        video: Option<&str>,
+        source_id: Option<&str>,
+        extraction_method: Option<&str>,
+        added_after: Option<&str>,
+        added_before: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Source>> {
+        let limit = validate_limit(limit)? as i64;
+        let offset = validate_offset(offset)? as i64;
+        let mut conditions = vec![ACTIVE.to_string()];
+        let mut params: Vec<String> = Vec::new();
+        if let Some(v) = video {
+            conditions.push("s.video=?".into());
+            params.push(video_id(v)?);
+        }
+        if let Some(sid) = source_id {
+            conditions.push("s.id=?".into());
+            params.push(validate_source_id(sid)?);
+        }
+        if let Some(m) = extraction_method {
+            if m.is_empty() || m.chars().count() > 64 {
+                return Err(Error::validation("Invalid extraction_method"));
+            }
+            conditions.push("s.extraction_method=?".into());
+            params.push(m.to_string());
+        }
+        let start_dt = match added_after {
+            Some(s) => Some(
+                DateTime::parse_from_rfc3339(s)
+                    .map_err(|_| Error::validation("added_after must be an aware RFC3339 datetime"))?
+                    .with_timezone(&Utc),
+            ),
+            None => None,
+        };
+        let end_dt = match added_before {
+            Some(s) => Some(
+                DateTime::parse_from_rfc3339(s)
+                    .map_err(|_| Error::validation("added_before must be an aware RFC3339 datetime"))?
+                    .with_timezone(&Utc),
+            ),
+            None => None,
+        };
+        if let (Some(a), Some(b)) = (start_dt, end_dt) {
+            if a >= b {
+                return Err(Error::validation("added_after must precede added_before"));
+            }
+        }
+        if let Some(a) = start_dt {
+            conditions.push("julianday(s.added)>=julianday(?)".into());
+            params.push(a.to_rfc3339());
+        }
+        if let Some(b) = end_dt {
+            conditions.push("julianday(s.added)<julianday(?)".into());
+            params.push(b.to_rfc3339());
+        }
+        let sql = format!(
+            "SELECT s.id,s.video,s.added,s.origin,s.language,s.languages,\
+             s.channel,s.title,s.published_at,s.extraction_method,s.track_id,s.model,\
+             s.model_revision,s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,s.chapters,\
+             (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments \
+             FROM sources s WHERE {} ORDER BY s.added DESC,s.id LIMIT ? OFFSET ?",
+            conditions.join(" AND ")
+        );
+        let db = self.store.connect()?;
+        let stamp = read_snapshot(&db, source_id)?;
+        let mut all_params: Vec<rusqlite::types::Value> = Vec::new();
+        all_params.push(rusqlite::types::Value::Text(stamp));
+        for p in params {
+            all_params.push(rusqlite::types::Value::Text(p));
+        }
+        all_params.push(rusqlite::types::Value::Integer(limit));
+        all_params.push(rusqlite::types::Value::Integer(offset));
+        let mut stmt = db.prepare(&sql)?;
+        let mut out = Vec::new();
+        let rows = stmt.query_map(params_from_iter(all_params.iter()), |r| {
+            let raw_langs: Option<String> = r.get(5)?;
+            let raw_acq: Option<String> = r.get(16)?;
+            let raw_ch: String = r.get(17)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                raw_langs,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<String>>(14)?,
+                r.get::<_, Option<String>>(15)?,
+                raw_acq,
+                raw_ch,
+                r.get::<_, i64>(18)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                source_id,
+                video_id,
+                added,
+                origin,
+                language,
+                raw_langs,
+                channel,
+                title,
+                published_at,
+                extraction_method,
+                track_id,
+                model,
+                model_revision,
+                refreshed_at,
+                refresh_after,
+                expires_at,
+                raw_acq,
+                raw_ch,
+                segments,
+            ) = row?;
+            let languages: Option<Vec<String>> = match raw_langs {
+                Some(s) => Some(serde_json::from_str(&s).unwrap_or_default()),
+                None => None,
+            };
+            let acquisition: Option<Acquisition> = match raw_acq {
+                Some(s) => serde_json::from_str(&s).ok(),
+                None => None,
+            };
+            let chapters: Vec<Chapter> = serde_json::from_str(&raw_ch).unwrap_or_default();
+            out.push(Source {
+                origin,
+                channel,
+                title,
+                published_at,
+                language,
+                languages,
+                extraction_method,
+                track_id,
+                model,
+                model_revision,
+                acquisition,
+                source_id,
+                video_id,
+                added,
+                segments,
+                chapters,
+                refreshed_at,
+                refresh_after,
+                expires_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn inspect(&self, source_id: &str) -> Result<Source> {
+        let mut found = self.list_sources(None, Some(source_id), None, None, None, 20, 0)?;
+        if found.is_empty() {
+            return Err(Error::source_unavailable("Source unavailable or expired"));
+        }
+        Ok(found.remove(0))
+    }
+
+    pub fn set_languages(&self, source_id: &str, languages: &[String]) -> Result<Source> {
+        let sid = validate_source_id(source_id)?;
+        let normalized = validate_languages(languages)?;
+        let json_langs = serde_json::to_string(&normalized)
+            .map_err(|e| Error::runtime(e.to_string()))?;
+        let db = self.store.connect()?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let stamp = iso_micros(now_utc());
+        let sql = format!("SELECT 1 FROM sources s WHERE s.id=? AND {ACTIVE}");
+        let exists: Option<i64> = db
+            .query_row(&sql, rusqlite::params![&sid, &stamp], |r| r.get(0))
+            .ok();
+        if exists.is_none() {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(Error::source_unavailable("Source unavailable or expired"));
+        }
+        db.execute(
+            "UPDATE sources SET languages=? WHERE id=?",
+            rusqlite::params![json_langs, &sid],
+        )?;
+        db.execute_batch("COMMIT")?;
+        self.inspect(&sid)
+    }
+
+    pub fn is_enriched(&self, source_id: &str) -> Result<bool> {
+        let sid = validate_source_id(source_id)?;
+        let db = self.store.connect()?;
+        let stamp = read_snapshot(&db, Some(&sid))?;
+        let sql = format!("SELECT s.enriched FROM sources s WHERE s.id=? AND {ACTIVE}");
+        let val: Option<i64> = db
+            .query_row(&sql, rusqlite::params![&sid, &stamp], |r| r.get(0))
+            .ok();
+        match val {
+            Some(v) => Ok(v != 0),
+            None => Err(Error::source_unavailable("Source unavailable or expired")),
+        }
+    }
+
+    pub fn delete(&self, source_id: &str, confirm: bool) -> Result<Removal> {
+        if !confirm {
+            return Err(Error::validation(
+                "Confirm permanent deletion of this exact source ID",
+            ));
+        }
+        let sid = validate_source_id(source_id)?;
+        self.remove(Some(&sid), false, 1)
+    }
+
+    pub fn expire(&self, dry_run: bool, limit: i64) -> Result<Removal> {
+        let limit = validate_limit(limit)?;
+        self.remove(None, dry_run, limit)
+    }
+
+    fn remove(&self, source_id: Option<&str>, dry_run: bool, limit: usize) -> Result<Removal> {
+        let db = self.store.connect()?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let ids: Vec<String> = if let Some(sid) = source_id {
+            let mut stmt = db.prepare("SELECT id FROM sources WHERE id=?")?;
+            let out: Vec<String> = stmt
+                .query_map([sid], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            out
+        } else {
+            let stamp = iso_micros(now_utc());
+            let mut stmt = db.prepare(
+                "SELECT id FROM sources WHERE expires_at<=? ORDER BY expires_at,id LIMIT ?",
+            )?;
+            let out: Vec<String> = stmt
+                .query_map(rusqlite::params![stamp, limit as i64], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            out
+        };
+        if source_id.is_some() && ids.is_empty() {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(Error::validation("Source unavailable"));
+        }
+        if !ids.is_empty() && !dry_run {
+            for sid in &ids {
+                db.execute("DELETE FROM passages WHERE source_id=?", [sid])?;
+            }
+            for sid in &ids {
+                db.execute("DELETE FROM sources WHERE id=?", [sid])?;
+            }
+            db.execute("INSERT INTO transcript_fts(transcript_fts) VALUES('optimize')", [])?;
+            db.execute("UPDATE cache_epoch SET generation=generation+1", [])?;
+        }
+        db.execute_batch("COMMIT")?;
+        Ok(Removal {
+            dry_run,
+            source_ids: ids,
+        })
+    }
+
+    pub fn validate_lang_opt(lang: Option<&str>) -> Result<Option<String>> {
+        lang.map(validate_language).transpose()
+    }
+}

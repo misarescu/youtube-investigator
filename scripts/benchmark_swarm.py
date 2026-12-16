@@ -159,11 +159,17 @@ async def stdio_run(db: Path, args: argparse.Namespace, targets: Targets) -> Run
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=[str(Path(__file__).resolve().parents[1] / "server.py")],
-        env={"YOUTUBE_PROVIDER": "fixture", "EVIDENCE_DB": str(db), "MCP_PROFILE": "complete"},
-    )
+    env = {"YOUTUBE_PROVIDER": "fixture", "EVIDENCE_DB": str(db), "MCP_PROFILE": "complete"}
+    if getattr(args, "text_content", None):
+        env["MCP_TEXT_CONTENT"] = args.text_content
+    if getattr(args, "rust_bin", None):
+        params = StdioServerParameters(command=args.rust_bin, args=[], env=env)
+    else:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=[str(Path(__file__).resolve().parents[1] / "server.py")],
+            env=env,
+        )
     async with (
         stdio_client(params) as (read, write),
         ClientSession(read, write, read_timeout_seconds=timedelta(seconds=TIMEOUT)) as session,
@@ -252,6 +258,17 @@ def main() -> int:
     parser.add_argument("--passages-per-video", type=int, default=100)
     parser.add_argument("--rounds", type=int, default=5, help="Calls per client per phase")
     parser.add_argument("--research", action="store_true", help="Add compact and full MCP phases")
+    parser.add_argument(
+        "--text-content",
+        choices=["pretty", "compact", "omit"],
+        default=None,
+        help="Optional MCP_TEXT_CONTENT setting for stdio subprocesses",
+    )
+    parser.add_argument(
+        "--rust-bin",
+        default=None,
+        help="Path to compiled yt-investigator-mcp binary to benchmark instead of Python server.py",
+    )
     args = parser.parse_args()
     if min(args.clients, args.videos, args.passages_per_video, args.rounds) < 1:
         parser.error("All counts must be positive")
@@ -259,6 +276,8 @@ def main() -> int:
         parser.error("Use at most 100,000 passages per video and 100,000,000 videos")
     if args.research and args.mode != "stdio":
         parser.error("--research requires --mode stdio")
+    if args.rust_bin and args.mode != "stdio":
+        parser.error("--rust-bin requires --mode stdio")
     for key in list(os.environ):
         if key.lower() in Settings.model_fields:
             del os.environ[key]
