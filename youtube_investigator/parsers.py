@@ -4,12 +4,17 @@ import json
 import re
 from typing import Literal
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from .evidence import Segment
+from .evidence import Chapters, Segment
 
 Format = Literal["json", "srt", "vtt", "txt"]
 _TIME = re.compile(r"(?:(\d{2,5}):)?([0-5]\d):([0-5]\d)([.,])(\d{3})", re.ASCII)
+
+
+def _reason(error: ValidationError) -> str:
+    # Never include the untrusted segment or chapter in import errors.
+    return error.errors(include_input=False)[0]["msg"].removeprefix("Value error, ")
 
 
 def _seconds(value: str, vtt: bool) -> float:
@@ -52,6 +57,8 @@ def _subtitles(text: str, vtt: bool, max_segments: int) -> list[Segment]:
                     speaker=voice[1] if voice else None,
                 )
             )
+        except ValidationError as exc:
+            raise ValueError(f"Invalid cue in block {number}. {_reason(exc)}") from None
         except ValueError:
             raise ValueError(f"Invalid cue in block {number}") from None
     return rows
@@ -60,6 +67,14 @@ def _subtitles(text: str, vtt: bool, max_segments: int) -> list[Segment]:
 def parse_transcript(
     data: bytes, fmt: Format, *, max_segments: int = 100_000, duration: float | None = None
 ) -> list[Segment]:
+    rows, _ = parse_document(data, fmt, max_segments=max_segments, duration=duration)
+    return rows
+
+
+def parse_document(
+    data: bytes, fmt: Format, *, max_segments: int = 100_000, duration: float | None = None
+) -> tuple[list[Segment], Chapters]:
+    chapters = []
     try:
         text = data.decode("utf-8-sig")
     except UnicodeError:
@@ -70,6 +85,10 @@ def parse_transcript(
         except (ValueError, RecursionError):
             raise ValueError("Malformed transcript JSON") from None
         if isinstance(parsed, dict):
+            try:
+                chapters = TypeAdapter(Chapters).validate_python(parsed.get("chapters", []))
+            except ValidationError as exc:
+                raise ValueError(f"Invalid chapters. {_reason(exc)}") from None
             parsed = parsed.get("segments")
         if not isinstance(parsed, list) or len(parsed) > max_segments:
             raise ValueError(f"Expected an array of up to {max_segments} segments")
@@ -77,10 +96,8 @@ def parse_transcript(
         for i, item in enumerate(parsed, 1):
             try:
                 rows.append(Segment.model_validate(item))
-            except ValidationError:
-                raise ValueError(
-                    f"Invalid JSON segment {i}. Check seconds, text and optional fields"
-                ) from None
+            except ValidationError as exc:
+                raise ValueError(f"Invalid JSON segment {i}. {_reason(exc)}") from None
     elif fmt in ("vtt", "srt"):
         rows = _subtitles(
             text.replace("\r\n", "\n").replace("\r", "\n"), fmt == "vtt", max_segments
@@ -93,4 +110,4 @@ def parse_transcript(
         raise ValueError("Expected json, vtt, srt or txt")
     if not rows:
         raise ValueError("No transcript segments found")
-    return rows
+    return rows, chapters

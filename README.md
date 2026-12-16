@@ -44,12 +44,13 @@ Use [examples/mcp.json](examples/mcp.json) with absolute paths and an existing d
 | investigation_status | Inspect per-query progress, daily counters and a page of merged video IDs with their matching queries. |
 | get_video_metadata, get_comments | YouTube ID or supported URL. Comments are paged top-level comments in plain text. |
 | list_caption_tracks | List track IDs using authorized OAuth access or the fixture. |
-| ingest_video | Provide video, origin and exactly one of file or track_id. Optionally request enrich, a media language or TXT duration. |
-| ingest_transcript | Provide video, origin and inline segments. Each write returns source_id, segments and duplicate. |
-| search_transcripts, find_evidence | All words in one segment, ranked with BM25. Optional video, source_id, channel and language filters. |
+| ingest_video | Provide video, origin and exactly one of file or track_id. Optionally supply chapters, a media language or TXT duration. Set enrich=true for channel and publication date. |
+| ingest_transcript | Provide video, origin and inline segments. Optional chapters, language and enrich=true as above. |
+| list_languages | Count active indexed segments by language tag. Optionally filter by video or source_id. |
+| search_transcripts, find_evidence | Search a query and optional alternatives. Choose match (all or any) and word_mode (exact, prefix, substring or romanian). Optional video, source_id, channel and language filters. |
 | get_transcript, get_context | Page one source version in time order. Context returns segments overlapping [start, end) in seconds. |
 | get_evidence | Resolve the exact evidence_id returned by search. |
-| list_sources, get_source | Inspect active versions and deadlines. Filter by video, source_id, extraction_method, added_after and added_before. |
+| list_sources, get_source | Inspect active versions, chapter headings and deadlines. Filter by video, source_id, extraction_method, added_after and added_before. |
 | refresh_source | Fetch the authorized caption track or enriched metadata again. Requires the original provider and permissions. |
 | delete_source, expire_sources | Delete one source_id with confirm=true, or preview a batch of expired IDs. Applying expiry requires dry_run=false. |
 | submit_job, job_status, list_jobs | Queue authorized local media with video, file, origin and optional language. Track a job_id or page by state. |
@@ -57,6 +58,51 @@ Use [examples/mcp.json](examples/mcp.json) with absolute paths and an existing d
 | cancel_job, retry_job | Cancel queued or running work, or explicitly retry a failed job with the same input. |
 
 The v0.1 aliases discover and metadata remain available. Read MCP structuredContent directly for object results and its result field for lists. Use limit 1–100 and zero-based offset for local result pages. Advance by the number returned until a short page. Search accepts 1–30 words in up to 1,024 characters. It treats punctuation as separators and offers no raw FTS syntax. The [example client](examples/offline_mcp.py) demonstrates one-off searches with client-side merging.
+
+### Find words across captions
+
+By default, each result must contain all query words as whole words in one segment. Use `match="any"` to return individual segments containing at least one word. Leave the word OR out of the query because the index treats it as a search term. Use `get_context` around a hit to read adjacent captions. The search never combines separate cues into a quote.
+
+For example, pass these arguments to `find_evidence` to find either term in Romanian-language segments.
+
+```json
+{"query":"asistent raport","match":"any","word_mode":"romanian","language":"ro"}
+```
+
+- `word_mode="exact"` uses SQLite's case and diacritic handling. Use `prefix` to match the beginning of each word.
+- `romanian` expands common noun endings (i, ii, ilor, ul, ului) on consonant stems of four or more letters. It matches `asistent` and `asistenți` in either direction. This limited rule can miss inflections or include unrelated words. The language filter is independent.
+- `substring` finds text inside a longer string, for example `予算` in `政府の予算案`. It ignores case and recognizes canonically equivalent Unicode spellings. Accents remain significant. It scans passages in index order and can be slower than the BM25-ranked modes. Narrow by source or video when possible.
+- An unknown, deleted or expired `source_id` returns an error on transcript, context, inventory and search reads (HTTP 404). An active source with no hits or an exhausted page returns an empty list.
+
+With the persistent demo above, the first command returns both synthetic cues and the second returns just the forecast.
+
+```sh
+yt-investigator search 'revenue forecast' --match any
+yt-investigator search fore --word-mode prefix
+```
+
+### Search in multiple languages
+
+The index accepts UTF-8 transcripts in any script. Language tags are optional. Use two or three letters with up to four hyphenated subtags, for example `ar`, `fil`, `pt-BR` or `zh-Hant-TW`. For authorized YouTube captions, use `list_caption_tracks` to see which tracks are available before importing.
+
+1. Call `list_languages` to see what is already indexed. It counts segments by lowercase tag. Segment tags override the source tag. A null tag means no language was supplied. This tool does no language detection.
+2. Supply translations, spelling variants or inflections to `find_evidence` as `alternatives`. The agent chooses these terms. The server searches locally and returns each matching segment once, with its original text, language tag and citation.
+3. Omit `language` to search across all tags, including untagged text. Filters ignore tag case and include more specific tags. For example, `pt` includes `pt-BR` and `pt-PT`, while `pt-BR` excludes `pt-PT`.
+
+```json
+{
+  "query": "public budget",
+  "alternatives": ["buget public", "presupuesto público", "الميزانية العامة", "公共预算", "公共予算"],
+  "word_mode": "substring"
+}
+```
+
+With the default `match="all"`, each hit must satisfy one complete query within a segment. Words can appear in any order. For example, “public” alone plus “presupuesto” alone does not satisfy either two-word query. The primary query and up to 29 alternatives share the same 30-word and 1,024-character limits. Split larger searches across calls and merge by evidence ID. Repeat `--alternative` on the CLI or `alternatives` in HTTP query parameters.
+
+```sh
+yt-investigator languages --video abcdefghijk
+yt-investigator search venituri --alternative revenue --alternative ingresos
+```
 
 ## Resume a discovery investigation
 
@@ -89,11 +135,20 @@ Use the correct YouTube ID for each file. The CLI defaults to the current direct
 yt-investigator ingest abcdefghijk example.json --origin 'Synthetic JSON example' --language en
 ```
 
-Use UTF-8. JSON accepts an array or an object containing a segments array. Start and end are finite numeric seconds. Optional speaker, language and confidence (0–1) describe a segment.
+Use UTF-8. JSON accepts an array or an object containing a segments array. Start and end are finite numeric seconds with `0 <= start < end`. A final cue starting at the video duration has no remaining interval. Check the original timing before retrying. Optional speaker, language and confidence (0–1) describe a segment.
 
 ```json
-[{"start":12.5,"end":18,"text":"Fictional example","speaker":"Demo","language":"en"}]
+{
+  "chapters": [{"start":0,"title":"Introduction"}],
+  "segments": [{"start":12.5,"end":18,"text":"Fictional example","speaker":"Demo","language":"en"}]
+}
 ```
+
+Supply up to 100 optional chapter headings in the JSON file or in either MCP ingest call. Use strictly increasing nonnegative starts and nonblank titles of up to 256 characters. Read them with `get_source` or `yt-investigator source SOURCE_ID`. They are stored separately from spoken evidence and excluded from transcript search. Changing headings creates a new source version.
+
+Ingest receipts report `source_id`, segment count, `duplicate` for repeated imports and `duplicate_starts` for extra cues sharing a start time within the input. All simultaneous cues are retained. The receipt also shows `channel` and `published_at`. Set `enrich=true` (CLI `--enrich`) to fetch both at import time. A previous metadata lookup alone leaves them null. Review [retention](#source-inventory-and-retention) before enabling enrichment.
+
+Auto-captions can garble names, punctuation and meaning. Check the recording at the cited time before quoting it. Keep proposed corrections separate, or import an authorized reviewed transcript with a distinct origin. Search always returns the original wording from the selected version.
 
 SRT uses HH:MM:SS,mmm timestamps. WebVTT uses a WEBVTT header, a blank line and MM:SS.mmm or HH:MM:SS.mmm times. Separate cues with blank lines. Cue IDs, VTT settings, NOTE/STYLE/REGION blocks, multiline text and leading voice tags are supported. Markup stays in the original text. Malformed or empty cues fail the import. TXT requires `--duration SECONDS` from the source and produces a single whole-recording interval. It provides no word-level timing. Each segment is limited to 20,000 characters.
 
@@ -109,7 +164,7 @@ mkdir -p "$IMPORT_ROOT"
 yt-investigator ingest VIDEO_ID recording.mp4 --origin 'Authorized original recording' --language en
 ```
 
-Omit --language to detect language. Use Whisper language codes such as en or ro. Accepted extensions include WAV, MP3, FLAC, OGG, AAC, MP4, M4A, MOV, WebM and MKV. FFmpeg reads only the first audio stream. Inference uses local CPU int8 and never uploads media. Timestamps are model estimates. Confidence is absent unless supplied by the source.
+Audio language support depends on the provisioned Whisper model. Use a multilingual model for non-English speech. Omit --language for detection or supply a model-supported code such as ar, es, hi, ja or ro. The adapter records one language per recording. For mixed-language material, inline and JSON imports allow individual segment tags. Accepted extensions include WAV, MP3, FLAC, OGG, AAC, MP4, M4A, MOV, WebM and MKV. FFmpeg reads only the first audio stream. Inference uses local CPU int8 and never uploads media. Timestamps are model estimates. Confidence is absent unless supplied by the source.
 
 ### Acquire audio for a video without usable captions
 
@@ -237,7 +292,7 @@ The last command starts the stdio server. Keep stdin attached without a TTY. The
 
 [.env.example](.env.example) lists configuration. Settings are read from the process environment. No dotenv file is automatically loaded. Defaults are 8 MiB per transcript, 100,000 segments, 256 MiB per media file, 3,600 decoded seconds and a 120-second FFmpeg timeout. Normalized segment data also has to fit the transcript limit. The provider caches public responses in memory for 300 seconds and admits 30 requests per minute per process. Short-lived CLI invocations do not share these controls.
 
-Back up existing databases, including schema 3 indexes from v0.3, before first use. Opening one performs a one-way transactional upgrade to schema 4. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
+Back up existing databases, including schema 4 indexes from v0.4, before first use. Opening one performs a one-way transactional upgrade to schema 5. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
 
 
 ## Release checks and license

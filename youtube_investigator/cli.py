@@ -3,12 +3,14 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
+from typing import get_args
 
 from pydantic import ValidationError
 
 from .config import Settings, configure_logging
 from .ingestion import Investigator
 from .providers import Discovery
+from .search import Match, WordMode
 from .worker import supervise
 
 
@@ -50,8 +52,13 @@ def parser() -> argparse.ArgumentParser:
     ingest.add_argument("--origin", required=True)
     ingest.add_argument("--language")
     ingest.add_argument("--duration", type=float)
-    ingest.add_argument("--enrich", action="store_true")
+    ingest.add_argument(
+        "--enrich", action="store_true", help="Fetch channel and publication date from the provider"
+    )
     inventory = commands.add_parser("sources")
+    languages = commands.add_parser("languages", help="Count active segments by language tag")
+    languages.add_argument("--video")
+    languages.add_argument("--source-id")
     for option in ("video", "source-id", "extraction-method", "added-after", "added-before"):
         inventory.add_argument("--" + option)
     for name in ("source", "refresh-source", "delete-source"):
@@ -77,12 +84,30 @@ def parser() -> argparse.ArgumentParser:
         commands.add_parser(name).add_argument("job_id")
     jobs = commands.add_parser("jobs")
     jobs.add_argument("--state")
-    for action in (jobs, inventory):
+    for action in (jobs, inventory, languages):
         action.add_argument("--limit", type=int, default=20)
         action.add_argument("--offset", type=int, default=0)
     commands.add_parser("worker").add_argument("--once", action="store_true")
     search = commands.add_parser("search")
     search.add_argument("query")
+    search.add_argument(
+        "--alternative",
+        dest="alternatives",
+        action="append",
+        help="Also match this complete query or translation. Repeat as needed.",
+    )
+    search.add_argument(
+        "--match",
+        choices=get_args(Match),
+        default="all",
+        help="Require all or any query words in a segment",
+    )
+    search.add_argument(
+        "--word-mode",
+        choices=get_args(WordMode),
+        default="exact",
+        help="Match whole words, prefixes, substrings within unspaced text or common Romanian noun forms",
+    )
     for key in ("video", "source-id", "channel", "language"):
         search.add_argument("--" + key)
     context = commands.add_parser("context")
@@ -106,6 +131,8 @@ def run(args: argparse.Namespace):
     params = vars(args).copy()
     command = params.pop("command")
     match command:
+        case "languages":
+            return [item.model_dump() for item in app.sources.list_languages(**params)]
         case "sources":
             return [source.model_dump() for source in app.sources.list_sources(**params)]
         case "source":

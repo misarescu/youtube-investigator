@@ -221,7 +221,8 @@ def test_lost_permission_or_lease_discards_results(archive, owner_archive, event
 
 
 @pytest.mark.parametrize("broken", [False, True])
-def test_schema_three_upgrade_preserves_citations_and_jobs(tmp_path, broken):
+@pytest.mark.parametrize("version", [3, 4])
+def test_upgrade_preserves_citations_and_jobs(tmp_path, broken, version):
     path = tmp_path / "previous.db"
     sid = version_id(V, Provenance(origin="fixture"), ROWS)
     with closing(sqlite3.connect(path)) as db, db:
@@ -240,21 +241,30 @@ def test_schema_three_upgrade_preserves_citations_and_jobs(tmp_path, broken):
             "INSERT INTO media_jobs(id,video,state,created) VALUES(?,?,'queued',0)",
             ("a" * 32, V),
         )
-        if broken:
+        if version == 4:
+            db.execute("ALTER TABLE sources ADD COLUMN acquisition TEXT")
+            db.execute("ALTER TABLE media_jobs ADD COLUMN input_kind TEXT NOT NULL DEFAULT 'local'")
+            db.execute("PRAGMA user_version=4")
+        if broken and version == 4:
+            db.execute("ALTER TABLE sources ADD COLUMN chapters TEXT")
+        elif broken:
             db.execute("ALTER TABLE media_jobs ADD COLUMN input_kind TEXT")
     if broken:
         with pytest.raises(sqlite3.OperationalError):
             Store(path)
         with closing(sqlite3.connect(path)) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
-            assert "acquisition" not in {r[1] for r in db.execute("PRAGMA table_info(sources)")}
+            assert db.execute("PRAGMA user_version").fetchone()[0] == version
+            columns = {r[1] for r in db.execute("PRAGMA table_info(sources)")}
+            assert ("acquisition" in columns) == (version == 4)
+            assert db.execute("SELECT id FROM sources").fetchone()[0] == sid
         return
     store = Store(path)
     assert store.ingest(V, [ROWS[0].model_dump()], "fixture")["duplicate"]
     assert store.search("synthetic") == [store.lookup(sid + ":1")]
     assert store.lookup(sid + ":1")["acquisition"] is None
     with closing(store.connect()) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("SELECT chapters FROM sources").fetchone()[0] == "[]"
         assert tuple(db.execute("SELECT input_kind,state FROM media_jobs").fetchone()) == (
             "local",
             "queued",

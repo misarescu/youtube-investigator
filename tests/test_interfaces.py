@@ -37,6 +37,7 @@ def test_stdio_tools_and_workflow(tmp_path, owner_archive):
                 "get_comments",
                 "ingest_transcript",
                 "list_caption_tracks",
+                "list_languages",
                 "ingest_video",
                 "get_transcript",
                 "search_transcripts",
@@ -89,6 +90,8 @@ def test_stdio_tools_and_workflow(tmp_path, owner_archive):
                 "enrich": True,
             }
             receipt = await call("ingest_video", **args)
+            assert receipt["channel"] == "Synthetic Research Channel"
+            assert receipt["published_at"] == "2025-01-15T12:00:00Z"
             assert (await call("ingest_video", **args))["duplicate"]
             sid = receipt["source_id"]
             hits = await call("search_transcripts", query="revenue", source_id=sid)
@@ -117,6 +120,66 @@ def test_stdio_tools_and_workflow(tmp_path, owner_archive):
             assert (await call("get_transcript", source_id=inline["source_id"]))[0][
                 "confidence"
             ] == 0.92
+            assert inline["channel"] is None and inline["published_at"] is None
+            chapters = [{"start": 0, "title": "Introducere"}, {"start": 2.5, "title": "Buget"}]
+            cues = [
+                {"start": 0, "end": 2, "text": "Doi asistenți"},
+                {"start": 0, "end": 1, "text": "Aplauze"},
+                {"start": 3, "end": 4, "text": "Raport"},
+            ]
+            manual = {
+                "video": V,
+                "origin": "synthetic",
+                "language": "ro",
+                "enrich": True,
+                "chapters": chapters,
+            }
+            imported = await call("ingest_transcript", **manual, segments=cues)
+            ro = imported["source_id"]
+            assert imported["duplicate_starts"] == 1 and not imported["duplicate"]
+            assert imported["channel"] == receipt["channel"]
+            assert (await call("get_source", source_id=ro))["chapters"] == chapters
+            assert len(await call("get_transcript", source_id=ro)) == 3
+            assert await call("list_languages", source_id=ro) == [{"language": "ro", "segments": 3}]
+            mixed = await call(
+                "ingest_transcript",
+                video=V,
+                origin="synthetic",
+                segments=[
+                    {"start": 2, "end": 3, "text": "政府の予算案", "language": "ja"},
+                    {"start": 3, "end": 5, "text": "Orçamento público", "language": "pt-BR"},
+                ],
+            )
+            for name in ("find_evidence", "search_transcripts"):
+                translated = await call(
+                    name,
+                    query="public budget",
+                    alternatives=["予算", "orçamento público"],
+                    source_id=mixed["source_id"],
+                    word_mode="substring",
+                )
+                assert translated == await call("get_transcript", source_id=mixed["source_id"])
+                assert [hit["language"] for hit in translated] == ["ja", "pt-BR"]
+            assert not await call("find_evidence", query="buget", source_id=ro)
+            assert not await call("find_evidence", query="asistent raport", source_id=ro)
+            for name in ("find_evidence", "search_transcripts"):
+                matches = await call(
+                    name, query="asistent raport", source_id=ro, match="any", word_mode="romanian"
+                )
+                assert {hit["text"] for hit in matches} == {"Doi asistenți", "Raport"}
+            invalid = dict(manual, segments=cues + [{"start": 4, "end": 4, "text": "last"}])
+            error = await session.call_tool("ingest_transcript", invalid)
+            assert error.isError and "end must be greater than start" in error.content[0].text
+            for name, options in [
+                ("get_transcript", {}),
+                ("get_context", {"start": 0, "end": 2}),
+                ("find_evidence", {"query": "test"}),
+                ("search_transcripts", {"query": "test"}),
+                ("list_sources", {}),
+                ("list_languages", {}),
+            ]:
+                error = await session.call_tool(name, {"source_id": "a" * 64, **options})
+                assert error.isError and "Source unavailable or expired" in error.content[0].text
             (tmp_path / "local.srt").write_text("1\n00:00:02,000 --> 00:00:03,000\nTest")
             assert (await call("ingest_video", video=V, file="local.srt", origin="synthetic"))[
                 "segments"
@@ -150,6 +213,7 @@ def test_stdio_tools_and_workflow(tmp_path, owner_archive):
                 ("start_investigation", {"queries": []}),
                 ("investigation_status", {"investigation_id": key, "limit": 101}),
                 ("search_videos", {"query": "x", "limit": 51}),
+                ("find_evidence", {"query": "one", "alternatives": ["two"] * 30}),
                 ("ingest_video", {"video": V, "file": "../bad.json", "origin": "demo"}),
                 ("get_context", {"source_id": sid, "start": 2, "end": 1}),
             ]:
@@ -185,7 +249,18 @@ def test_cli_persistence_and_errors(tmp_path):
     assert status["videos"] == [{"video_id": V, "queries": ["revenue", "hearing"]}]
     receipt = json.loads(run("ingest", V, "example.json", "--origin", "synthetic").stdout)
     assert json.loads(run("search", "forecast").stdout)[0]["source_id"] == receipt["source_id"]
+    assert json.loads(
+        run("search", "fore missing", "--match", "any", "--word-mode", "prefix").stdout
+    )
+    assert run("search", "forecast", "--source-id", "a" * 64).returncode == 2
     sid = receipt["source_id"]
+    assert (
+        json.loads(run("languages", "--source-id", sid).stdout)[0]["segments"]
+        == receipt["segments"]
+    )
+    assert json.loads(
+        run("search", "予算", "--alternative", "foreca", "--word-mode", "substring").stdout
+    )
     assert json.loads(run("sources", "--video", V).stdout) == [
         json.loads(run("source", sid).stdout)
     ]

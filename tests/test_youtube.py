@@ -167,6 +167,19 @@ def test_api_validation_and_read_only_evidence(app):
         assert client.post("/ingest").status_code == 404
         hit = client.get("/search?query=revenue").json()[0]
         assert hit["source_id"] == receipt.source_id
+        assert client.get("/search?query=rev+absent&match=any&word_mode=prefix").json() == [hit]
+        assert client.get(
+            "/search",
+            params={"query": "収益", "alternatives": ["venit", "evenu"], "word_mode": "substring"},
+        ).json() == [hit]
+        assert (
+            client.get("/search", params={"query": "a", "alternatives": ["b"] * 30}).status_code
+            == 422
+        )
+        assert client.get("/search?query=rev&match=invalid").status_code == 422
+        for path in ("/search?query=absent", "/context?start=1&end=2"):
+            assert client.get(path + "&source_id=" + "a" * 64).status_code == 404
+            assert client.get(path + "&source_id=" + receipt.source_id).json() == []
         assert client.get("/evidence/" + hit["evidence_id"]).json() == hit
         assert client.get(
             "/context", params={"source_id": receipt.source_id, "start": 11, "end": 13}

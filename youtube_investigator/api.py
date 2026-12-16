@@ -1,14 +1,17 @@
 """Optional read-only local HTTP adapter. Never bind to an untrusted network."""
 
 import sqlite3
+from typing import Annotated
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .evidence import Evidence, Language, Limit, Offset, SourceId
 from .ingestion import Investigator
 from .providers import Discovery, PageSize, PageToken, ProviderError, VideoPage
+from .search import Alternatives, Match, WordMode
+from .sources import SourceUnavailable
 
 
 def create_app(service: Investigator | None = None) -> FastAPI:
@@ -25,6 +28,10 @@ def create_app(service: Investigator | None = None) -> FastAPI:
     async def upstream(request: Request, exc: ProviderError):
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else {}
         return JSONResponse({"detail": str(exc)}, status_code=exc.status, headers=headers)
+
+    @app.exception_handler(SourceUnavailable)
+    async def missing_source(request: Request, exc: SourceUnavailable):
+        return JSONResponse({"detail": str(exc)}, status_code=404)
 
     @app.exception_handler(ValueError)
     async def invalid(request: Request, exc: ValueError):
@@ -67,8 +74,22 @@ def create_app(service: Investigator | None = None) -> FastAPI:
         channel: str | None = None,
         language: Language | None = None,
         source_id: SourceId | None = None,
+        match: Match = "all",
+        word_mode: WordMode = "exact",
+        alternatives: Annotated[Alternatives | None, Query()] = None,
     ) -> list[Evidence]:
-        return investigator.store.search(query, video, limit, offset, channel, language, source_id)
+        return investigator.store.search(
+            query,
+            video,
+            limit,
+            offset,
+            channel,
+            language,
+            source_id,
+            match=match,
+            word_mode=word_mode,
+            alternatives=alternatives,
+        )
 
     @app.get("/context")
     def context(

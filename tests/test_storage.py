@@ -98,3 +98,52 @@ def test_unrelated_database_is_left_untouched(tmp_path):
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT * FROM segments").fetchall() == [("keep me",)]
         assert db.execute("PRAGMA user_version").fetchone() == (0,)
+
+
+def test_search_modes_preserve_text_ranking_and_filters(app):
+    cues = ["ASISTENT", "doi asistenți", "Asistenților", "asistență", "studiu"]
+    rows = [Segment(start=i, end=i + 1, text=t) for i, t in enumerate(cues)]
+    sid = app.ingest(V, "synthetic", segments=rows, language="ro").source_id
+    app.ingest(V, "another", segments=rows[:1], language="en")
+    search = app.store.search
+    assert [r["text"] for r in search("asistenti")] == [cues[1]]
+    assert not search("asistent studiu", source_id=sid)
+    assert not search('"asistent" OR studiu*')
+    for word in ("asistent", "ASISTENȚI", "asistenților"):
+        results = search(word, language="ro", word_mode="romanian")
+        assert {r["text"] for r in results} == set(cues[:3])
+        assert all(app.store.lookup(r["evidence_id"]) == r for r in results)
+    assert len(search("doi asistent", word_mode="romanian")) == 1
+    assert len(search("asistent", source_id=sid, word_mode="prefix")) == 4
+    options = {"match": "any", "word_mode": "romanian", "source_id": sid}
+    results = search("asistent studiu", **options)
+    assert len(results) == 4
+    assert search("asistent studiu", limit=2, offset=1, **options) == results[1:3]
+    assert search("asistent studiu", language="en", **options) == []
+    assert app.store.transcript(sid, offset=5) == []
+    assert app.sources.list_sources(source_id=sid, offset=1) == []
+    for invalid in ({"word_mode": "*"}, {"match": "OR"}, {"source_id": "bad"}):
+        with pytest.raises(ValueError):
+            search("test", **invalid)
+
+
+def test_chapters_versioned_separately_from_speech(app, tmp_path):
+    chapters = [{"start": 0, "title": " Intro "}, {"start": 17.25, "title": "Overview"}]
+    path = tmp_path / "source.json"
+    path.write_text(json.dumps({"segments": ROWS, "chapters": chapters}))
+    plain = app.store.ingest(V, ROWS, "demo")
+    item = app.ingest(V, "demo", file=path.name)
+    assert item.source_id != plain["source_id"]
+    assert app.sources.inspect(plain["source_id"]).chapters == []
+    assert [c.model_dump() for c in app.sources.inspect(item.source_id).chapters] == chapters
+    assert app.store.search("overview") == []
+    assert app.store.lookup(item.source_id + ":1")["text"] == ROWS[0]["text"]
+    assert app.ingest(V, "demo", file=path.name).duplicate
+    with pytest.raises(ValueError, match="Supply chapters"):
+        app.ingest(V, "demo", file=path.name, chapters=chapters)
+    chapters[1]["title"] = "Discussion"
+    path.write_text(json.dumps({"segments": ROWS, "chapters": chapters}))
+    assert not app.ingest(V, "demo", file=path.name).duplicate
+    assert app.sources.inspect(item.source_id).chapters[1].title == "Overview"
+    track = app.ingest(V, "fiction", track_id="demo-en", chapters=chapters)
+    assert app.refresh_source(track.source_id).duplicate

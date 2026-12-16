@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -12,8 +13,17 @@ from pydantic import TypeAdapter
 
 from . import sources
 from .config import Settings
-from .evidence import Evidence, Provenance, Receipt, Segment, SourceId, source_url, video_id
-from .search import search_clause
+from .evidence import (
+    Chapters,
+    Evidence,
+    Provenance,
+    Receipt,
+    Segment,
+    SourceId,
+    source_url,
+    video_id,
+)
+from .search import Alternatives, Match, WordMode, search_clause
 
 log = logging.getLogger(__name__)
 _SELECT = (
@@ -43,7 +53,7 @@ def migrate(db: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version in (1, 2, 3, 4):
+    if version in (1, 2, 3, 4, 5):
         expected = {"sources", "passages", "transcript_fts"}
         if version >= 2:
             expected.update(
@@ -71,6 +81,9 @@ def migrate(db: sqlite3.Connection) -> None:
         db.execute("ALTER TABLE sources ADD COLUMN acquisition TEXT")
         db.execute("ALTER TABLE media_jobs ADD COLUMN input_kind TEXT NOT NULL DEFAULT 'local'")
         db.execute("PRAGMA user_version=4")
+    if version < 5:
+        db.execute("ALTER TABLE sources ADD COLUMN chapters TEXT NOT NULL DEFAULT '[]'")
+        db.execute("PRAGMA user_version=5")
 
 
 def _create_lifecycle(db: sqlite3.Connection) -> None:
@@ -156,12 +169,16 @@ def _create_investigations(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=2")
 
 
-def version_id(video: str, provenance: Provenance, rows: list[Segment]) -> str:
+def version_id(
+    video: str, provenance: Provenance, rows: list[Segment], chapters: Chapters | None = None
+) -> str:
     # Preserve the v0.1 digest for an unannotated, caller-supplied transcript.
     payload: list[Any] = [video, provenance.origin, [(s.start, s.end, s.text) for s in rows]]
     extras = provenance.model_dump(exclude_defaults=True, exclude={"origin"}, exclude_none=True)
     if extras or any(s.speaker is not None or s.language or s.confidence is not None for s in rows):
         payload.extend([extras, [(s.speaker, s.language, s.confidence) for s in rows]])
+    if chapters:
+        payload.append({"chapters": [(c.start, c.title) for c in chapters]})
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -186,7 +203,7 @@ class Store:
     def ingest(self, video: str, segments: list[dict], origin: str) -> dict:
         return self.save(
             video, [Segment.model_validate(s) for s in segments], Provenance(origin=origin)
-        ).model_dump()
+        ).model_dump(exclude_defaults=True)
 
     def save(
         self,
@@ -194,14 +211,19 @@ class Store:
         rows: list[Segment],
         provenance: Provenance,
         *,
+        chapters: Chapters | None = None,
         refreshing: str | None = None,
         on_save: Callable[[sqlite3.Connection, str], None] | None = None,
     ) -> Receipt:
         v = video_id(video)
         if not 1 <= len(rows) <= self.settings.max_segments:
             raise ValueError(f"Expected 1–{self.settings.max_segments} segments")
+        adapter = TypeAdapter(Chapters)
+        chapters = adapter.validate_python([] if chapters is None else chapters)
+        chapter_json = adapter.dump_json(chapters)
         if (
             sum(len(s.model_dump_json().encode()) for s in rows)
+            + (len(chapter_json) if chapters else 0)
             > self.settings.max_transcript_bytes
         ):
             raise ValueError("Transcript exceeds configured byte limit")
@@ -216,7 +238,7 @@ class Store:
                 s.confidence if s.confidence is not None else -1,
             ),
         )
-        sid = version_id(v, provenance, rows)
+        sid = version_id(v, provenance, rows, chapters)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             stamp = sources.now()
@@ -231,7 +253,7 @@ class Store:
             cur = db.execute(
                 """INSERT INTO sources(id,video,origin,added,channel,published_at,language,
                 extraction_method,track_id,model,model_revision,refreshed_at,refresh_after,expires_at,
-                acquisition) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                acquisition,chapters) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
                 (
                     sid,
                     v,
@@ -241,6 +263,7 @@ class Store:
                     provenance.model_revision,
                     *sources.deadlines(provenance, stamp),
                     provenance.acquisition.model_dump_json() if provenance.acquisition else None,
+                    chapter_json.decode(),
                 ),
             )
             duplicate = cur.rowcount == 0
@@ -261,7 +284,14 @@ class Store:
             if on_save:
                 on_save(db, sid)
         log.info("source=%s segments=%d duplicate=%s", sid, len(rows), duplicate)
-        return Receipt(source_id=sid, segments=len(rows), duplicate=duplicate)
+        return Receipt(
+            source_id=sid,
+            segments=len(rows),
+            duplicate=duplicate,
+            duplicate_starts=sum(a.start == b.start for a, b in itertools.pairwise(rows)),
+            channel=provenance.channel,
+            published_at=provenance.published_at,
+        )
 
     @staticmethod
     def evidence(row: sqlite3.Row) -> dict:
@@ -277,15 +307,27 @@ class Store:
             timestamp_url=f"{url}&t={int(d['start'])}s",
         ).model_dump()
 
-    def _read(self, clause: str, params: list[Any], limit: int, offset: int) -> list[dict]:
+    def _read(
+        self,
+        clause: str,
+        params: list[Any],
+        limit: int,
+        offset: int,
+        source_id: str | None = None,
+        matcher: Callable[[str], bool] | None = None,
+    ) -> list[dict]:
         if not 1 <= limit <= 500 or not 0 <= offset <= 10_000_000:
             raise ValueError("Invalid page size or offset")
         with closing(self.connect()) as db:
+            stamp = sources.read_snapshot(db, source_id)
+            if matcher is not None:
+                # Normalize each candidate once, before SQL pagination. No changes to the index.
+                db.create_function("matches_substrings", 1, matcher, deterministic=True)
             return [
                 self.evidence(row)
                 for row in db.execute(
                     _SELECT + clause + " LIMIT ? OFFSET ?",
-                    [sources.now().isoformat(timespec="microseconds"), *params, limit, offset],
+                    [stamp, *params, limit, offset],
                 )
             ]
 
@@ -298,11 +340,17 @@ class Store:
         channel: str | None = None,
         language: str | None = None,
         source_id: str | None = None,
+        *,
+        match: Match = "all",
+        word_mode: WordMode = "exact",
+        alternatives: Alternatives | None = None,
     ) -> list[dict]:
         if limit > 100:
             raise ValueError("Search limit exceeds 100")
-        clause, params = search_clause(query, video, channel, language, source_id)
-        return self._read(clause, params, limit, offset)
+        clause, params, matcher = search_clause(
+            query, video, channel, language, source_id, match, word_mode, alternatives
+        )
+        return self._read(clause, params, limit, offset, source_id, matcher)
 
     def context(
         self, source_id: str, start: float, end: float, limit: int = 100, offset: int = 0
@@ -311,17 +359,19 @@ class Store:
             raise ValueError("Invalid time interval")
         return self._read(
             "WHERE s.id=? AND p.end>? AND p.start<? ORDER BY p.start,p.ordinal",
-            [TypeAdapter(SourceId).validate_python(source_id), start, end],
+            [source_id, start, end],
             limit,
             offset,
+            source_id,
         )
 
     def transcript(self, source_id: str, limit: int = 100, offset: int = 0) -> list[dict]:
         return self._read(
             "WHERE s.id=? ORDER BY p.ordinal",
-            [TypeAdapter(SourceId).validate_python(source_id)],
+            [source_id],
             limit,
             offset,
+            source_id,
         )
 
     def lookup(self, evidence_id: str) -> dict | None:

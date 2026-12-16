@@ -1,8 +1,9 @@
+import itertools
 import re
 from typing import Annotated, Literal
 from urllib.parse import parse_qs, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ID = re.compile(r"[A-Za-z0-9_-]{11}")
 Language = Annotated[str, Field(pattern=r"^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$")]
@@ -44,7 +45,7 @@ def source_url(video: str) -> str:
 class Segment(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     start: float = Field(ge=0, le=1e9, strict=True)
-    end: float = Field(gt=0, le=1e9, strict=True)
+    end: float = Field(le=1e9, strict=True, description="Seconds, strictly greater than start")
     text: str = Field(min_length=1, max_length=20000)
     speaker: str | None = Field(None, max_length=256)
     confidence: float | None = Field(None, ge=0, le=1, strict=True)
@@ -52,9 +53,35 @@ class Segment(BaseModel):
 
     @model_validator(mode="after")
     def check(self):
-        if self.end <= self.start or not self.text.strip() or "\x00" in self.text:
-            raise ValueError("Expected nonempty text and increasing timestamps in seconds")
+        if self.end <= self.start:
+            raise ValueError("Segment end must be greater than start in seconds")
+        if not self.text.strip() or "\x00" in self.text:
+            raise ValueError("Segment text must contain non-whitespace and no NUL characters")
         return self
+
+
+class Chapter(BaseModel):
+    """A supplied heading at a video timestamp, separate from spoken words."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
+    start: float = Field(ge=0, le=1e9, strict=True)
+    title: str = Field(min_length=1, max_length=256, pattern=r"\S")
+
+    @field_validator("title")
+    @classmethod
+    def check_title(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Chapter title cannot contain NUL characters")
+        return value
+
+
+def _ordered_chapters(chapters: list[Chapter]) -> list[Chapter]:
+    if any(a.start >= b.start for a, b in itertools.pairwise(chapters)):
+        raise ValueError("Chapter starts must be strictly increasing in seconds")
+    return chapters
+
+
+Chapters = Annotated[list[Chapter], Field(max_length=100), AfterValidator(_ordered_chapters)]
 
 
 class Acquisition(BaseModel):
@@ -91,6 +118,11 @@ class Receipt(BaseModel):
     source_id: SourceId
     segments: int
     duplicate: bool
+    duplicate_starts: int = Field(
+        0, description="Extra segments sharing a start time, all retained"
+    )
+    channel: str | None = None
+    published_at: str | None = None
 
 
 class Evidence(Segment, Provenance):

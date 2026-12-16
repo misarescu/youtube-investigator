@@ -1,0 +1,125 @@
+import pytest
+
+from youtube_investigator.evidence import Segment
+from youtube_investigator.sources import SourceUnavailable
+
+VIDEO = "abcdefghijk"
+
+
+def index(app, lines, language=None):
+    rows = [
+        Segment(start=i, end=i + 1, text=text, language=tag) for i, (tag, text) in enumerate(lines)
+    ]
+    return app.ingest(VIDEO, "synthetic", segments=rows, language=language).source_id
+
+
+@pytest.mark.parametrize(
+    ("tag", "text", "query"),
+    [
+        ("zh-Hans", "公共预算增加", "预算"),
+        ("zh-Hant-TW", "公共預算增加", "預算"),
+        ("ja", "政府の予算案", "予算"),
+        ("th", "งบประมาณรายปี", "งบประมาณ"),
+        ("ko", "정부의예산안", "예산"),
+        ("km", "សៀវភៅខ្មែរ", "ខ្មែរ"),
+        ("my", "မြန်မာဘာသာ", "မြန်မာ"),
+        ("de", "Hauptstraße", "STRASSE"),
+        ("fr", "L'e\u0301cole", "ÉCOLE"),
+        ("vi", "ngân sách", "NGÂN SÁCH"),
+        ("fa", "کتاب\u200cها", "کتاب\u200cها"),
+    ],
+)
+def test_substring_search_preserves_source(app, tag, text, query):
+    sid = index(app, [(tag, text)])
+    (hit,) = app.store.search(query, word_mode="substring", language=tag.split("-")[0].upper())
+    assert (hit["text"], hit["language"], hit["source_id"]) == (text, tag, sid)
+    assert hit == app.store.lookup(hit["evidence_id"])
+
+
+@pytest.mark.parametrize(
+    ("tag", "text"),
+    [
+        ("hi", "वार्षिक बजट"),
+        ("bn", "বাংলা ভাষা"),
+        ("ta", "தமிழ்"),
+        ("te", "తెలుగు"),
+        ("ar", "مِيزَانِيَّة"),
+        ("he", "מִבְחָן"),
+        ("ur", "کتاب"),
+        ("am", "መጽሐፍ"),
+        ("uk", "бюджет"),
+        ("el", "χρήματα"),
+        ("hy", "բյուջե"),
+        ("ka", "ბიუჯეტი"),
+        ("sw", "bajeti"),
+        ("tr", "bütçe"),
+        ("hu", "költségvetés"),
+        ("es", "presupuesto"),
+    ],
+)
+def test_whole_words_in_multiple_scripts(app, tag, text):
+    index(app, [(tag, text)])
+    (hit,) = app.store.search(text)
+    assert hit["text"] == text and hit["language"] == tag
+
+
+def test_vowel_signs_do_not_turn_one_word_into_unrelated_options(app):
+    index(app, [("hi", "वार्षिक"), ("hi", "क")])
+    (hit,) = app.store.search("वार्षिक", match="any")
+    assert hit["text"] == "वार्षिक"
+
+
+@pytest.mark.parametrize("mode", ["exact", "prefix", "substring"])
+def test_query_groups_do_not_mix_words_across_translations(app, mode):
+    sid = index(
+        app,
+        [
+            (None, "Public budget"),
+            ("es-MX", "presupuesto público"),
+            ("es", "presupuesto"),
+            (None, "Public público"),
+            ("en", "Public budget presupuesto público"),
+        ],
+        language="en",
+    )
+    options = {"alternatives": ["presupuesto público"], "word_mode": mode, "source_id": sid}
+
+    def search(**kwargs):
+        return app.store.search("public budget", **options, **kwargs)
+
+    hits = search()
+    assert {hit["start"] for hit in hits} == {0, 1, 4}
+    assert len(hits) == 3
+    assert search(limit=1, offset=1) == hits[1:2]
+    assert len(search(match="any")) == 5
+    assert search(language="es") == search(language="ES-mx")
+    assert search(language="es")[0]["language"] == "es-MX"
+    assert not search(language="es-ES")
+    assert not search(video="ABCDEFGHIJK")
+    assert not search(channel="' OR 1=1 --")
+
+
+def test_language_inventory_uses_segment_overrides_and_ignores_deleted_sources(app):
+    sid = index(app, [(None, "um"), ("PT-br", "dois"), ("pt-PT", "três")], language="pt-BR")
+    index(app, [(None, "unknown")])
+    assert [r.model_dump() for r in app.sources.list_languages(source_id=sid)] == [
+        {"language": "pt-br", "segments": 2},
+        {"language": "pt-pt", "segments": 1},
+    ]
+    assert app.sources.list_languages(limit=1, offset=1)[0].language is None
+    assert app.sources.list_languages(video="ABCDEFGHIJK") == []
+    app.sources.delete(sid, True)
+    assert [r.language for r in app.sources.list_languages()] == [None]
+    with pytest.raises(SourceUnavailable):
+        app.sources.list_languages(source_id=sid)
+
+
+@pytest.mark.parametrize("mode", ["exact", "substring"])
+def test_search_bounds_cover_all_alternatives(app, mode):
+    index(app, [("ja", "予算")])
+    for alternatives in (["!"], [""], ["字" * 1024], ["字"] * 30, ["字 " * 30]):
+        with pytest.raises(ValueError):
+            app.store.search("予算", alternatives=alternatives, word_mode=mode)
+    with pytest.raises(ValueError):
+        app.store.search("予算", word_mode=mode, language="*")
+    assert len(app.store.search("予算", alternatives=["字"] * 29, word_mode=mode)) == 1

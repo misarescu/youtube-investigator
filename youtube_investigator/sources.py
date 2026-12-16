@@ -1,19 +1,38 @@
 """Source inventory and retention. Never return expired provenance or transcript text."""
 
+import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated
 
-from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, field_validator
 
-from .evidence import Limit, Offset, Provenance, SourceId, video_id
+from .evidence import Chapters, Language, Limit, Offset, Provenance, SourceId, video_id
 
 if TYPE_CHECKING:
     from .storage import Store
 
 Method = Annotated[str, Field(min_length=1, max_length=64)]
 ACTIVE = "(s.expires_at IS NULL OR s.expires_at>?)"
+
+
+class SourceUnavailable(ValueError):
+    pass
+
+
+def read_snapshot(db: sqlite3.Connection, source_id: str | None) -> str:
+    """Check availability within the same snapshot as the filtered read."""
+    stamp = now().isoformat(timespec="microseconds")
+    if source_id is None:
+        return stamp
+    db.execute("BEGIN")
+    if not db.execute(
+        "SELECT 1 FROM sources s WHERE s.id=? AND " + ACTIVE,
+        (TypeAdapter(SourceId).validate_python(source_id), stamp),
+    ).fetchone():
+        raise SourceUnavailable("Source unavailable or expired")
+    return stamp
 
 
 def now() -> datetime:
@@ -35,9 +54,15 @@ class Source(Provenance):
     video_id: str
     added: str
     segments: int
+    chapters: Chapters
     refreshed_at: str | None
     refresh_after: str | None
     expires_at: str | None
+
+    @field_validator("chapters", mode="before")
+    @classmethod
+    def parse_chapters(cls, value):
+        return TypeAdapter(Chapters).validate_json(value) if isinstance(value, str) else value
 
 
 class Removal(BaseModel):
@@ -45,10 +70,51 @@ class Removal(BaseModel):
     source_ids: list[SourceId]
 
 
+class LanguageCount(BaseModel):
+    language: Language | None
+    segments: int
+
+
 class Sources:
     def __init__(self, store: "Store", invalidate: Callable[[], None] | None = None):
         self.store = store
         self.invalidate = invalidate
+
+    def list_languages(
+        self,
+        video: str | None = None,
+        source_id: SourceId | None = None,
+        limit: Limit = 20,
+        offset: Offset = 0,
+    ) -> list[LanguageCount]:
+        conditions = [ACTIVE]
+        params = []
+        if video is not None:
+            conditions.append("s.video=?")
+            params.append(video_id(video))
+        if source_id is not None:
+            conditions.append("s.id=?")
+            params.append(source_id)
+        sql = (
+            """SELECT lower(coalesce(p.language,s.language)) AS tag, count(*) AS total
+            FROM passages p JOIN sources s ON s.id=p.source_id WHERE """
+            + " AND ".join(conditions)
+            + " GROUP BY tag ORDER BY total DESC,tag LIMIT ? OFFSET ?"
+        )
+        with closing(self.store.connect()) as db:
+            stamp = read_snapshot(db, source_id)
+            return [
+                LanguageCount(language=row["tag"], segments=row["total"])
+                for row in db.execute(
+                    sql,
+                    [
+                        stamp,
+                        *params,
+                        TypeAdapter(Limit).validate_python(limit),
+                        TypeAdapter(Offset).validate_python(offset),
+                    ],
+                )
+            ]
 
     def list_sources(
         self,
@@ -61,13 +127,10 @@ class Sources:
         offset: Offset = 0,
     ) -> list[Source]:
         conditions = [ACTIVE]
-        params = [now().isoformat(timespec="microseconds")]
+        params = []
         for clause, value in (
             ("s.video=?", video_id(video) if video is not None else None),
-            (
-                "s.id=?",
-                TypeAdapter(SourceId).validate_python(source_id) if source_id is not None else None,
-            ),
+            ("s.id=?", source_id),
             (
                 "s.extraction_method=?",
                 TypeAdapter(Method).validate_python(extraction_method)
@@ -92,18 +155,20 @@ class Sources:
         sql = (
             """SELECT s.id source_id,s.video video_id,s.added,s.origin,s.language,s.channel,
             s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,
-            s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,
+            s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,s.chapters,
             (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments
             FROM sources s WHERE """
             + " AND ".join(conditions)
             + " ORDER BY s.added DESC,s.id LIMIT ? OFFSET ?"
         )
         with closing(self.store.connect()) as db:
+            stamp = read_snapshot(db, source_id)
             return [
                 Source.model_validate(dict(row))
                 for row in db.execute(
                     sql,
                     [
+                        stamp,
                         *params,
                         TypeAdapter(Limit).validate_python(limit),
                         TypeAdapter(Offset).validate_python(offset),
@@ -114,7 +179,7 @@ class Sources:
     def inspect(self, source_id: SourceId) -> Source:
         found = self.list_sources(source_id=source_id)
         if not found:
-            raise ValueError("Source unavailable or expired")
+            raise SourceUnavailable("Source unavailable or expired")
         return found[0]
 
     def delete(self, source_id: SourceId, confirm: bool = False) -> Removal:

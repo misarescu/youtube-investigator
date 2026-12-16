@@ -127,9 +127,15 @@ def test_backup_restore_excludes_expired_before_cleanup(live, clock, tmp_path):
     clock[0] += timedelta(days=30)
     restored = Investigator(Settings(evidence_db=backup))
     assert not restored.sources.list_sources()
+    assert not restored.sources.list_languages()
+    assert not restored.store.search("amp", word_mode="substring")
     assert not restored.store.lookup(sid + ":1")
-    assert not restored.store.context(sid, 0, 3)
-    assert not restored.store.transcript(sid)
+    with pytest.raises(sources.SourceUnavailable):
+        restored.store.context(sid, 0, 3)
+    with pytest.raises(sources.SourceUnavailable):
+        restored.store.transcript(sid)
+    with pytest.raises(sources.SourceUnavailable):
+        restored.store.search("sample", source_id=sid)
     assert not restored.store.search("sample")
     with TestClient(create_app(restored)) as client:
         assert client.get("/evidence/" + sid + ":1").status_code == 404
@@ -175,9 +181,15 @@ def test_scoped_removal_rollback_and_fts_integrity(app):
     with ThreadPoolExecutor(max_workers=4) as pool:
         reads = [pool.submit(app.store.transcript, sid) for _ in range(10)]
         app.sources.delete(sid, True)
-        assert all(len(r.result()) in (0, 2) for r in reads)
+        for read in reads:
+            if read.exception() is None:
+                assert len(read.result()) == 2
+            else:
+                assert isinstance(read.exception(), sources.SourceUnavailable)
     assert app.store.lookup(sid + ":1") is None
-    assert not app.store.search("revenue") and not app.store.context(sid, 0, 100)
+    assert not app.store.search("revenue")
+    with pytest.raises(sources.SourceUnavailable):
+        app.store.context(sid, 0, 100)
     app.ingest(V, "new", segments=[CUE])
     assert not app.store.search("revenue")
     with closing(app.store.connect()) as db, db:

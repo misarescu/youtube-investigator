@@ -6,11 +6,11 @@ from typing import cast
 from pydantic import TypeAdapter
 
 from .config import Settings
-from .evidence import Language, Provenance, Receipt, Segment, video_id
+from .evidence import Chapters, Language, Provenance, Receipt, Segment, video_id
 from .imports import MEDIA, open_import, read_import
 from .investigations import Investigations
 from .jobs import Jobs
-from .parsers import Format, parse_transcript
+from .parsers import Format, parse_document, parse_transcript
 from .providers import CachedProvider, Provider, ProviderError, make_provider
 from .sources import Sources
 from .storage import Store
@@ -47,6 +47,7 @@ class Investigator:
         language: str | None = None,
         duration: float | None = None,
         enrich: bool = False,
+        chapters: Chapters | None = None,
         _refreshing: str | None = None,
     ) -> Receipt:
         v = video_id(video)
@@ -83,17 +84,21 @@ class Investigator:
                 data = read_import(
                     self.settings.import_root, file, self.settings.max_transcript_bytes
                 )
-                segments = parse_transcript(
+                segments, headings = parse_document(
                     data,
                     cast(Format, fmt),
                     duration=duration,
                     max_segments=self.settings.max_segments,
                 )
+                if headings:
+                    if chapters:
+                        raise ValueError("Supply chapters in the file or as an argument, not both")
+                    chapters = headings
                 meta.extraction_method = "import" if fmt == "json" else fmt
             else:
                 raise ValueError("Unsupported transcript or media extension")
         assert segments is not None
-        return self.store.save(v, segments, meta, refreshing=_refreshing)
+        return self.store.save(v, segments, meta, chapters=chapters, refreshing=_refreshing)
 
     def _enrich(self, video: str, meta: Provenance) -> None:
         snippet = self.provider.metadata(video, fresh=True)["snippet"]
@@ -116,6 +121,7 @@ class Investigator:
                 source.origin,
                 track_id=source.track_id,
                 enrich=source.channel is not None,
+                chapters=source.chapters,
                 _refreshing=source_id,
             )
         if source.channel is None:
@@ -135,4 +141,6 @@ class Investigator:
             ]
         if len(rows) != source.segments:
             raise ValueError("Source unavailable during refresh")
-        return self.store.save(source.video_id, rows, meta, refreshing=source_id)
+        return self.store.save(
+            source.video_id, rows, meta, chapters=source.chapters, refreshing=source_id
+        )

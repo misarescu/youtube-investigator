@@ -218,3 +218,42 @@ def test_transcriber_uses_complete_local_model_only(tmp_path, monkeypatch):
     rows, lang = whisper.transcribe(io.BytesIO(), None)
     assert rows[0].text == "Salut" and lang == "ro"
     assert model.call_args.kwargs["local_files_only"] is True
+
+
+@pytest.mark.parametrize(
+    ("fmt", "data"),
+    [
+        ("json", b'[{"start":0,"end":0,"text":"private"}]'),
+        ("srt", b"1\n00:00:02,000 --> 00:00:01,000\nprivate"),
+        ("vtt", b"WEBVTT\n\n00:02.000 --> 00:02.000\nprivate"),
+    ],
+)
+def test_interval_errors_do_not_blame_or_expose_text(fmt, data):
+    with pytest.raises(ValueError, match="end must be greater than start") as exc:
+        parse_transcript(data, fmt)
+    assert "private" not in str(exc.value)
+    with pytest.raises(ValueError, match="non-whitespace"):
+        Segment(start=0, end=2, text="   ")
+
+
+@pytest.mark.parametrize(
+    "chapters",
+    [
+        [{"start": 3, "title": "A"}, {"start": 3, "title": "B"}],
+        [{"start": 2, "title": "A"}, {"start": 1, "title": "B"}],
+        [{"start": 0, "title": "  "}],
+        [{"start": -1, "title": "A"}],
+        [{"start": 1, "title": "A" * 257}],
+        [{"start": i, "title": "A"} for i in range(101)],
+    ],
+)
+def test_bad_chapter_fails_entire_import(app, tmp_path, chapters):
+    import json
+
+    path = tmp_path / "source.json"
+    path.write_text(
+        json.dumps({"segments": [{"start": 1, "end": 2, "text": "test"}], "chapters": chapters})
+    )
+    with pytest.raises(ValueError, match="Invalid chapters"):
+        app.ingest(V, "demo", file=path.name)
+    assert not app.sources.list_sources()
