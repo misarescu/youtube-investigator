@@ -1,6 +1,6 @@
 # Offline swarm benchmark
 
-Run [benchmark_swarm.py](../scripts/benchmark_swarm.py) from the checkout with the [development environment](../README.md#run-the-offline-milestone) installed. Each invocation builds a disposable SQLite index through `Store.save`, including the production FTS triggers. All passages and video IDs are **synthetic**. Never cite them. The script ignores inherited application settings, selects the fixture provider, uses no keys or network, and removes the temporary directory on normal exit.
+Run [benchmark_swarm.py](../scripts/benchmark_swarm.py) from the checkout with the [development environment](../README.md#quick-start) installed. Each invocation builds a disposable SQLite index through `Store.save`, including the production FTS triggers. All passages and video IDs are **synthetic**. Never cite them. The script ignores inherited application settings, selects the fixture provider, uses no keys or network, and removes the temporary directory on normal exit.
 
 ## Shared service
 
