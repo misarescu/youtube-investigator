@@ -96,7 +96,10 @@ PY
 export REMOTE_ACTORS
 yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic fixture'
 printf 'Private demo directory %s\n' "$demo"
-python -m youtube_investigator.remote
+# Standalone Rust binary (v1.0, recommended):
+yt-investigator remote
+# Or Python compatibility wrapper:
+# python -m youtube_investigator.remote
 ```
 
 In another shell with the virtual environment active, substitute the printed

@@ -2,19 +2,21 @@
 
 ## Platform packages (v1.0)
 
-Verify downloaded release assets against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows):
+Download release assets from [GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.0) and verify them against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows):
 
-- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.0.0-1_amd64.deb` (or `_arm64.deb`)
-- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.0.0-1.x86_64.rpm` (or `.aarch64.rpm`)
-- **Flatpak (Linux)**:
+- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.0.0-1_amd64.deb` (or `youtube-investigator_1.0.0-1_arm64.deb`)
+- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.0.0-1.x86_64.rpm` (or `youtube-investigator-1.0.0-1.aarch64.rpm`)
+- **Flatpak (Linux `x86_64` or `aarch64`)**:
   ```sh
-  flatpak install --user ./youtube-investigator-1.0.0-x86_64.flatpak
+  flatpak install --user ./youtube-investigator-1.0.0-x86_64.flatpak   # or -aarch64.flatpak
   flatpak run io.github.misarescu.YoutubeInvestigator --help
   flatpak run --command=yt-investigator-mcp io.github.misarescu.YoutubeInvestigator
   ```
   Pass `--filesystem=/path/to/imports:ro` to grant read-only access to a dedicated `IMPORT_ROOT` directory.
-- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.0.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
+- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.0.0-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.0.0-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
+- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.0.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.0.0-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
 - **Windows (`.zip`)**: extract `youtube-investigator-1.0.0-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
+- **Python compatibility wheel**: `python -m pip install ./youtube_investigator-1.0.0-py3-none-any.whl` (preserves v0.1–v0.13 Python wrappers and the optional Whisper `media` extra).
 
 ## Read-only local HTTP API
 
