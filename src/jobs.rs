@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::evidence::{
     Provenance, set_id_re, validate_language, validate_limit, validate_offset, video_id,
 };
-use crate::imports::{file_identity, is_media_ext, open_import};
+use crate::imports::{file_identity, is_media_ext, metadata_stamp, open_import};
 use crate::ingestion::authorize_archive;
 
 pub const LEASE_SECONDS: f64 = 30.0;
@@ -149,16 +148,7 @@ impl Jobs {
             "preprocessor_config.json",
         ] {
             if let Ok(st) = std::fs::metadata(model.join(name)) {
-                parts.insert(
-                    name,
-                    (
-                        st.dev(),
-                        st.ino(),
-                        st.size(),
-                        st.mtime() as i128 * 1_000_000_000 + st.mtime_nsec() as i128,
-                        st.ctime() as i128 * 1_000_000_000 + st.ctime_nsec() as i128,
-                    ),
-                );
+                parts.insert(name, metadata_stamp(&st));
             }
         }
         let payload = serde_json::json!([

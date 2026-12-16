@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -11,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{validate_language, validate_source_id, video_id};
-use crate::imports::read_import;
+use crate::imports::{metadata_stamp, read_import};
 use crate::search::{MatchMode, WordMode, fold_nfc, keywords, language_condition, words};
 use crate::sources;
 
@@ -110,12 +109,13 @@ fn load_model(path: Option<&Path>) -> Result<Arc<LoadedModel>> {
         Error::validation("Invalid or unreadable SEMANTIC_MODEL. Check format and bounds")
     };
     let meta = std::fs::metadata(path).map_err(|_| bad())?;
+    let (dev, ino, size, mtime_ns, _) = metadata_stamp(&meta);
     let key = CacheKey {
         path: path.to_path_buf(),
-        dev: meta.dev(),
-        ino: meta.ino(),
-        mtime_ns: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
-        size: meta.size(),
+        dev,
+        ino,
+        mtime_ns,
+        size,
     };
     if let Some(cached) = model_cache().lock().unwrap().get(&key) {
         return Ok(Arc::clone(cached));

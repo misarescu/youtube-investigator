@@ -8,7 +8,7 @@ A local, timestamped evidence index for YouTube research. Discover videos, impor
 
 ### Standalone Rust binaries (v1.0)
 
-Build the self-contained `yt-investigator` CLI and `yt-investigator-mcp` stdio server (bundled SQLite/FTS5, zero runtime dependencies, POSIX host required for local file imports):
+Prebuilt release packages are published on [GitHub Releases](https://github.com/misarescu/youtube-investigator/releases) for **Windows** (`.zip`), **macOS** (`arm64` / `x86_64` `.tar.gz`), and **Linux** (`.deb`, `.rpm`, `.flatpak`, and `.tar.gz`), or build from source (bundled SQLite/FTS5, zero runtime dependencies):
 
 ```sh
 cargo build --release --locked --bins
@@ -19,7 +19,7 @@ export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$PWD/demo.sqlite3"
 ./target/release/yt-investigator research-results '{"query":"revenue","format":"compact","save":true}'
 ```
 
-Start `./target/release/yt-investigator-mcp` for stdio MCP, `./target/release/yt-investigator remote` for multi-agent Streamable HTTP MCP, or `./target/release/yt-investigator api` for the read-only local HTTP API.
+Start `./target/release/yt-investigator-mcp` for stdio MCP, `./target/release/yt-investigator remote` for multi-agent Streamable HTTP MCP, or `./target/release/yt-investigator api` for the read-only local HTTP API. See [deployment & platform installs](docs/deployment.md) for `.deb`, `.rpm`, Flatpak, Windows, macOS, and Docker instructions.
 
 ### Python environment & compatibility wrappers
 

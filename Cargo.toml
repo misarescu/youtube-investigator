@@ -5,6 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Local timestamped YouTube evidence for research agents"
 readme = "README.md"
+repository = "https://github.com/misarescu/youtube-investigator"
 default-run = "yt-investigator"
 
 [lib]
@@ -27,7 +28,6 @@ clap = { version = "4", features = ["derive"] }
 csv = "1"
 hex = "0.4"
 httpdate = "1"
-libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
 rusqlite = { version = "0.32", features = ["bundled", "functions", "backup", "vtab"] }
@@ -41,6 +41,9 @@ unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 
@@ -48,3 +51,32 @@ tempfile = "3"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[package.metadata.deb]
+maintainer = "YouTube Investigator Contributors"
+copyright = "2026, YouTube Investigator Contributors"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+A local, timestamped evidence index for YouTube research. Discover videos, \
+import authorized transcripts or media, and retrieve exact original quotes, \
+source versions, time intervals, and clickable timestamp links through MCP, \
+the CLI, or an optional HTTP server."""
+depends = "$auto, ca-certificates"
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/yt-investigator", "usr/bin/", "755"],
+    ["target/release/yt-investigator-mcp", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/youtube-investigator/README.md", "644"],
+    ["LICENSE", "usr/share/doc/youtube-investigator/LICENSE", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/yt-investigator", dest = "/usr/bin/yt-investigator", mode = "755" },
+    { source = "target/release/yt-investigator-mcp", dest = "/usr/bin/yt-investigator-mcp", mode = "755" },
+    { source = "README.md", dest = "/usr/share/doc/youtube-investigator/README.md", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/youtube-investigator/LICENSE", mode = "644", doc = true },
+]
+[package.metadata.generate-rpm.requires]
+ca-certificates = "*"

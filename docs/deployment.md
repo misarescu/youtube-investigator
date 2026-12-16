@@ -1,4 +1,20 @@
-# Deployment, HTTP API, Docker and operations
+# Deployment, packages, HTTP API and Docker
+
+## Platform packages (v1.0)
+
+Verify downloaded release assets against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows):
+
+- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.0.0-1_amd64.deb` (or `_arm64.deb`)
+- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.0.0-1.x86_64.rpm` (or `.aarch64.rpm`)
+- **Flatpak (Linux)**:
+  ```sh
+  flatpak install --user ./youtube-investigator-1.0.0-x86_64.flatpak
+  flatpak run io.github.misarescu.YoutubeInvestigator --help
+  flatpak run --command=yt-investigator-mcp io.github.misarescu.YoutubeInvestigator
+  ```
+  Pass `--filesystem=/path/to/imports:ro` to grant read-only access to a dedicated `IMPORT_ROOT` directory.
+- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.0.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
+- **Windows (`.zip`)**: extract `youtube-investigator-1.0.0-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
 
 ## Read-only local HTTP API
 

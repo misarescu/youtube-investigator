@@ -1,0 +1,169 @@
+name: Release multi-platform packages
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to current ref name)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            deb_rpm_flatpak: true
+            run_tests: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            deb_rpm_flatpak: true
+            run_tests: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            deb_rpm_flatpak: false
+            run_tests: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            deb_rpm_flatpak: false
+            run_tests: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            deb_rpm_flatpak: false
+            run_tests: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          VER="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build and test release binaries
+        shell: bash
+        run: |
+          rustup target add "${{ matrix.target }}" || true
+          if [ "${{ matrix.run_tests }}" = "true" ]; then
+            cargo test --locked
+          fi
+          cargo build --release --locked --target "${{ matrix.target }}" --bins
+
+      - name: Package portable archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/yt-investigator" \
+             "target/${{ matrix.target }}/release/yt-investigator-mcp" \
+             LICENSE README.md stage/
+          tar -czf "dist/youtube-investigator-${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz" \
+            -C stage yt-investigator yt-investigator-mcp LICENSE README.md
+
+      - name: Package portable archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\yt-investigator.exe", `
+                    "target\${{ matrix.target }}\release\yt-investigator-mcp.exe", `
+                    LICENSE, README.md -Destination stage\
+          Compress-Archive -Path stage\* `
+            -DestinationPath "dist\youtube-investigator-${{ steps.meta.outputs.version }}-${{ matrix.target }}.zip"
+
+      - name: Build Linux .deb and .rpm packages
+        if: matrix.deb_rpm_flatpak
+        shell: bash
+        run: |
+          mkdir -p target/release
+          cp "target/${{ matrix.target }}/release/yt-investigator" target/release/
+          cp "target/${{ matrix.target }}/release/yt-investigator-mcp" target/release/
+          cargo install --locked cargo-deb cargo-generate-rpm
+          cargo deb --no-build --no-strip --output dist/
+          cargo generate-rpm
+          cp target/generate-rpm/*.rpm dist/
+
+      - name: Build Linux Flatpak bundle
+        if: matrix.deb_rpm_flatpak
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+          flatpak-builder --user --force-clean --repo=flatpak-repo flatpak-build \
+            packaging/flatpak/io.github.misarescu.YoutubeInvestigator.yml
+          ARCH="$(uname -m)"
+          flatpak build-bundle flatpak-repo \
+            "dist/youtube-investigator-${{ steps.meta.outputs.version }}-${ARCH}.flatpak" \
+            io.github.misarescu.YoutubeInvestigator
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.target }}
+          path: dist/*
+
+  build-wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build Python compatibility wheel
+        run: |
+          mkdir -p dist
+          python -m pip install --require-hashes --only-binary=:all: -r locks/build.txt
+          python -m pip wheel --no-index --no-build-isolation --no-deps -w dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-wheel
+          path: dist/*.whl
+
+  publish:
+    needs: [build-native, build-wheel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS and upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          cd all-assets
+          sha256sum * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -lh
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber *
+          else
+            gh release create "$TAG" --title "$TAG" --generate-notes *
+          fi

@@ -1,7 +1,5 @@
-use std::ffi::CString;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::Read;
-use std::os::fd::FromRawFd;
 use std::path::{Component, Path};
 
 use crate::error::{Error, Result};
@@ -14,35 +12,51 @@ pub fn is_media_ext(ext: &str) -> bool {
     MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
-/// Confined POSIX `openat` traversal with `O_NOFOLLOW`, rejecting symlinks, FIFOs, and oversized files.
-pub fn open_import(root: Option<&Path>, name: &str, limit: usize) -> Result<File> {
-    let root = root.ok_or_else(|| {
-        Error::validation("File imports disabled. Configure a dedicated IMPORT_ROOT")
-    })?;
+fn validate_relative_parts(name: &str) -> Result<Vec<String>> {
     let path = Path::new(name);
     let mut parts: Vec<String> = Vec::new();
     if name.contains('\0') || name.contains('\\') || name.contains(':') {
-        return Err(Error::validation("Provide a relative path inside IMPORT_ROOT"));
+        return Err(Error::validation(
+            "Provide a relative path inside IMPORT_ROOT",
+        ));
     }
     for comp in path.components() {
         match comp {
             Component::Normal(os) => {
-                let s = os
-                    .to_str()
-                    .ok_or_else(|| Error::validation("Provide a relative path inside IMPORT_ROOT"))?;
+                let s = os.to_str().ok_or_else(|| {
+                    Error::validation("Provide a relative path inside IMPORT_ROOT")
+                })?;
                 parts.push(s.to_string());
             }
             _ => {
-                return Err(Error::validation("Provide a relative path inside IMPORT_ROOT"));
+                return Err(Error::validation(
+                    "Provide a relative path inside IMPORT_ROOT",
+                ));
             }
         }
     }
     if parts.is_empty() {
-        return Err(Error::validation("Provide a relative path inside IMPORT_ROOT"));
+        return Err(Error::validation(
+            "Provide a relative path inside IMPORT_ROOT",
+        ));
     }
+    Ok(parts)
+}
 
-    let root_c = CString::new(root.as_os_str().as_encoded_bytes())
-        .map_err(|_| Error::validation("Cannot open import. Check relative path, permissions and symlinks"))?;
+/// Confined POSIX `openat` traversal with `O_NOFOLLOW`, rejecting symlinks, FIFOs, and oversized files.
+#[cfg(unix)]
+pub fn open_import(root: Option<&Path>, name: &str, limit: usize) -> Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+
+    let root = root.ok_or_else(|| {
+        Error::validation("File imports disabled. Configure a dedicated IMPORT_ROOT")
+    })?;
+    let parts = validate_relative_parts(name)?;
+
+    let root_c = CString::new(root.as_os_str().as_encoded_bytes()).map_err(|_| {
+        Error::validation("Cannot open import. Check relative path, permissions and symlinks")
+    })?;
 
     unsafe {
         let mut fd = libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
@@ -97,6 +111,106 @@ pub fn open_import(root: Option<&Path>, name: &str, limit: usize) -> Result<File
     }
 }
 
+/// Confined Windows / non-Unix import traversal rejecting symlinks, reparse points, device names,
+/// root escapes, and oversized files.
+#[cfg(not(unix))]
+pub fn open_import(root: Option<&Path>, name: &str, limit: usize) -> Result<File> {
+    let root = root.ok_or_else(|| {
+        Error::validation("File imports disabled. Configure a dedicated IMPORT_ROOT")
+    })?;
+    let parts = validate_relative_parts(name)?;
+    let bad = || {
+        Error::validation("Cannot open import. Check relative path, permissions and symlinks")
+    };
+
+    for part in &parts {
+        let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(Error::validation(
+                "Provide a relative path inside IMPORT_ROOT",
+            ));
+        }
+    }
+
+    let root_meta = std::fs::symlink_metadata(root).map_err(|_| bad())?;
+    if !root_meta.is_dir() || is_reparse_or_symlink(&root_meta) {
+        return Err(bad());
+    }
+    let canon_root = std::fs::canonicalize(root).map_err(|_| bad())?;
+
+    let mut cur = canon_root.clone();
+    for (i, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let st = std::fs::symlink_metadata(&cur).map_err(|_| bad())?;
+        if is_reparse_or_symlink(&st) {
+            return Err(bad());
+        }
+        if i + 1 < parts.len() {
+            if !st.is_dir() {
+                return Err(bad());
+            }
+        } else if !st.is_file() {
+            return Err(Error::validation(
+                "Expected a regular file within configured size limits",
+            ));
+        }
+    }
+
+    let canon_target = std::fs::canonicalize(&cur).map_err(|_| bad())?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(bad());
+    }
+
+    let file = File::open(&canon_target).map_err(|_| bad())?;
+    let meta = file.metadata().map_err(|_| bad())?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) || meta.len() > (limit as u64) {
+        return Err(Error::validation(
+            "Expected a regular file within configured size limits",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn is_reparse_or_symlink(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn read_import(root: Option<&Path>, name: &str, limit: usize) -> Result<Vec<u8>> {
     let file = open_import(root, name, limit)?;
     let mut buf = Vec::new();
@@ -111,17 +225,40 @@ pub fn read_import(root: Option<&Path>, name: &str, limit: usize) -> Result<Vec<
     Ok(buf)
 }
 
+/// Cross-platform `(dev, ino, size, mtime_ns, ctime_ns)` metadata fingerprint.
+pub fn metadata_stamp(meta: &Metadata) -> (u64, u64, u64, i128, i128) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+            meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        use std::time::UNIX_EPOCH;
+        let to_ns = |t: std::io::Result<std::time::SystemTime>| -> i128 {
+            t.ok()
+                .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128)
+                .unwrap_or(0)
+        };
+        (
+            0,
+            0,
+            meta.len(),
+            to_ns(meta.modified()),
+            to_ns(meta.created()),
+        )
+    }
+}
+
 pub fn file_identity(file: &File) -> Result<String> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::MetadataExt;
-    let _ = file.as_raw_fd();
     let meta = file.metadata().map_err(|e| Error::runtime(e.to_string()))?;
-    Ok(format!(
-        "{}:{}:{}:{}:{}",
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
-        meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
-    ))
+    let (dev, ino, size, mtime_ns, ctime_ns) = metadata_stamp(&meta);
+    Ok(format!("{dev}:{ino}:{size}:{mtime_ns}:{ctime_ns}"))
 }

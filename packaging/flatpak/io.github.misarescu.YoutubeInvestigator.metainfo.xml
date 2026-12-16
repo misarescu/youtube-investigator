@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="console-application">
+  <id>io.github.misarescu.YoutubeInvestigator</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>YouTube Investigator</name>
+  <summary>Local timestamped YouTube evidence index for research agents</summary>
+  <description>
+    <p>
+      Discover videos, import authorized transcripts or media, and retrieve exact
+      original quotes, source versions, time intervals, and clickable timestamp
+      links through MCP, the CLI, or an optional local HTTP server. No LLM is
+      required, and all stored evidence remains explicitly unverified.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/misarescu/youtube-investigator</url>
+  <url type="bugtracker">https://github.com/misarescu/youtube-investigator/issues</url>
+  <provides>
+    <binary>yt-investigator</binary>
+    <binary>yt-investigator-mcp</binary>
+  </provides>
+  <releases>
+    <release version="1.0.0" date="2026-12-16">
+      <description>
+        <p>Standalone compiled Rust runtime with full v0.13 parity across all 45 MCP tools and schema 0-12 migrations.</p>
+      </description>
+    </release>
+  </releases>
+</component>

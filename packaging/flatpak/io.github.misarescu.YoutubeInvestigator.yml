@@ -1,0 +1,29 @@
+app-id: io.github.misarescu.YoutubeInvestigator
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: yt-investigator
+finish-args:
+  # Outbound HTTPS is needed only when YOUTUBE_PROVIDER=youtube is explicitly selected.
+  # Keep local files isolated by passing --filesystem=/path/to/imports:ro at runtime.
+  - --share=network
+modules:
+  - name: youtube-investigator
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 yt-investigator /app/bin/yt-investigator
+      - install -Dm755 yt-investigator-mcp /app/bin/yt-investigator-mcp
+      - install -Dm644 io.github.misarescu.YoutubeInvestigator.metainfo.xml /app/share/metainfo/io.github.misarescu.YoutubeInvestigator.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/youtube-investigator/LICENSE
+      - install -Dm644 README.md /app/share/doc/youtube-investigator/README.md
+    sources:
+      - type: file
+        path: ../../target/release/yt-investigator
+      - type: file
+        path: ../../target/release/yt-investigator-mcp
+      - type: file
+        path: io.github.misarescu.YoutubeInvestigator.metainfo.xml
+      - type: file
+        path: ../../LICENSE
+      - type: file
+        path: ../../README.md

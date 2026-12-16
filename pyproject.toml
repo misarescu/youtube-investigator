@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "youtube-investigator"
-version = "0.13.0"
+version = "1.0.0"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 description = "Local timestamped YouTube evidence for research agents"

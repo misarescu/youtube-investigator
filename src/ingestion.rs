@@ -158,6 +158,10 @@ pub fn authorize_archive(
 }
 
 pub fn decode_ffmpeg_fd(media: File, settings: &Settings) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    let (proto, input) = ("fd", "fd:");
+    #[cfg(not(unix))]
+    let (proto, input) = ("pipe", "pipe:0");
     let mut child = Command::new("ffmpeg")
         .args([
             "-nostdin",
@@ -165,13 +169,13 @@ pub fn decode_ffmpeg_fd(media: File, settings: &Settings) -> Result<Vec<u8>> {
             "error",
             "-xerror",
             "-protocol_whitelist",
-            "fd",
+            proto,
             "-format_whitelist",
             "wav,mp3,flac,ogg,aac,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm",
             "-threads",
             &settings.ffmpeg_threads.to_string(),
             "-i",
-            "fd:",
+            input,
             "-map",
             "0:a:0",
             "-vn",
