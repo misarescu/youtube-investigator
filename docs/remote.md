@@ -8,7 +8,13 @@ does not start this service. Never proxy the unauthenticated API.
 ## Concurrent reads
 
 For a busy local workspace, set `REMOTE_WAL=true` before startup to enable
-SQLite write-ahead logging. This lets evidence reads overlap audit writes.
+SQLite write-ahead logging and configure `READER_POOL_SIZE` (default 8 in
+remote mode, 1–32). The server keeps up to `READER_POOL_SIZE` warm,
+`query_only` read connections pooled across requests (rolling back after every
+read so no snapshot is held while idle) and closes them on shutdown. This lets
+evidence reads scale across many concurrent agents instead of serializing per
+stdio subprocess. Set `MCP_TEXT_CONTENT=omit` or `compact` to avoid sending a
+duplicate pretty-printed JSON text block alongside `structuredContent`.
 See the [service benchmark](benchmark.md#shared-service) for the measured load.
 The default leaves journal mode unchanged. WAL persists across restarts and
 affects all processes opening that database. Setting the flag to false does

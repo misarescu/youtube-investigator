@@ -125,6 +125,35 @@ def test_manual_and_enriched_imports_and_cache(live):
     assert not app.provider.cache
 
 
+def test_local_metadata_without_enrich_has_no_expiry_and_groups_by_channel(live):
+    from youtube_investigator.results import ResultRequest, research_results
+
+    app, _ = live
+    receipt = app.ingest(
+        V,
+        "local copy",
+        segments=[CUE],
+        channel="Two Minute Papers",
+        title="Synthetic Local Paper",
+        published_at="2025-05-01T00:00:00Z",
+    )
+    assert receipt.channel == "Two Minute Papers"
+    assert receipt.title == "Synthetic Local Paper"
+    assert receipt.published_at == "2025-05-01T00:00:00Z"
+    assert receipt.refresh_after is None and receipt.expires_at is None
+    source = app.sources.inspect(receipt.source_id)
+    assert source.channel == "Two Minute Papers" and source.title == "Synthetic Local Paper"
+    assert source.expires_at is None
+    hits = app.store.search("archival", channel="Two Minute Papers")
+    assert len(hits) == 1 and hits[0]["title"] == "Synthetic Local Paper"
+    grouped = research_results(app.store, ResultRequest(query="archival", group_by="channel"))
+    assert grouped["groups"] == [("Two Minute Papers", 1)]
+    with pytest.raises(ValueError, match="Re-import"):
+        app.refresh_source(receipt.source_id)
+    with pytest.raises(ValueError, match="not both"):
+        app.ingest(V, "local copy", segments=[CUE], channel="Two Minute Papers", enrich=True)
+
+
 def test_backup_restore_excludes_expired_before_cleanup(live, clock, tmp_path):
     app, _ = live
     sid = app.ingest(V, "synthetic", track_id="en").source_id

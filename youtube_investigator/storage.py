@@ -30,8 +30,8 @@ log = logging.getLogger(__name__)
 SOURCE_ID = TypeAdapter(SourceId)
 _SELECT = (
     """SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,
-    coalesce(p.language,s.language) language,s.video,s.origin,s.added,s.channel,s.published_at,
-    s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition
+    coalesce(p.language,s.language) language,s.video,s.origin,s.added,s.channel,s.title,
+    s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition
     FROM passages p JOIN sources s ON s.id=p.source_id AND """
     + sources.ACTIVE
     + " "
@@ -55,7 +55,7 @@ def migrate(db: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version in range(1, 11):
+    if version in range(1, 12):
         expected = {"sources", "passages", "transcript_fts"}
         if version >= 2:
             expected.update(
@@ -135,6 +135,14 @@ def migrate(db: sqlite3.Connection) -> None:
         for statement in operations.SCHEMA:
             db.execute(statement)
         db.execute("PRAGMA user_version=10")
+    if version < 11:
+        db.execute("ALTER TABLE sources ADD COLUMN title TEXT")
+        db.execute("ALTER TABLE sources ADD COLUMN enriched INTEGER NOT NULL DEFAULT 0")
+        db.execute(
+            """UPDATE sources SET enriched=1
+            WHERE expires_at IS NOT NULL AND extraction_method<>'youtube_captions'"""
+        )
+        db.execute("PRAGMA user_version=11")
 
 
 def _create_lifecycle(db: sqlite3.Connection) -> None:
@@ -263,6 +271,7 @@ class Store:
         provenance: Provenance,
         *,
         chapters: Chapters | None = None,
+        enriched: bool = False,
         refreshing: str | None = None,
         on_save: Callable[[sqlite3.Connection, str], None] | None = None,
     ) -> Receipt:
@@ -278,22 +287,13 @@ class Store:
             > self.settings.max_transcript_bytes
         ):
             raise ValueError("Transcript exceeds configured byte limit")
-        rows = sorted(
-            rows,
-            key=lambda s: (
-                s.start,
-                s.end,
-                s.text,
-                s.language or "",
-                s.speaker or "",
-                s.confidence if s.confidence is not None else -1,
-            ),
-        )
+        # Stable sort by start time only so equal-start cues preserve input order.
+        rows = sorted(rows, key=lambda s: s.start)
         sid = version_id(v, provenance, rows, chapters)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             stamp = sources.now()
-            deadlines = sources.deadlines(provenance, stamp)
+            deadlines = sources.deadlines(provenance, stamp, enriched=enriched)
             if (
                 refreshing
                 and not db.execute(
@@ -305,7 +305,8 @@ class Store:
             cur = db.execute(
                 """INSERT INTO sources(id,video,origin,added,channel,published_at,language,
                 extraction_method,track_id,model,model_revision,refreshed_at,refresh_after,expires_at,
-                acquisition,chapters) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                acquisition,chapters,title,enriched) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO NOTHING""",
                 (
                     sid,
                     v,
@@ -316,6 +317,8 @@ class Store:
                     *deadlines,
                     provenance.acquisition.model_dump_json() if provenance.acquisition else None,
                     chapter_json.decode(),
+                    provenance.title,
+                    int(enriched),
                 ),
             )
             duplicate = cur.rowcount == 0
@@ -342,6 +345,7 @@ class Store:
             duplicate=duplicate,
             duplicate_starts=sum(a.start == b.start for a, b in itertools.pairwise(rows)),
             channel=provenance.channel,
+            title=provenance.title,
             published_at=provenance.published_at,
             refresh_after=deadlines[1],
             expires_at=deadlines[2],
@@ -372,7 +376,7 @@ class Store:
     ) -> list[dict]:
         if not 1 <= limit <= 500 or not 0 <= offset <= 10_000_000:
             raise ValueError("Invalid page size or offset")
-        with readers(self.path).read() as db:
+        with readers(self.path, size=self.settings.reader_pool_size).read() as db:
             stamp = sources.read_snapshot(db, source_id)
             if matcher is not None:
                 # Normalize each candidate once, before SQL pagination. No changes to the index.
@@ -401,11 +405,20 @@ class Store:
         match: Match = "all",
         word_mode: WordMode = "exact",
         alternatives: Alternatives | None = None,
+        accent_insensitive: bool = False,
     ) -> list[dict]:
         if limit > 100:
             raise ValueError("Search limit exceeds 100")
         clause, params, matcher = search_clause(
-            query, video, channel, language, source_id, match, word_mode, alternatives
+            query,
+            video,
+            channel,
+            language,
+            source_id,
+            match,
+            word_mode,
+            alternatives,
+            accent_insensitive=accent_insensitive,
         )
         return self._read(clause, params, limit, offset, source_id, matcher)
 

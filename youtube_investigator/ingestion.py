@@ -7,19 +7,70 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from .config import Settings
-from .evidence import Chapters, Language, Provenance, Receipt, Segment, video_id
+from .evidence import ID, Chapters, Language, Origin, Provenance, Receipt, Segment, video_id
 from .imports import MEDIA, open_import, read_import
 from .investigations import Investigations
 from .jobs import Jobs
-from .parsers import Format, parse_document, parse_transcript
+from .parsers import Format, is_youtube_transcript, parse_document, parse_transcript
 from .providers import CachedProvider, Provider, ProviderError, make_provider
 from .providers.shared import attach
 from .sources import Sources
 from .storage import Store
 from .transcription import Transcriber, Whisper
+
+
+class BatchIngestItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    video: str = Field(min_length=1, max_length=2048)
+    file: str = Field(min_length=1, max_length=1024)
+    origin: Origin | None = None
+    language: Language | None = None
+    channel: str | None = Field(None, min_length=1, max_length=256)
+    title: str | None = Field(None, min_length=1, max_length=256)
+    published_at: str | None = Field(None, max_length=64)
+    duration: float | None = Field(None, gt=0, le=1e9)
+    chapters: Chapters | None = None
+    enrich: bool | None = None
+
+
+class BatchIngestRequest(BaseModel):
+    """Ingest multiple authorized local transcript or media files confined to IMPORT_ROOT."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    items: list[BatchIngestItem] | None = Field(None, min_length=1, max_length=100)
+    files: list[str] | None = Field(
+        None,
+        min_length=1,
+        max_length=100,
+        description="Relative paths under IMPORT_ROOT whose filename stem is the 11-character YouTube video ID.",
+    )
+    origin: Origin | None = None
+    language: Language | None = None
+    channel: str | None = Field(None, min_length=1, max_length=256)
+    published_at: str | None = Field(None, max_length=64)
+    enrich: bool = False
+    stop_on_error: bool = False
+
+    @model_validator(mode="after")
+    def check_batch(self):
+        if (self.items is None) == (self.files is None):
+            raise ValueError("Supply exactly one of items or files")
+        if self.files is not None:
+            if not self.origin:
+                raise ValueError("Supply origin when importing files")
+            for name in self.files:
+                if not ID.fullmatch(Path(name).stem):
+                    raise ValueError(
+                        "Each filename stem in files must be an 11-character YouTube video ID"
+                    )
+        else:
+            for item in self.items or []:
+                if not (item.origin or self.origin):
+                    raise ValueError("Supply origin on each item or at the batch level")
+        return self
 
 
 @contextmanager
@@ -83,6 +134,9 @@ class Investigator:
         duration: float | None = None,
         enrich: bool = False,
         chapters: Chapters | None = None,
+        channel: str | None = None,
+        title: str | None = None,
+        published_at: str | None = None,
         _refreshing: str | None = None,
     ) -> Receipt:
         v = video_id(video)
@@ -90,9 +144,22 @@ class Investigator:
             raise ValueError("Supply exactly one of file, track_id or segments")
         if duration is not None and (not file or not file.lower().endswith(".txt")):
             raise ValueError("Duration applies only to .txt imports")
+        if enrich and any(value is not None for value in (channel, title, published_at)):
+            raise ValueError("Supply channel/title/published_at or enrich=true, not both")
+        if published_at is not None:
+            try:
+                datetime.fromisoformat(published_at)
+            except ValueError:
+                raise ValueError("published_at must be an ISO-8601 date or timestamp") from None
         if language:
             TypeAdapter(Language).validate_python(language)
-        meta = Provenance(origin=origin, language=language)
+        meta = Provenance(
+            origin=origin,
+            language=language,
+            channel=channel,
+            title=title,
+            published_at=published_at,
+        )
         if track_id is not None:
             if language is not None:
                 raise ValueError("Caption language comes from the selected track")
@@ -112,6 +179,7 @@ class Investigator:
                     segments,
                     meta,
                     chapters=chapters,
+                    enriched=enrich,
                     refreshing=_refreshing,
                     on_save=check_owner,
                 )
@@ -140,11 +208,80 @@ class Investigator:
                     if chapters:
                         raise ValueError("Supply chapters in the file or as an argument, not both")
                     chapters = headings
-                meta.extraction_method = "import" if fmt == "json" else fmt
+                if fmt == "txt" and is_youtube_transcript(data.decode("utf-8-sig")):
+                    meta.extraction_method = "youtube_transcript"
+                else:
+                    meta.extraction_method = "import" if fmt == "json" else fmt
             else:
                 raise ValueError("Unsupported transcript or media extension")
         assert segments is not None
-        return self.store.save(v, segments, meta, chapters=chapters, refreshing=_refreshing)
+        return self.store.save(
+            v, segments, meta, chapters=chapters, enriched=enrich, refreshing=_refreshing
+        )
+
+    def ingest_batch(self, request: BatchIngestRequest) -> dict:
+        entries: list[BatchIngestItem]
+        if request.files is not None:
+            entries = [BatchIngestItem(video=Path(name).stem, file=name) for name in request.files]
+        else:
+            entries = list(request.items or [])
+        results = []
+        imported = 0
+        duplicates = 0
+        failed = 0
+        for item in entries:
+            item_enrich = request.enrich if item.enrich is None else item.enrich
+            item_channel = None if item_enrich else (item.channel or request.channel)
+            item_published = None if item_enrich else (item.published_at or request.published_at)
+            item_title = None if item_enrich else item.title
+            try:
+                vid = video_id(item.video)
+                receipt = self.ingest(
+                    vid,
+                    item.origin or request.origin or "",
+                    file=item.file,
+                    language=item.language or request.language,
+                    duration=item.duration,
+                    chapters=item.chapters,
+                    enrich=item_enrich,
+                    channel=item_channel,
+                    title=item_title,
+                    published_at=item_published,
+                )
+            except (ValueError, ProviderError) as exc:
+                failed += 1
+                results.append(
+                    {
+                        "file": item.file,
+                        "video": item.video,
+                        "status": "error",
+                        "error": str(exc),
+                    }
+                )
+                if request.stop_on_error:
+                    break
+            else:
+                if receipt.duplicate:
+                    duplicates += 1
+                    status = "duplicate"
+                else:
+                    imported += 1
+                    status = "imported"
+                results.append(
+                    {
+                        "file": item.file,
+                        "video_id": vid,
+                        "status": status,
+                        "receipt": receipt.model_dump(),
+                    }
+                )
+        return {
+            "total": len(entries),
+            "imported": imported,
+            "duplicates": duplicates,
+            "failed": failed,
+            "results": results,
+        }
 
     def _enrich(self, video: str, meta: Provenance) -> None:
         snippet = self.provider.metadata(video, fresh=True)["snippet"]
@@ -153,11 +290,15 @@ class Investigator:
             datetime.fromisoformat(published)
             meta.channel = snippet["channelTitle"]
             meta.published_at = published
+            raw_title = snippet.get("title")
+            if isinstance(raw_title, str) and raw_title.strip():
+                meta.title = raw_title[:256]
         except (KeyError, ValueError, TypeError):
             raise ProviderError("Invalid publication metadata") from None
 
     def refresh_source(self, source_id: str) -> Receipt:
         source = self.sources.inspect(source_id)
+        enriched = self.sources.is_enriched(source_id)
         if source.track_id:
             fixture = source.extraction_method == "fixture"
             if fixture != (self.settings.youtube_provider == "fixture"):
@@ -166,11 +307,11 @@ class Investigator:
                 source.video_id,
                 source.origin,
                 track_id=source.track_id,
-                enrich=source.channel is not None,
+                enrich=enriched or (fixture and source.channel is not None),
                 chapters=source.chapters,
                 _refreshing=source_id,
             )
-        if source.channel is None:
+        if not enriched:
             raise ValueError("Re-import the original local input to refresh this source")
         if self.settings.youtube_provider != "youtube":
             raise ValueError("Metadata refresh requires the YouTube provider")
@@ -188,5 +329,10 @@ class Investigator:
         if len(rows) != source.segments:
             raise ValueError("Source unavailable during refresh")
         return self.store.save(
-            source.video_id, rows, meta, chapters=source.chapters, refreshing=source_id
+            source.video_id,
+            rows,
+            meta,
+            chapters=source.chapters,
+            enriched=True,
+            refreshing=source_id,
         )

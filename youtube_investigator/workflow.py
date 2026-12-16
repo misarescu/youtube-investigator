@@ -8,12 +8,13 @@ from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from . import sources as source_store
 from .evidence import Origin
 from .ingestion import Investigator
 from .investigations import Budget, InvestigationId, Queries
 from .providers import ChannelId, Discovery, PageSize, ProviderError, TrackId
 from .results import ResultRequest, research_results
-from .search import keywords
+from .search import search_clause
 from .storage import Store
 
 SCHEMA = (
@@ -52,8 +53,16 @@ class RunRequest(BaseModel):
             return self
         if self.cancel or not self.search or not self.search.query or self.search.other_id:
             raise ValueError("Start with a search query, or supply run_id to resume or cancel")
-        keywords(
-            self.search.query, self.search.match, self.search.word_mode, self.search.alternatives
+        search_clause(
+            self.search.query,
+            self.search.video,
+            self.search.channel,
+            self.search.language,
+            self.search.source_id,
+            self.search.match,
+            self.search.word_mode,
+            self.search.alternatives,
+            accent_insensitive=self.search.accent_insensitive,
         )
         if self.discovery:
             Discovery(
@@ -105,31 +114,61 @@ def _checkpoint(store: Store, key: str, lease: str, progress: dict):
             raise ValueError("Run cancelled or lease expired")
 
 
+def _local_videos(store: Store, search: ResultRequest) -> list[str]:
+    conditions = [source_store.ACTIVE]
+    params: list[object] = []
+    for field, value in (
+        ("s.video", search.video),
+        ("s.id", search.source_id),
+        ("s.channel", search.channel),
+    ):
+        if value is not None:
+            conditions.append(f"{field}=?")
+            params.append(value)
+    with closing(store.connect()) as db:
+        stamp = source_store.read_snapshot(db, search.source_id)
+        rows = db.execute(
+            "SELECT DISTINCT s.video FROM sources s WHERE "
+            + " AND ".join(conditions)
+            + " ORDER BY s.video",
+            [stamp, *params],
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
 def investigate(app: Investigator, request: RunRequest) -> dict:
     store = app.store
     actor = app.settings.agent_name
     key = request.run_id
     if not key:
         if not request.discovery:
-            return {
-                "state": "complete",
-                "scope": "local_index",
-                "results": research_results(store, request.search),
-            }
-        initial = app.investigations.start(
-            request.discovery,
-            request.daily_budget,
-            request.page_size,
-            request.channel_id,
-            request.published_after,
-            request.published_before,
-        )
-        key = initial.investigation_id
-        with closing(store.connect()) as db, db:
-            db.execute(
-                "INSERT INTO runs(id,actor,plan) VALUES(?,?,?)",
-                (key, actor, request.model_dump_json()),
+            key = uuid4().hex
+            with closing(store.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    """INSERT INTO investigations(id,provider,created,budget,day,spent,state)
+                    VALUES(?,?,?,?,?,?,?)""",
+                    (key, "local", int(time.time()), 0, "", 0, "complete"),
+                )
+                db.execute(
+                    "INSERT INTO runs(id,actor,plan) VALUES(?,?,?)",
+                    (key, actor, request.model_dump_json()),
+                )
+        else:
+            initial = app.investigations.start(
+                request.discovery,
+                request.daily_budget,
+                request.page_size,
+                request.channel_id,
+                request.published_after,
+                request.published_before,
             )
+            key = initial.investigation_id
+            with closing(store.connect()) as db, db:
+                db.execute(
+                    "INSERT INTO runs(id,actor,plan) VALUES(?,?,?)",
+                    (key, actor, request.model_dump_json()),
+                )
     if request.cancel:
         with closing(store.connect()) as db, db:
             if not db.execute(
@@ -140,6 +179,35 @@ def investigate(app: Investigator, request: RunRequest) -> dict:
         return {"run_id": key, "state": "cancelled"}
     lease = uuid4().hex
     with _claim(store, key, actor, lease) as (plan, progress):
+        if not plan.discovery:
+            all_videos = _local_videos(store, plan.search)
+            accessible = all_videos[: plan.max_videos]
+            matching = (
+                app.sources.indexed_videos(accessible, plan.search.language)
+                if plan.search.language
+                else accessible
+            )
+            untranslated = [video for video in accessible if video not in matching]
+            not_examined = len(all_videos) - len(accessible)
+            results = research_results(store, plan.search)
+            return {
+                "run_id": key,
+                "state": "complete",
+                "scope": "local_index",
+                "results": results,
+                "coverage": {
+                    "indexed": len(all_videos),
+                    "accessible": accessible,
+                    "inaccessible": [],
+                    "untranslated": untranslated,
+                    "requested_language": plan.search.language,
+                    "unindexed": [],
+                    "failed": {},
+                    "not_examined": not_examined,
+                    "translation": "not_attempted",
+                },
+                "incomplete": bool(untranslated or not_examined or results["partial"]),
+            }
         deadline = time.monotonic() + request.seconds
         remaining = request.steps
         status = app.investigations.status(key, limit=plan.max_videos)

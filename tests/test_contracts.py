@@ -40,11 +40,11 @@ def test_export_is_deterministic_and_isolated(tmp_path):
 
 
 def test_stdio_contract(tmp_path):
-    golden = json.loads((ROOT / "contracts/v1.json").read_text(encoding="utf-8"))
+    golden = json.loads((ROOT / "contracts/v2.json").read_text(encoding="utf-8"))
     contract = json.loads(
         subprocess.check_output([sys.executable, str(ROOT / "scripts/contracts.py")])
     )
-    assert golden["contract_version"] == contract["contract_version"] == 1
+    assert golden["contract_version"] == contract["contract_version"] == 2
     assert golden["provider"] == "fixture"
     params = StdioServerParameters(
         command=sys.executable,

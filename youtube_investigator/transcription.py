@@ -29,7 +29,7 @@ def decode(media: BinaryIO, settings: Settings) -> bytes:
         "-format_whitelist",
         "wav,mp3,flac,ogg,aac,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm",
         "-threads",
-        "2",
+        str(settings.ffmpeg_threads),
         "-i",
         "fd:",
         "-map",
@@ -95,7 +95,7 @@ class Whisper:
                 device="cpu",
                 compute_type="int8",
                 local_files_only=True,
-                cpu_threads=4,
+                cpu_threads=self.settings.whisper_cpu_threads,
             )
         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
             raise ValueError(

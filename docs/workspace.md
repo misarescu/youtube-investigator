@@ -17,7 +17,9 @@ yt-investigator investigate '{"search":{"query":"revenue","format":"standard"}}'
 
 The first command discovers a single video, imports the explicitly authorized
 track, searches active transcripts of matching videos and returns a saved set.
-The second searches the local index only. In MCP pass the JSON as `request`.
+The second searches the local index only and also returns a `run_id` and
+`coverage` object so resume, cancellation and coverage checks work uniformly.
+In MCP pass the JSON as `request`.
 No external video can choose a local path, a model or a credential. The map
 authorizes only the named tracks; never derive it blindly from search output.
 No automatic media fallback. Use [the queue](job-sharing.md) for authorized
@@ -59,25 +61,33 @@ yt-investigator research-results '{"set_id":"SET_ID","operation":"exclude","othe
 
 Replace the placeholders with returned IDs. Supply one of `query`, `set_id`
 or `evidence_ids` (up to 100). A search materializes the top 100 hits and
-reports `partial` if more exist. Use the existing paged search for deeper
-results. A saved set holds ordered citation IDs only, expires after 24 hours
-and is limited to 1,000 references. Each workspace admits 10,000 live sets.
-A missing or expired citation prevents expansion, not silent omission.
+sets `truncated: true` if more exist in the index. `partial` indicates whether
+more pages exist (or more search hits exist beyond the 100-hit window for a
+direct query); set operations with `next_offset: null` report `partial: false`
+while retaining `truncated` for provenance. Use the existing paged search for
+deeper results. A saved set holds ordered citation IDs only, expires after 24
+hours and is limited to 1,000 references. Each workspace admits 10,000 live
+sets. A missing or expired citation prevents expansion, not silent omission.
 
 Union preserves first occurrence; intersection and exclusion preserve left
 order. Use `video`, `source_id`, `channel` and `language` filters;
-`sort` is rank, time within video, publication (newest first) or channel.
+`sort` is rank, time within video (preserving input ordinal on equal starts),
+publication (newest first) or channel.
 `group_by` reports counts by channel, video_id or language. Save a transformed
 set again to page that ordering. Pass back `next_offset` as `offset`.
 
-Compact rows contain a zero-based source index, ordinal, start, end and the
-original quotation. Resolve `sources[index] + ":" + ordinal` using
-`get_evidence`. Standard includes timestamps, citation, origin and selected
-metadata. Full returns complete records. Ranking is unchanged. The smaller of
-`max_bytes` (default 262144) and four times `max_tokens` limits minified JSON
-for the result object only, not the surrounding protocol, tool schemas, CLI
-indentation or workflow metadata. This is a byte-based token estimate.
-The page stops before an oversized passage; an impossible budget fails.
+Compact rows contain a zero-based source index, ordinal, start, end, the
+original quotation and a clickable short timestamp `url` (`https://youtu.be/{video_id}?t={start}`),
+alongside a parallel `videos` array aligned with `sources`. Resolve
+`sources[index] + ":" + ordinal` using `get_evidence` only when full provenance
+is needed. Standard includes timestamps, citation, origin and selected
+metadata. Full returns complete records. Ranking is unchanged. Set
+`MCP_TEXT_CONTENT=compact` or `MCP_TEXT_CONTENT=omit` on the MCP server to
+reduce or skip the duplicate text copy when clients read `structuredContent`.
+The smaller of `max_bytes` (default 262144) and four times `max_tokens` limits
+minified JSON for the result object only, not the surrounding protocol, tool
+schemas, CLI indentation or workflow metadata. This is a byte-based token
+estimate. The page stops before an oversized passage; an impossible budget fails.
 
 ## Derived ledger and reviews
 

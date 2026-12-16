@@ -99,6 +99,7 @@ class Provenance(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, validate_assignment=True)
     origin: Origin
     channel: str | None = Field(None, min_length=1, max_length=256)
+    title: str | None = Field(None, min_length=1, max_length=256)
     published_at: str | None = Field(None, max_length=64)
     language: Language | None = None
     extraction_method: str = "import"
@@ -122,6 +123,7 @@ class Receipt(BaseModel):
         0, description="Extra segments sharing a start time, all retained"
     )
     channel: str | None = None
+    title: str | None = None
     published_at: str | None = None
     refresh_after: str | None = Field(
         None, description="UTC reminder to refresh with authorization"

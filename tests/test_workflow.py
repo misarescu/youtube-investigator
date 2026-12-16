@@ -27,6 +27,19 @@ def test_one_call_and_limits(app):
     assert result["results"]["items"][0][2] == 12 and not result["incomplete"]
     local = investigate(app, RunRequest(search={"query": "revenue"}))
     assert local["results"]["total"] == 2
+    assert local["run_id"] and local["scope"] == "local_index"
+    assert local["coverage"]["indexed"] == 2
+    assert set(local["coverage"]["accessible"]) == {VIDEO, "bbbbbbbbbbb"}
+    assert not local["incomplete"]
+    # Local runs support uniform resume and cancel via run_id.
+    resumed = investigate(app, RunRequest(run_id=local["run_id"]))
+    assert resumed["run_id"] == local["run_id"] and resumed["results"]["total"] == 2
+    assert investigate(app, RunRequest(run_id=local["run_id"], cancel=True))["state"] == "cancelled"
+    with pytest.raises(ValueError, match="cancelled"):
+        investigate(app, RunRequest(run_id=local["run_id"]))
+    local_ro = investigate(app, RunRequest(search={"query": "revenue", "language": "ro"}))
+    assert local_ro["coverage"]["untranslated"] == sorted([VIDEO, "bbbbbbbbbbb"])
+    assert local_ro["incomplete"]
     empty = investigate(app, RunRequest(search={"query": "revenue"}, discovery=["nomatch"]))
     assert empty["results"]["total"] == 0
     with pytest.raises(ValueError):

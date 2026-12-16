@@ -42,6 +42,41 @@ The first search finds both cues with cosine similarities of about 0.707 and 0.6
 
 The CLI prints the full second result. For MCP, call `semantic_search` with the same JSON object inside the `request` argument.
 
+## Provision a small multilingual model
+
+Because `semantic_search` loads a bounded local UTF-8 JSON vector file (up to 16 MiB and 50,000 entries) with zero runtime ML dependencies, build `SEMANTIC_MODEL` once offline using [scripts/build_semantic_model.py](../scripts/build_semantic_model.py).
+
+**Option 1 (recommended lightweight, no PyTorch): Facebook MUSE aligned word vectors (CC-BY-SA 3.0).** Download the aligned language files you need (for example English and Romanian) outside the repository and convert the top entries into a single `SEMANTIC_MODEL` JSON file:
+
+```sh
+mkdir -p /tmp/muse
+curl -fsSL https://dl.fbaipublicfiles.com/arrival/vectors/wiki.multi.en.vec -o /tmp/muse/wiki.multi.en.vec
+curl -fsSL https://dl.fbaipublicfiles.com/arrival/vectors/wiki.multi.ro.vec -o /tmp/muse/wiki.multi.ro.vec
+python scripts/build_semantic_model.py \
+  --output /tmp/muse/en-ro.json \
+  --name "MUSE aligned EN+RO" \
+  --revision "2018-01" \
+  --vec /tmp/muse/wiki.multi.en.vec /tmp/muse/wiki.multi.ro.vec \
+  --max-words 4000
+export SEMANTIC_MODEL=/tmp/muse/en-ro.json
+```
+
+**Option 2 (custom corpus vocabulary with a small multilingual encoder):** Install `sentence-transformers` in a separate build environment and encode your indexed vocabulary using **`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`** (Apache-2.0, ~118M parameters, 384 dimensions, 50+ languages including English and Romanian) or **`intfloat/multilingual-e5-small`** (MIT, ~118M parameters, 384 dimensions, 100 languages):
+
+```sh
+python -m pip install sentence-transformers
+python scripts/build_semantic_model.py \
+  --output /tmp/corpus-vectors.json \
+  --name "paraphrase-multilingual-MiniLM-L12-v2" \
+  --revision "1" \
+  --sentence-transformer sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+  --db "$EVIDENCE_DB" \
+  --max-words 4000
+export SEMANTIC_MODEL=/tmp/corpus-vectors.json
+```
+
+Keep downloaded model files outside the repository and review each model's license terms before redistribution.
+
 ## Model format and limits
 
 Set `SEMANTIC_MODEL` in the serving process to a trusted local UTF-8 JSON file outside the repository. Use a regular file up to 16 MiB on a POSIX host. The final path component cannot be a symlink. No caller path, model download, upload, persistent vector index or extra package is involved. Each request reads the file again and reports the operator's name and revision, dimension and SHA-256 of the exact file bytes.

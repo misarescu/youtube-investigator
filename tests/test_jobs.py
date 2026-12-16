@@ -199,3 +199,27 @@ def test_inference_exception_rolls_back_and_does_not_log(queue, monkeypatch, tmp
     assert job.state == "failed" and job.error.startswith("Transcription failed")
     assert "private" not in job.model_dump_json() + caplog.text
     assert not queue.store.search("bonjour")
+
+
+def test_worker_launch_passes_cpu_thread_and_nice_limits(queue, monkeypatch):
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        return Mock()
+
+    monkeypatch.setattr(worker.subprocess, "Popen", fake_popen)
+    queue.settings.whisper_cpu_threads = 3
+    queue.settings.ffmpeg_threads = 2
+    queue.settings.worker_nice = 15
+    queue.settings.job_cpu_seconds = 600
+    worker.launch(queue, "lease-123")
+    env = captured["env"]
+    assert env["WHISPER_CPU_THREADS"] == "3"
+    assert env["FFMPEG_THREADS"] == "2"
+    assert env["WORKER_NICE"] == "15"
+    assert env["JOB_CPU_SECONDS"] == "600"
+    assert env["OMP_NUM_THREADS"] == "3"
+    assert env["CT2_NUM_THREADS"] == "3"
+    assert env["OPENBLAS_NUM_THREADS"] == "1"

@@ -27,11 +27,13 @@ citations and a matching transcript speaker label.
 {
   "evidence_ids": ["SOURCE_HASH:1", "SOURCE_HASH:2"],
   "entities": [
+    "Plain Entity Name",
     {"name": "City Board", "kind": "organization", "aliases": ["CB"]},
     {"name": "Cluj-Napoca", "kind": "place", "aliases": ["Cluj"]}
   ],
   "speaker_mappings": [{"source_id": "SOURCE_HASH", "speaker": "S1", "name": "Witness A"}],
-  "near_threshold": 0.75
+  "near_threshold": 0.75,
+  "format": "compact"
 }
 ```
 
@@ -46,22 +48,31 @@ citations and a matching transcript speaker label.
   `direct` can include questions, fragments and instructions. The rules cannot
   establish an actual speaker, intention, promise fulfillment or truth.
 - `mentions` match literal, case-insensitive names and aliases at word boundaries.
+  Plain strings in `entities` are accepted as shorthand for `{"name": "...", "kind": "other"}`.
   Zero-based `entity_indices` retain every candidate for an ambiguous alias.
   Kinds include person, organization, place, legislation and other. Use separate
   entries even for namesakes. Explicit speaker mappings apply to one source
   version and label. Reusing the same mapped name links speakers for comparison.
   Unmapped labels stay local to their source. No voice processing occurs here.
 - `facts` contains candidate text spans for dates, amounts including bare numbers,
-  numbered laws and capitalized places after selected prepositions. Span offsets
+  numbered laws and capitalized places after selected prepositions. Common calendar
+  months, days, tech acronyms, known organizations and caller-supplied non-place
+  entities are excluded from heuristic place candidates. Span offsets
   count Unicode code points from zero with an exclusive end. The timeline sorts
   date strings, distinguishing publication metadata from years or ISO calendar
   dates mentioned in speech (1900–2099). It cannot resolve relative dates,
   normalize time zones or establish when an event actually occurred.
-- `repeated_quotes` compares whole passages. Exact matches preserve whitespace
-  and case. Near matches require three distinct words on each side and a
+- `repeated_quotes` groups exact and near-duplicate passages into connected
+  clusters (`kind` is `"exact"` when all members match verbatim, or `"near"` with
+  `min_similarity` and `max_similarity`) rather than emitting `n*(n-1)/2` pairs.
+  Near matches require three distinct words on each side and a
   Sørensen–Dice score at or above `near_threshold` (0.5–1, default 0.75) over
   case-folded word sets. This ignores word order and repetition. Similarity
   alone cannot establish copying, common origin or independent corroboration.
+- Set `"format": "compact"` to return deduplicated `sources`, parallel `videos`,
+  compact 6-column `evidence` rows (including clickable `url`), and sparse `claims`
+  omitting null/empty fields. The default `"format": "full"` retains complete
+  passage objects.
 - `potential_conflicts` requires shared terms covering at least half the larger
   vocabulary after removing dates, amounts and common words. The rules compare
   literal amounts and dates, negation, speaker attribution and promise cues.

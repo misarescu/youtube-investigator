@@ -209,7 +209,7 @@ def test_transcriber_uses_complete_local_model_only(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=model))
     monkeypatch.setitem(sys.modules, "faster_whisper.utils", SimpleNamespace(download_model=loader))
     monkeypatch.setattr(transcription, "decode", lambda *_: bytes(32000))
-    whisper = Whisper(Settings())
+    whisper = Whisper(Settings(whisper_cpu_threads=3))
     with pytest.raises(ValueError, match="local model"):
         whisper.transcribe(io.BytesIO(), None)
     model.assert_not_called()
@@ -218,6 +218,7 @@ def test_transcriber_uses_complete_local_model_only(tmp_path, monkeypatch):
     rows, lang = whisper.transcribe(io.BytesIO(), None)
     assert rows[0].text == "Salut" and lang == "ro"
     assert model.call_args.kwargs["local_files_only"] is True
+    assert model.call_args.kwargs["cpu_threads"] == 3
 
 
 @pytest.mark.parametrize(
@@ -257,3 +258,71 @@ def test_bad_chapter_fails_entire_import(app, tmp_path, chapters):
     with pytest.raises(ValueError, match="Invalid chapters"):
         app.ingest(V, "demo", file=path.name)
     assert not app.sources.list_sources()
+
+
+def test_youtube_show_transcript_parser_both_layouts_and_batch_intake(app, tmp_path):
+    from youtube_investigator.ingestion import BatchIngestRequest
+
+    panel = (
+        "0:00\nDear Fellow Scholars\n"
+        "4:12\nSpoken line at 4:12\n"
+        "4:12\n[laughter]\n"
+        "1:02:15\nWhat a time to be alive!\n"
+    )
+    rows = parse_transcript(panel.encode(), "txt", duration=3750)
+    assert [(r.start, r.end, r.text) for r in rows] == [
+        (0.0, 252.0, "Dear Fellow Scholars"),
+        (252.0, 3735.0, "Spoken line at 4:12"),
+        (252.0, 3735.0, "[laughter]"),
+        (3735.0, 3750.0, "What a time to be alive!"),
+    ]
+    inline = "0:00 First line\n0:05 Second line\n1:00:00 Third line\n"
+    rows_inline = parse_transcript(inline.encode(), "txt")
+    assert [(r.start, r.end, r.text) for r in rows_inline] == [
+        (0.0, 5.0, "First line"),
+        (5.0, 3600.0, "Second line"),
+        (3600.0, 3601.0, "Third line"),
+    ]
+    for bad in (b"0:05\nLater\n0:02\nEarlier\n", b"0:00\n0:05\nNo text\n"):
+        with pytest.raises(ValueError):
+            parse_transcript(bad, "txt")
+    with pytest.raises(ValueError, match="Duration"):
+        parse_transcript(panel.encode(), "txt", duration=100)
+
+    (tmp_path / "qDpU-JsDfz4.txt").write_text(panel, encoding="utf-8")
+    (tmp_path / "abcdefghijk.txt").write_text(inline, encoding="utf-8")
+    batch = app.ingest_batch(
+        BatchIngestRequest(
+            files=["qDpU-JsDfz4.txt", "abcdefghijk.txt"],
+            origin="YouTube Show transcript",
+            channel="Two Minute Papers",
+            language="en",
+        )
+    )
+    assert batch["total"] == 2 and batch["imported"] == 2 and batch["failed"] == 0
+    first_sid = batch["results"][0]["receipt"]["source_id"]
+    first_cues = app.store.transcript(first_sid)
+    assert first_cues[0]["extraction_method"] == "youtube_transcript"
+    assert first_cues[0]["channel"] == "Two Minute Papers"
+    assert [c["text"] for c in first_cues[1:3]] == ["Spoken line at 4:12", "[laughter]"]
+    assert app.sources.inspect(first_sid).expires_at is None
+
+    # Repeat batch reports duplicates; explicit items handle per-item errors visibly.
+    (tmp_path / "broken.txt").write_text("plain text without duration", encoding="utf-8")
+    mixed = app.ingest_batch(
+        BatchIngestRequest(
+            origin="batch",
+            items=[
+                {
+                    "video": "abcdefghijk",
+                    "file": "abcdefghijk.txt",
+                    "channel": "Two Minute Papers",
+                    "language": "en",
+                    "origin": "YouTube Show transcript",
+                },
+                {"video": "bbbbbbbbbbb", "file": "broken.txt"},
+            ],
+        )
+    )
+    assert mixed["duplicates"] == 1 and mixed["failed"] == 1
+    assert mixed["results"][1]["status"] == "error"

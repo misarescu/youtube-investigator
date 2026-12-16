@@ -1,10 +1,11 @@
 import asyncio
 import inspect
+import json
 from functools import wraps
 from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, TextContent
 from pydantic import AwareDatetime, Field
 
 from . import findings as ledger
@@ -26,7 +27,7 @@ from .evidence import (
     Segment,
     SourceId,
 )
-from .ingestion import Investigator
+from .ingestion import BatchIngestRequest, Investigator
 from .investigations import Budget, Investigation, InvestigationId, Queries
 from .jobs import Job, JobId, MediaFile, Priority, State
 from .monitor import MonitorRequest
@@ -63,11 +64,12 @@ WARNING = (
     "material you are authorized to process."
 )
 VideoRef = Annotated[str, Field(min_length=1, max_length=2048)]
-Query = Annotated[str, Field(min_length=1, max_length=1024)]
+Query = Annotated[str, Field(max_length=1024)]
+MetaText = Annotated[str, Field(min_length=1, max_length=256)]
 Enrich = Annotated[
     bool,
     Field(
-        description="Fetch channel and published_at. Uses live quota. Enriched local imports expire after 30 days. Check refresh_after and expires_at in the receipt."
+        description="Fetch channel, title and published_at from the provider. Uses live quota. Enriched local imports expire after 30 days. Supply channel/title/published_at directly for local imports without expiry."
     ),
 ]
 
@@ -108,6 +110,16 @@ class ProfileServer(FastMCP):
         result = await super().call_tool(name, arguments)
         if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
             content, structured = result
+            mode = self.store.settings.mcp_text_content
+            if mode == "omit":
+                content = []
+            elif mode == "compact":
+                content = [
+                    TextContent(
+                        type="text",
+                        text=json.dumps(structured, ensure_ascii=False, separators=(",", ":")),
+                    )
+                ]
             return CallToolResult(content=content, structuredContent=structured)
         return result
 
@@ -215,7 +227,7 @@ def create_server(
 
     @server.tool()
     def research_results(request: ResultRequest) -> dict[str, object]:
-        """Search the top 100, resolve IDs or page a saved set. Save for 24h with save=true. Compact citations are sources[source_index]:ordinal. Partial means more search hits exist."""
+        """Search the top 100, resolve IDs or page a saved set. Save for 24h with save=true. Compact citations are sources[source_index]:ordinal with videos[source_index] and clickable url. Partial means more pages or search hits exist."""
         return retrieve(app.store, request)
 
     @server.tool()
@@ -311,8 +323,11 @@ def create_server(
         duration: float | None = None,
         enrich: Enrich = False,
         chapters: Chapters | None = None,
+        channel: MetaText | None = None,
+        title: MetaText | None = None,
+        published_at: str | None = None,
     ) -> Receipt:
-        """Index one authorized file relative to IMPORT_ROOT or one track_id. TXT needs duration in seconds. Set enrich=true for channel and publication date. Optional chapters must have increasing starts."""
+        """Index one authorized file relative to IMPORT_ROOT or one track_id. Supports JSON, SRT, VTT, YouTube Show transcript TXT, plain TXT (needs duration) and media. Supply channel/title/published_at directly for no-expiry local metadata, or enrich=true for provider metadata."""
         return app.ingest(
             video,
             origin,
@@ -322,7 +337,15 @@ def create_server(
             duration=duration,
             enrich=enrich,
             chapters=chapters,
+            channel=channel,
+            title=title,
+            published_at=published_at,
         )
+
+    @server.tool()
+    def ingest_batch(request: BatchIngestRequest) -> dict[str, object]:
+        """Index 1–100 authorized local transcript or media files under IMPORT_ROOT. Supply items with explicit video IDs, or files whose filename stems are 11-character YouTube IDs."""
+        return app.ingest_batch(request)
 
     @server.tool()
     def ingest_transcript(
@@ -334,10 +357,21 @@ def create_server(
         language: Language | None = None,
         enrich: Enrich = False,
         chapters: Chapters | None = None,
+        channel: MetaText | None = None,
+        title: MetaText | None = None,
+        published_at: str | None = None,
     ) -> Receipt:
-        """Index authorized segments in seconds with end > start. Repeated starts are retained and counted in duplicate_starts. Supply chapters in increasing start order. Set enrich=true for channel and publication date."""
+        """Index authorized segments in seconds with end > start. Repeated starts preserve input order and are counted in duplicate_starts. Supply channel/title/published_at directly without 30-day expiry, or enrich=true for provider metadata."""
         return app.ingest(
-            video, origin, segments=segments, language=language, enrich=enrich, chapters=chapters
+            video,
+            origin,
+            segments=segments,
+            language=language,
+            enrich=enrich,
+            chapters=chapters,
+            channel=channel,
+            title=title,
+            published_at=published_at,
         )
 
     @server.tool()
@@ -445,8 +479,9 @@ def create_server(
         match: Match = "all",
         word_mode: WordMode = "exact",
         alternatives: Alternatives | None = None,
+        accent_insensitive: bool = False,
     ) -> list[Evidence]:
-        """Search original segments. Supply translations or word forms in alternatives. Each query matches all its words by default, or any with match='any'. Omit language to search all tags. A tag like pt includes pt-BR. Use exact, prefix or romanian (common noun forms with spelling checks) for BM25 ranking. Use substring for unspaced scripts like Chinese, Japanese or Thai. It scans text in index order, so narrow by source when possible. Unknown or expired source IDs fail."""
+        """Search original segments. Supply translations or phrases in alternatives (multi-word alternatives always match as phrases). Do not write boolean OR in query; use match='any' or alternatives. Set accent_insensitive=true to fold diacritics in romanian or substring modes. Omit language to search all tags; a tag like pt includes pt-BR. Unknown or expired source IDs fail."""
         return app.store.search(
             query,
             video,
@@ -458,6 +493,7 @@ def create_server(
             match=match,
             word_mode=word_mode,
             alternatives=alternatives,
+            accent_insensitive=accent_insensitive,
         )
 
     @server.tool()

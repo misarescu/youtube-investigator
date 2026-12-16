@@ -26,10 +26,11 @@ Format = Literal["compact", "standard", "full"]
 
 class ResultRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    query: str | None = Field(None, min_length=1, max_length=1024)
+    query: str | None = Field(None, max_length=1024)
     alternatives: Alternatives | None = None
     word_mode: WordMode = "exact"
     match: Match = "all"
+    accent_insensitive: bool = False
     evidence_ids: list[Citation] | None = Field(None, min_length=1, max_length=100)
     set_id: SetId | None = None
     operation: Literal["union", "intersection", "exclude"] | None = None
@@ -53,8 +54,11 @@ class ResultRequest(BaseModel):
             raise ValueError("Supply query, set_id or evidence_ids")
         if bool(self.operation) != bool(self.other_id):
             raise ValueError("Supply operation and other_id together")
-        if not self.query and (
-            self.alternatives is not None or self.word_mode != "exact" or self.match != "all"
+        if self.query is None and (
+            self.alternatives is not None
+            or self.word_mode != "exact"
+            or self.match != "all"
+            or self.accent_insensitive
         ):
             raise ValueError("Search controls require query")
         if self.video is not None:
@@ -110,27 +114,47 @@ def render(rows: list[dict], mode: Format) -> dict:
         )
         return {"items": [{key: row[key] for key in fields} for row in rows]}
     sources = {}
+    videos = []
     items = []
     for row in rows:
-        index = sources.setdefault(row["source_id"], len(sources))
+        index = sources.get(row["source_id"])
+        if index is None:
+            index = len(sources)
+            sources[row["source_id"]] = index
+            videos.append(row["video_id"])
         items.append(
-            [index, int(row["evidence_id"].split(":")[1]), row["start"], row["end"], row["text"]]
+            [
+                index,
+                int(row["evidence_id"].split(":")[1]),
+                row["start"],
+                row["end"],
+                row["text"],
+                f"https://youtu.be/{row['video_id']}?t={int(row['start'])}",
+            ]
         )
     return {
         "sources": list(sources),
-        "columns": ["source_index", "ordinal", "start", "end", "text"],
+        "videos": videos,
+        "columns": ["source_index", "ordinal", "start", "end", "text", "url"],
         "items": items,
     }
 
 
-def page(rows: list[dict], request: ResultRequest, partial: bool, key: str | None) -> dict:
+def page(
+    rows: list[dict],
+    request: ResultRequest,
+    truncated: bool,
+    key: str | None,
+    *,
+    is_query_search: bool = False,
+) -> dict:
     budget = min(
         request.max_bytes, 4 * request.max_tokens if request.max_tokens else request.max_bytes
     )
     meta = {
         "format": request.format,
         "total": len(rows),
-        "partial": partial,
+        "truncated": truncated,
         "verification_status": "unverified",
     }
     if key:
@@ -145,9 +169,11 @@ def page(rows: list[dict], request: ResultRequest, partial: bool, key: str | Non
     while low <= high:
         count = (low + high) // 2
         end = start + count
+        next_offset = end if end < len(rows) else None
         result = {
             **meta,
-            "next_offset": end if end < len(rows) else None,
+            "partial": (next_offset is not None) or (is_query_search and truncated),
+            "next_offset": next_offset,
             **render(candidates[:count], request.format),
         }
         if size(result) <= budget:
@@ -168,8 +194,10 @@ def page(rows: list[dict], request: ResultRequest, partial: bool, key: str | Non
 def research_results(
     store: Store, request: ResultRequest, *, videos: list[str] | None = None
 ) -> dict:
-    partial = False
-    if request.query:
+    truncated = False
+    if request.query is not None:
+        if not request.query.strip():
+            raise ValueError("Search query cannot be empty. Provide at least one word to search.")
         hits = store.search_window(
             request.query,
             videos=videos,
@@ -180,16 +208,17 @@ def research_results(
             alternatives=request.alternatives,
             match=request.match,
             word_mode=request.word_mode,
+            accent_insensitive=request.accent_insensitive,
         )
         ids = [row["evidence_id"] for row in hits[:100]]
-        partial = len(hits) > 100
+        truncated = len(hits) > 100
     elif request.set_id:
-        ids, partial = load_set(store, request.set_id)
+        ids, truncated = load_set(store, request.set_id)
     else:
         ids = list(dict.fromkeys(request.evidence_ids or []))
     if request.other_id:
         other, incomplete = load_set(store, request.other_id)
-        partial = partial or incomplete
+        truncated = truncated or incomplete
         membership = set(other)
         if request.operation == "union":
             ids = list(dict.fromkeys([*ids, *other]))
@@ -209,12 +238,20 @@ def research_results(
                 row for row in rows if ((row["language"] or "").lower() + "-").startswith(prefix)
             ]
     if request.sort == "time":
-        rows.sort(key=lambda row: (row["video_id"], row["start"]))
+        rows.sort(
+            key=lambda row: (row["video_id"], row["start"], int(row["evidence_id"].split(":")[1]))
+        )
     elif request.sort == "publication":
         rows.sort(key=lambda row: row["published_at"] or "", reverse=True)
     elif request.sort == "channel":
         rows.sort(key=lambda row: row["channel"] or "")
-    result = page(rows, request, partial, "0" * 32 if request.save else None)
+    result = page(
+        rows,
+        request,
+        truncated,
+        "0" * 32 if request.save else None,
+        is_query_search=bool(request.query and not request.other_id),
+    )
     if request.save:
-        result["set_id"] = save_set(store, [row["evidence_id"] for row in rows], partial)
+        result["set_id"] = save_set(store, [row["evidence_id"] for row in rows], truncated)
     return result

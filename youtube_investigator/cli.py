@@ -14,7 +14,7 @@ from .config import Settings, configure_logging
 from .coordination import TaskRequest, coordinate
 from .events import EventRequest, notify
 from .events import events as run_events
-from .ingestion import Investigator
+from .ingestion import BatchIngestRequest, Investigator
 from .maintenance import MaintenanceRequest, maintenance
 from .monitor import MonitorRequest, monitor
 from .operations import DiagnosticsRequest, diagnostics, measured
@@ -59,6 +59,7 @@ REQUESTS = {
     "findings": (findings.FindingQuery, lambda app, request: findings.findings(app.store, request)),
     "research-results": (ResultRequest, lambda app, request: research_results(app.store, request)),
     "investigate": (RunRequest, investigate),
+    "ingest-batch": (BatchIngestRequest, lambda app, request: app.ingest_batch(request)),
     "coordinate": (
         TaskRequest,
         lambda app, request: coordinate(app.store, request, app.settings.agent_name),
@@ -104,6 +105,9 @@ def parser() -> argparse.ArgumentParser:
     ingest.add_argument("--origin", required=True)
     ingest.add_argument("--language")
     ingest.add_argument("--duration", type=float)
+    ingest.add_argument("--channel", help="Caller-supplied channel label (no 30-day API expiry)")
+    ingest.add_argument("--title", help="Caller-supplied video title (no 30-day API expiry)")
+    ingest.add_argument("--published-at", help="Caller-supplied ISO-8601 publication date/time")
     ingest.add_argument(
         "--enrich", action="store_true", help="Fetch channel and publication date from the provider"
     )
@@ -162,6 +166,11 @@ def parser() -> argparse.ArgumentParser:
         default="exact",
         help="Match whole words, prefixes, substrings within unspaced text or common Romanian noun forms",
     )
+    search.add_argument(
+        "--accent-insensitive",
+        action="store_true",
+        help="Fold diacritics in romanian or substring word modes",
+    )
     for key in ("video", "source-id", "channel", "language"):
         search.add_argument("--" + key)
     context = commands.add_parser("context")
@@ -181,7 +190,7 @@ def parser() -> argparse.ArgumentParser:
 
 def run(args: argparse.Namespace):
     settings = Settings()
-    if settings.import_root is None and args.command == "ingest":
+    if settings.import_root is None and args.command in ("ingest", "ingest-batch"):
         settings.import_root = Path.cwd()
     app = Investigator(settings)
     params = vars(args).copy()
@@ -260,7 +269,8 @@ def main():
         message = str(exc)
         if isinstance(exc, ValidationError):
             message = " | ".join(
-                f"{e['loc']}: {e['msg']}" for e in exc.errors(include_input=False)[:5]
+                f"{e['loc']}: {e['msg'].removeprefix('Value error, ')}"
+                for e in exc.errors(include_input=False)[:5]
             )
         print(
             json.dumps({"error": message, "retry_after": getattr(exc, "retry_after", None)}),

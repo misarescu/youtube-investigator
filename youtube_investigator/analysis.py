@@ -6,10 +6,10 @@ from datetime import date
 from itertools import combinations
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .evidence import SourceId
-from .results import Citation, SetId, load_set, size
+from .results import Citation, SetId, load_set, render, size
 from .storage import Store
 
 Label = Annotated[str, Field(min_length=1, max_length=128, pattern=r"\S")]
@@ -35,9 +35,15 @@ class AnalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     set_id: SetId | None = None
     evidence_ids: list[Citation] | None = Field(None, min_length=1, max_length=100)
-    entities: list[Entity] = Field(default_factory=list, max_length=32)
+    entities: list[Entity | Label] = Field(default_factory=list, max_length=32)
     speaker_mappings: list[SpeakerMapping] = Field(default_factory=list, max_length=100)
     near_threshold: float = Field(0.75, ge=0.5, le=1, strict=True)
+    format: Literal["full", "compact"] = "full"
+
+    @field_validator("entities", mode="after")
+    @classmethod
+    def normalize_entities(cls, value: list[Entity | str]) -> list[Entity]:
+        return [Entity(name=item) if isinstance(item, str) else item for item in value]
 
     @model_validator(mode="after")
     def check_request(self):
@@ -65,6 +71,151 @@ _PLACE = re.compile(
     r"\b(?i:in|from|near|at|în|din|la|lângă)\s+"
     r"([A-ZȘȚĂÂÎ][^\W\d_]+(?:[ -][A-ZȘȚĂÂÎ][^\W\d_]+){0,2})"
 )
+_PLACE_ABBREVS = {"UK", "US", "USA", "EU", "UAE", "DC", "NYC", "LA", "SF"}
+_NON_PLACE_WORDS = {
+    # Calendar months and abbreviations (EN & RO)
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "sept",
+    "oct",
+    "nov",
+    "dec",
+    "ianuarie",
+    "februarie",
+    "martie",
+    "aprilie",
+    "mai",
+    "iunie",
+    "iulie",
+    "septembrie",
+    "octombrie",
+    "noiembrie",
+    "decembrie",
+    # Days of the week (EN & RO)
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "luni",
+    "marți",
+    "marti",
+    "miercuri",
+    "joi",
+    "vineri",
+    "sâmbătă",
+    "sambata",
+    "duminică",
+    "duminica",
+    # Pronouns, determiners, languages, common tech/org names and acronyms
+    "i",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "here",
+    "there",
+    "one",
+    "two",
+    "english",
+    "romanian",
+    "french",
+    "german",
+    "spanish",
+    "chinese",
+    "japanese",
+    "youtube",
+    "google",
+    "openai",
+    "open ai",
+    "deepmind",
+    "deep mind",
+    "anthropic",
+    "nvidia",
+    "meta",
+    "microsoft",
+    "apple",
+    "amazon",
+    "tesla",
+    "intel",
+    "amd",
+    "claude",
+    "gemini",
+    "chatgpt",
+    "gpt",
+    "llama",
+    "mistral",
+    "deepseek",
+    "deep seek",
+    "sora",
+    "midjourney",
+    "python",
+    "linux",
+    "windows",
+    "macos",
+    "android",
+    "ios",
+    "ai",
+    "ml",
+    "dl",
+    "nlp",
+    "llm",
+    "llms",
+    "gpu",
+    "gpus",
+    "cpu",
+    "cpus",
+    "api",
+    "sdk",
+    "vr",
+    "ar",
+    "xr",
+    "ram",
+    "fps",
+    "hd",
+    "ui",
+    "ux",
+    "os",
+    "it",
+    "pc",
+    "tv",
+}
+_ORG_SUFFIXES = {
+    "inc",
+    "corp",
+    "ltd",
+    "llc",
+    "labs",
+    "ai",
+    "research",
+    "studios",
+    "technologies",
+    "systems",
+    "software",
+    "papers",
+    "foundation",
+}
 _TYPES = (
     ("reported", r"said|says|reported|according to|a spus|a declarat|potrivit|conform"),
     ("opinion", r"i think|i believe|in my opinion|cred că|consider că|în opinia mea"),
@@ -86,7 +237,29 @@ _STOP_WORDS = (
 _STOP = set(_STOP_WORDS.split())
 
 
-def _facts(text: str) -> tuple[list[dict], str]:
+def _is_place_candidate(
+    candidate: str,
+    start: int,
+    end: int,
+    non_place_names: set[str],
+    non_place_spans: list[tuple[int, int]],
+) -> bool:
+    folded = candidate.casefold()
+    if folded in _NON_PLACE_WORDS or folded in non_place_names:
+        return False
+    tokens = re.split(r"[ -]+", candidate)
+    if tokens[-1].casefold() in _ORG_SUFFIXES:
+        return False
+    if all(token.isupper() for token in tokens) and candidate not in _PLACE_ABBREVS:
+        return False
+    return not any(not (end <= s or start >= e) for s, e in non_place_spans)
+
+
+def _facts(
+    text: str,
+    non_place_names: set[str],
+    non_place_spans: list[tuple[int, int]],
+) -> tuple[list[dict], str]:
     """Mask dates and amounts while retaining law identifiers as subject vocabulary."""
     facts = []
 
@@ -110,9 +283,18 @@ def _facts(text: str) -> tuple[list[dict], str]:
 
     masked = _FACT.sub(record, text)
     for match in _PLACE.finditer(text):
-        facts.append(
-            {"kind": "place", "text": match[1], "start": match.start(1), "end": match.end(1)}
-        )
+        candidate = match[1]
+        if _is_place_candidate(
+            candidate, match.start(1), match.end(1), non_place_names, non_place_spans
+        ):
+            facts.append(
+                {
+                    "kind": "place",
+                    "text": candidate,
+                    "start": match.start(1),
+                    "end": match.end(1),
+                }
+            )
     return sorted(facts, key=lambda item: item["start"]), masked
 
 
@@ -139,10 +321,16 @@ class _Passage:
     amounts: set[str]
 
 
-def _extract(row: dict, dictionary: list, speakers: dict) -> _Passage:
+def _extract(
+    row: dict,
+    entities: list[Entity],
+    dictionary: list,
+    non_place_names: set[str],
+    speakers: dict,
+) -> _Passage:
     text = row["text"]
-    facts, masked = _facts(text)
     mentions = []
+    non_place_spans = []
     for pattern, indices in dictionary:
         for match in pattern.finditer(text):
             mentions.append(
@@ -153,8 +341,11 @@ def _extract(row: dict, dictionary: list, speakers: dict) -> _Passage:
                     "entity_indices": indices,
                 }
             )
+            if any(entities[idx].kind != "place" for idx in indices):
+                non_place_spans.append((match.start(), match.end()))
             if len(mentions) > 100:
                 raise ValueError("More than 100 entity mentions in one passage")
+    facts, masked = _facts(text, non_place_names, non_place_spans)
     if len(facts) > 100:
         raise ValueError("More than 100 facts in one passage")
     speaker = (row["source_id"], row["speaker"])
@@ -205,6 +396,61 @@ def _conflicts(a: _Passage, b: _Passage) -> list[str]:
     return reasons
 
 
+def _cluster_repeats(
+    ids: list[str], rows: list[dict], edges: list[tuple[int, int, float]]
+) -> list[dict]:
+    if not edges:
+        return []
+    parent = list(range(len(ids)))
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for i, j, _ in edges:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            if ri < rj:
+                parent[rj] = ri
+            else:
+                parent[ri] = rj
+
+    components: dict[int, set[int]] = {}
+    component_scores: dict[int, list[float]] = {}
+    for i, j, score in edges:
+        root = find(i)
+        components.setdefault(root, set()).update((i, j))
+        component_scores.setdefault(root, []).append(score)
+
+    clusters = []
+    for root in sorted(components):
+        members = sorted(components[root])
+        member_ids = [ids[idx] for idx in members]
+        if len({rows[idx]["text"] for idx in members}) == 1:
+            clusters.append({"kind": "exact", "evidence_ids": member_ids})
+        else:
+            scores = component_scores[root]
+            clusters.append(
+                {
+                    "kind": "near",
+                    "evidence_ids": member_ids,
+                    "min_similarity": round(min(scores), 4),
+                    "max_similarity": round(max(scores), 4),
+                }
+            )
+    return clusters
+
+
+def _compact_claim(claim: dict) -> dict:
+    item = {"evidence_id": claim["evidence_id"], "kind": claim["kind"]}
+    for key in ("speaker", "mapped_speaker", "published_at", "facts", "mentions"):
+        if claim[key]:
+            item[key] = claim[key]
+    return item
+
+
 def analyze(store: Store, request: AnalysisRequest) -> dict:
     """Return original passages and separately keyed, unverified review candidates."""
     if request.set_id:
@@ -217,13 +463,20 @@ def analyze(store: Store, request: AnalysisRequest) -> dict:
     rows = store.resolve(ids)
     if sum(len(row["text"]) for row in rows) > 100_000:
         raise ValueError("Select at most 100000 characters of evidence")
-    dictionary = _dictionary(request.entities)
+    entities = [Entity(name=e) if isinstance(e, str) else e for e in request.entities]
+    dictionary = _dictionary(entities)
+    non_place_names = {
+        name.casefold()
+        for entity in entities
+        if entity.kind != "place"
+        for name in (entity.name, *entity.aliases)
+    }
     speakers = {(m.source_id, m.speaker): m.name for m in request.speaker_mappings}
     if speakers.keys() - {(row["source_id"], row["speaker"]) for row in rows}:
         raise ValueError("Speaker mapping does not match the selected evidence")
-    passages = [_extract(row, dictionary, speakers) for row in rows]
+    passages = [_extract(row, entities, dictionary, non_place_names, speakers) for row in rows]
     timeline = []
-    repeats = []
+    repeat_edges: list[tuple[int, int, float]] = []
     conflicts = []
     for row, passage in zip(rows, passages, strict=True):
         citation = row["evidence_id"]
@@ -237,14 +490,12 @@ def analyze(store: Store, request: AnalysisRequest) -> dict:
         a, b = passages[i], passages[j]
         pair = [ids[i], ids[j]]
         if rows[i]["text"] == rows[j]["text"]:
-            repeats.append({"kind": "exact", "evidence_ids": pair})
+            repeat_edges.append((i, j, 1.0))
             continue
         if min(len(a.words), len(b.words)) >= 3:
             score = 2 * len(a.words & b.words) / (len(a.words) + len(b.words))
             if score >= request.near_threshold:
-                repeats.append(
-                    {"kind": "near", "evidence_ids": pair, "similarity": round(score, 4)}
-                )
+                repeat_edges.append((i, j, score))
         if reasons := _conflicts(a, b):
             conflicts.append(
                 {
@@ -254,17 +505,37 @@ def analyze(store: Store, request: AnalysisRequest) -> dict:
                     "verification_status": "unverified",
                 }
             )
-    report = {
-        "method": "lexical-v1",
-        "verification_status": "unverified",
-        "partial": partial,
-        "evidence": rows,
-        "entities": [e.model_dump() for e in request.entities],
-        "claims": [p.claim for p in passages],
-        "timeline": sorted(timeline, key=lambda item: item["date"]),
-        "repeated_quotes": repeats,
-        "potential_conflicts": conflicts,
-    }
+    repeats = _cluster_repeats(ids, rows, repeat_edges)
+    if request.format == "compact":
+        compact = render(rows, "compact")
+        report = {
+            "method": "lexical-v1",
+            "format": "compact",
+            "verification_status": "unverified",
+            "partial": partial,
+            "sources": compact["sources"],
+            "videos": compact["videos"],
+            "evidence_columns": compact["columns"],
+            "evidence": compact["items"],
+            "entities": [e.model_dump() for e in entities],
+            "claims": [_compact_claim(p.claim) for p in passages],
+            "timeline": sorted(timeline, key=lambda item: item["date"]),
+            "repeated_quotes": repeats,
+            "potential_conflicts": conflicts,
+        }
+    else:
+        report = {
+            "method": "lexical-v1",
+            "format": "full",
+            "verification_status": "unverified",
+            "partial": partial,
+            "evidence": rows,
+            "entities": [e.model_dump() for e in entities],
+            "claims": [p.claim for p in passages],
+            "timeline": sorted(timeline, key=lambda item: item["date"]),
+            "repeated_quotes": repeats,
+            "potential_conflicts": conflicts,
+        }
     if size(report) > 2_097_152:
         raise ValueError("Analysis exceeds 2 MiB. Select fewer citations")
     return report

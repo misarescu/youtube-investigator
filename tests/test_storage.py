@@ -70,7 +70,12 @@ def test_search_context_page_filters_and_lookup(app):
     assert store.search("zurich")[0]["video_id"] == "ABCDEFGHIJK"
     assert store.search("revenue", channel="' OR 1=1 --") == []
     assert store.search("revenue forecast") == []
-    assert store.search("revenue OR forecast") == []
+    with pytest.raises(ValueError, match="Boolean 'OR'"):
+        store.search("revenue OR forecast")
+    with pytest.raises(ValueError, match="cannot be empty"):
+        store.search("")
+    with pytest.raises(ValueError, match="cannot be empty"):
+        store.search("   ")
     with pytest.raises(ValueError):
         store.search("x " * 31)
     with pytest.raises(ValueError):
@@ -108,7 +113,9 @@ def test_search_modes_preserve_text_ranking_and_filters(app):
     search = app.store.search
     assert [r["text"] for r in search("asistenti")] == [cues[1]]
     assert not search("asistent studiu", source_id=sid)
-    assert not search('"asistent" OR studiu*')
+    assert not search('"asistent" studiu*')
+    with pytest.raises(ValueError, match="Boolean 'OR'"):
+        search('"asistent" OR studiu*')
     for word in ("asistent", "ASISTENȚI", "asistenților"):
         results = search(word, language="ro", word_mode="romanian")
         assert {r["text"] for r in results} == set(cues[:3])
@@ -147,3 +154,24 @@ def test_chapters_versioned_separately_from_speech(app, tmp_path):
     assert app.sources.inspect(item.source_id).chapters[1].title == "Overview"
     track = app.ingest(V, "fiction", track_id="demo-en", chapters=chapters)
     assert app.refresh_source(track.source_id).duplicate
+
+
+def test_equal_start_cues_preserve_input_order(app):
+    cues = [
+        Segment(start=252.0, end=256.0, text="And what a time to be alive!"),
+        Segment(start=252.0, end=253.5, text="[laughter]"),
+        Segment(start=252.0, end=256.0, text="Another simultaneous note"),
+        Segment(start=10.0, end=12.0, text="Earlier cue"),
+    ]
+    receipt = app.ingest(V, "order-test", segments=cues)
+    assert receipt.duplicate_starts == 2
+    transcript = app.store.transcript(receipt.source_id)
+    assert [row["text"] for row in transcript] == [
+        "Earlier cue",
+        "And what a time to be alive!",
+        "[laughter]",
+        "Another simultaneous note",
+    ]
+    assert [row["evidence_id"] for row in transcript] == [
+        f"{receipt.source_id}:{i}" for i in range(1, 5)
+    ]

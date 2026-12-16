@@ -145,7 +145,8 @@ def test_query_groups_do_not_mix_words_across_translations(app, mode):
     assert {hit["start"] for hit in hits} == {0, 1, 4}
     assert len(hits) == 3
     assert search(limit=1, offset=1) == hits[1:2]
-    assert len(search(match="any")) == 5
+    # Multi-word alternatives always match as phrases, even with match="any".
+    assert {hit["start"] for hit in search(match="any")} == {0, 1, 3, 4}
     assert search(language="es") == search(language="ES-mx")
     assert search(language="es")[0]["language"] == "es-MX"
     assert not search(language="es-ES")
@@ -177,3 +178,80 @@ def test_search_bounds_cover_all_alternatives(app, mode):
     with pytest.raises(ValueError):
         app.store.search("予算", word_mode=mode, language="*")
     assert len(app.store.search("予算", alternatives=["字"] * 29, word_mode=mode)) == 1
+
+
+def test_alternatives_phrase_matching_possessives_and_cross_language(app):
+    sid = index(
+        app,
+        [
+            ("en", "DeepMind released a paper"),
+            ("en", "Deep Mind released a paper"),
+            ("en", "Never mind that Deep Seek model"),
+            ("en", "Anthropic's Claude is helpful"),
+            ("en", "It's a sunny morning"),
+            ("en", "OpenAI and Open AI models"),
+            ("ro", "Tu ai dreptate despre buget"),
+            ("en", "Yes or no answer"),
+        ],
+    )
+    hits = app.store.search("DeepMind", alternatives=["Deep Mind"], match="any", source_id=sid)
+    assert {hit["start"] for hit in hits} == {0, 1}
+    for mode in ("exact", "prefix", "substring", "romanian"):
+        pos = app.store.search(
+            "Claude",
+            alternatives=["Anthropic", "Anthropic's"],
+            match="any",
+            word_mode=mode,
+            source_id=sid,
+        )
+        assert {hit["start"] for hit in pos} == {3}
+        oai = app.store.search(
+            "OpenAI",
+            alternatives=["Open AI"],
+            match="any",
+            word_mode=mode,
+            source_id=sid,
+        )
+        assert {hit["start"] for hit in oai} == {5}
+    # Lowercase "or" remains searchable as a regular word; uppercase "OR" gives a hint.
+    assert {hit["start"] for hit in app.store.search("yes or no", source_id=sid)} == {7}
+    with pytest.raises(ValueError, match="match='any'"):
+        app.store.search("DeepMind OR Nvidia", source_id=sid)
+
+
+def test_romanian_and_substring_accent_insensitive_flag(app):
+    sid = index(
+        app,
+        [
+            ("ro", "primărie"),
+            ("ro", "primăria"),
+            ("ro", "primării"),
+            ("ro", "primarie"),
+            ("ro", "dizabilitate"),
+            ("ro", "dizabilități"),
+            ("ro", "primar"),
+            ("ro", "primarii"),
+        ],
+    )
+    # Default accent-sensitive romanian keeps strict distinction.
+    assert {
+        hit["text"] for hit in app.store.search("primarie", word_mode="romanian", source_id=sid)
+    } == {"primarie"}
+    assert {
+        hit["text"]
+        for hit in app.store.search(
+            "primarie", word_mode="romanian", accent_insensitive=True, source_id=sid
+        )
+    } == {"primărie", "primăria", "primării", "primarie", "primarii"}
+    assert {
+        hit["text"]
+        for hit in app.store.search(
+            "dizabilitati", word_mode="romanian", accent_insensitive=True, source_id=sid
+        )
+    } == {"dizabilitate", "dizabilități"}
+    assert {
+        hit["text"]
+        for hit in app.store.search(
+            "dizabilitati", word_mode="substring", accent_insensitive=True, source_id=sid
+        )
+    } == {"dizabilități"}

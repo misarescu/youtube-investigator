@@ -24,8 +24,14 @@ class Settings(BaseSettings):
     max_media_bytes: int = Field(256 * 1024**2, ge=1, le=2 * 1024**3)
     max_media_seconds: int = Field(3600, ge=1, le=14400)
     worker_concurrency: int = Field(1, ge=1, le=8)
+    worker_nice: int = Field(10, ge=0, le=19)
+    whisper_cpu_threads: int = Field(2, ge=1, le=32)
+    ffmpeg_threads: int = Field(1, ge=1, le=16)
+    job_cpu_seconds: int = Field(0, ge=0, le=86400)
     max_queued_jobs: int = Field(1000, ge=1, le=100_000)
     mcp_profile: Literal["essential", "research", "complete"] = "complete"
+    mcp_text_content: Literal["pretty", "compact", "omit"] = "pretty"
+    reader_pool_size: int = Field(4, ge=1, le=32)
     agent_name: str = Field("local", min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.@-]+$")
     max_active_runs: int = Field(16, ge=1, le=256)
     audit_calls: bool = False

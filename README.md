@@ -32,7 +32,7 @@ yt-investigator comments abcdefghijk
 
 Repeat the ingest to see `duplicate: true`. Copy the returned source ID into `yt-investigator transcript SOURCE_ID` or `yt-investigator context SOURCE_ID 10 25`. Resolve an individual citation with `yt-investigator evidence EVIDENCE_ID`. Run `yt-investigator --help` or a subcommand with `--help` for options. The original `python cli.py`, `python server.py` and core imports remain available.
 
-## Multi-agent workspace in v0.10
+## Multi-agent workspace in v0.11
 
 Use a separate local database for each group allowed to access the same evidence. Back up before opening an existing index. The earlier commands and stdio tools remain available. Try this in the persistent fixture shell above:
 
@@ -43,7 +43,7 @@ yt-investigator coordinate '{"action":"create","title":"Check synthetic revenue 
 yt-investigator events '{"after":0,"limit":10}'
 ```
 
-These CLI commands accept one JSON request or `-` for stdin (256 KiB limit). Prefer stdin for sensitive values. In MCP use the underscore spelling and wrap the object in `{"request": …}`. Set `MCP_PROFILE=essential` for six tools, `research` for investigation and analysis, or `complete` (default) for legacy tools and administration. Profiles reduce advertised schemas, **not** access controls. Use the [authenticated service](docs/remote.md) for remote agents. Do not expose the read-only local HTTP API.
+These CLI commands accept one JSON request or `-` for stdin (256 KiB limit). Prefer stdin for sensitive values. In MCP use the underscore spelling and wrap the object in `{"request": …}`. Set `MCP_PROFILE=essential` for six tools, `research` for investigation and analysis, or `complete` (default) for legacy tools and administration. Set `MCP_TEXT_CONTENT=compact` or `omit` to avoid sending a duplicate pretty-printed text copy alongside `structuredContent`. Profiles reduce advertised schemas, **not** access controls. Use the [authenticated service](docs/remote.md) (with `REMOTE_WAL=true` and `READER_POOL_SIZE`) for concurrent or remote agents. Do not expose the read-only local HTTP API.
 
 - [Search, workflow and review](docs/workspace.md) · [Task coordination](docs/coordination.md) · [Shared requests](docs/shared-provider.md) · [Transcription queue](docs/job-sharing.md)
 - [Local semantic search](docs/semantic.md) · [Candidate analysis](docs/analysis.md) · [Anonymous speakers](docs/speakers.md)
@@ -63,10 +63,10 @@ Use [examples/mcp.json](examples/mcp.json) with absolute paths and an existing d
 | investigation_status | Inspect per-query progress, daily counters and a page of merged video IDs with their matching queries. |
 | get_video_metadata, get_comments | YouTube ID or supported URL. Comments are paged top-level comments in plain text. |
 | list_caption_tracks | List track IDs using authorized OAuth access or the fixture. |
-| ingest_video | Provide video, origin and exactly one of file or track_id. Optionally supply chapters, a media language or TXT duration. Set enrich=true for channel and publication date. |
-| ingest_transcript | Provide video, origin and inline segments. Optional chapters, language and enrich=true as above. |
+| ingest_video, ingest_batch | Provide video, origin and exactly one of file or track_id (or batch `items`/`files` under IMPORT_ROOT). Supports JSON, SRT, VTT, YouTube Show transcript TXT, plain TXT and media. Supply `channel`, `title` and `published_at` directly without 30-day expiry, or set `enrich=true` for provider metadata. |
+| ingest_transcript | Provide video, origin and inline segments. Optional chapters, language, caller-supplied `channel`/`title`/`published_at`, or `enrich=true` as above. |
 | list_languages | Count active indexed segments by language tag. Optionally filter by video or source_id. |
-| search_transcripts, find_evidence | Search a query and optional alternatives. Choose match (all or any) and word_mode (exact, prefix, substring or romanian). Optional video, source_id, channel and language filters. |
+| search_transcripts, find_evidence | Search a query and optional phrase-matched alternatives. Choose match (all or any), word_mode (exact, prefix, substring or romanian) and optional accent_insensitive=true. Optional video, source_id, channel and language filters. |
 | get_transcript, get_context | Page one source version in time order. Context returns segments overlapping [start, end) in seconds. |
 | get_evidence | Resolve the exact evidence_id returned by search. |
 | list_sources, get_source | Inspect active versions, chapter headings and deadlines. Filter by video, source_id, extraction_method, added_after and added_before. |
@@ -80,7 +80,7 @@ The v0.1 aliases discover and metadata remain available. Read MCP structuredCont
 
 ### Find words across captions
 
-By default, each result must contain all query words as whole words in one segment. Use `match="any"` to return individual segments containing at least one word. Leave the word OR out of the query because the index treats it as a search term. Use `get_context` around a hit to read adjacent captions. The search never combines separate cues into a quote.
+By default, each result must contain all query words as whole words in one segment. Use `match="any"` to return individual segments containing at least one word from the primary query. Multi-word `alternatives` always match as adjacent phrases (even when `match="any"`), and English possessives like `"Anthropic's"` strip `'s` rather than emitting a lone `"s"` token. Boolean `OR` in query text is rejected with a hint to use `match="any"` or `alternatives`; empty queries return a friendly error. Use `get_context` around a hit to read adjacent captions. The search never combines separate cues into a quote.
 
 For example, pass these arguments to `find_evidence` to find either term in Romanian-language segments.
 
@@ -89,8 +89,8 @@ For example, pass these arguments to `find_evidence` to find either term in Roma
 ```
 
 - `word_mode="exact"` uses SQLite's case and diacritic handling. Use `prefix` to match the beginning of each word.
-- `romanian` checks the spelling in the original segment after expanding common noun forms. It matches `primărie` with `primăria` and `primării`, `dizabilitate` with `dizabilități`, and `asistent` with `asistenți`. A search for `primar` includes `primarii` and excludes `primării`. The rules cover selected endings and can miss inflections. Use `alternatives` for additional spellings, especially if captions omit accents. Use the independent `language` filter to restrict results to Romanian.
-- `substring` finds text inside a longer string, for example `予算` in `政府の予算案`. It ignores case and recognizes canonically equivalent Unicode spellings. Accents remain significant. It scans passages in index order and can be slower than the BM25-ranked modes. Narrow by source or video when possible.
+- `romanian` checks the spelling in the original segment after expanding common noun forms. It matches `primărie` with `primăria` and `primării`, `dizabilitate` with `dizabilități`, and `asistent` with `asistenți`. A search for `primar` includes `primarii` and excludes `primării`. Pass `accent_insensitive=true` (CLI `--accent-insensitive`) to fold diacritics so unaccented queries like `primarie` or `dizabilitati` match accented captions. Use the independent `language` filter to restrict results to Romanian.
+- `substring` finds text inside a longer string, for example `予算` in `政府の予算案`. It ignores case and recognizes canonically equivalent Unicode spellings. Accents remain significant unless `accent_insensitive=true` is set. It scans passages in index order and can be slower than the BM25-ranked modes. Narrow by source or video when possible.
 - An unknown, deleted or expired `source_id` returns an error on transcript, context, inventory and search reads (HTTP 404). An active source with no hits or an exhausted page returns an empty list.
 
 With the persistent demo above, the first command returns both synthetic cues and the second returns just the forecast.
@@ -165,11 +165,11 @@ Use UTF-8. JSON accepts an array or an object containing a segments array. Start
 
 Supply up to 100 optional chapter headings in the JSON file or in either MCP ingest call. Use strictly increasing nonnegative starts and nonblank titles of up to 256 characters. Read them with `get_source` or `yt-investigator source SOURCE_ID`. They are stored separately from spoken evidence and excluded from transcript search. Changing headings creates a new source version.
 
-Ingest receipts report `source_id`, segment count, `duplicate` for repeated imports and `duplicate_starts` for extra cues sharing a start time within the input. All simultaneous cues are retained. The receipt also shows `channel` and `published_at`. Set `enrich=true` (CLI `--enrich`) to fetch both at import time. A previous metadata lookup alone leaves them null. Review [retention](#source-inventory-and-retention) before enabling enrichment. Ingest and refresh receipts include the UTC deadlines `refresh_after` and `expires_at`. Both are null for sources without automatic expiry.
+Ingest receipts report `source_id`, segment count, `duplicate` for repeated imports and `duplicate_starts` for extra cues sharing a start time within the input. All simultaneous cues are retained in input order. The receipt also shows `channel`, `title` and `published_at`. Supply `--channel`, `--title` and `--published-at` (or the matching MCP parameters) on local imports to index metadata without triggering the 30-day API expiry, or set `enrich=true` (CLI `--enrich`) to fetch metadata from the provider (which carries the 30-day API deadline). For multi-file local intake under `IMPORT_ROOT`, use `yt-investigator ingest-batch` or the MCP `ingest_batch` tool with explicit `items` or `files` named `<VIDEO_ID>.<ext>`. Review [retention](#source-inventory-and-retention) before enabling enrichment. Ingest and refresh receipts include the UTC deadlines `refresh_after` and `expires_at`. Both are null for sources without automatic expiry.
 
 Auto-captions can garble names, punctuation and meaning. Check the recording at the cited time before quoting it. Keep proposed corrections separate, or import an authorized reviewed transcript with a distinct origin. Search always returns the original wording from the selected version.
 
-SRT uses HH:MM:SS,mmm timestamps. WebVTT uses a WEBVTT header, a blank line and MM:SS.mmm or HH:MM:SS.mmm times. Separate cues with blank lines. Cue IDs, VTT settings, NOTE/STYLE/REGION blocks, multiline text and leading voice tags are supported. Markup stays in the original text. Malformed or empty cues fail the import. TXT requires `--duration SECONDS` from the source and produces a single whole-recording interval. It provides no word-level timing. Each segment is limited to 20,000 characters.
+SRT uses HH:MM:SS,mmm timestamps. WebVTT uses a WEBVTT header, a blank line and MM:SS.mmm or HH:MM:SS.mmm times. Separate cues with blank lines. Cue IDs, VTT settings, NOTE/STYLE/REGION blocks, multiline text and leading voice tags are supported. Markup stays in the original text. Malformed or empty cues fail the import. `.txt` automatically detects YouTube "Show transcript" panel text (both timestamp-line + text-line and inline `M:SS text` layouts, setting each cue's end to the next strictly greater timestamp and the final cue's end to `--duration` if supplied or `last_start + 1s` otherwise). Plain untimed `.txt` still requires `--duration SECONDS` from the source and produces a single whole-recording interval. Each segment is limited to 20,000 characters.
 
 ### Local transcription
 
@@ -237,7 +237,7 @@ yt-investigator job-status JOB_ID
 
 Submission returns immediately. The worker claims jobs in order. A successful job returns a source ID, language and SHA-256 model revision. After deletion the job's source ID is null. Use `yt-investigator cancel-job JOB_ID` for queued or running work and `yt-investigator retry-job JOB_ID` after correcting a failure. Changed input files require a new submission. Cancellation is final. A lost worker lease becomes a visible failure on the next queue operation after 30 seconds. The synchronous ingest command remains available.
 
-WORKER_CONCURRENCY defaults to 1 (maximum 8). Configure all supervisors on a database consistently. JOB_TIMEOUT defaults to 1,800 seconds per job. JOB_MEMORY_MB defaults to 4,096 MiB. Linux limits address space per process and macOS samples process-group resident memory. Sampling can miss transient spikes. Use a container memory limit for a hard aggregate cap. The existing input, duration, decoder timeout, segment and transcript limits still apply. Jobs retain relative paths and origin while queued, running or retryable. The worker writes no intermediate media or transcript files.
+WORKER_CONCURRENCY defaults to 1 (maximum 8). Configure all supervisors on a database consistently. To keep local machines responsive, `WORKER_NICE` defaults to 10 (POSIX nice level 0–19), `WHISPER_CPU_THREADS` defaults to 2 (1–32), `FFMPEG_THREADS` defaults to 1 (1–16) and optional `JOB_CPU_SECONDS` caps per-job CPU time via `RLIMIT_CPU` (0 disables). JOB_TIMEOUT defaults to 1,800 seconds per job. JOB_MEMORY_MB defaults to 4,096 MiB. Linux limits address space per process and macOS samples process-group resident memory. Sampling can miss transient spikes. Use a container memory limit for a hard aggregate cap. The existing input, duration, decoder timeout, segment and transcript limits still apply. Jobs retain relative paths and origin while queued, running or retryable. The worker writes no intermediate media or transcript files.
 
 ## Source inventory and retention
 
@@ -312,7 +312,7 @@ The last command starts the stdio server. Keep stdin attached without a TTY. The
 
 [.env.example](.env.example) lists configuration. Settings are read from the process environment. No dotenv file is automatically loaded. Defaults are 8 MiB per transcript, 100,000 segments, 256 MiB per media file, 3,600 decoded seconds and a 120-second FFmpeg timeout. Normalized segment data also has to fit the transcript limit. The built-in YouTube provider caches public responses in SQLite for 300 seconds and admits 30 requests per minute across processes sharing the database. OAuth responses are not cached.
 
-Back up existing databases, including schema 4 indexes from v0.4, before first use. Opening one performs a one-way transactional upgrade to schema 10. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
+Back up existing databases, including schema 4–10 indexes, before first use. Opening one performs a one-way transactional upgrade to schema 11. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
 
 
 ## Release checks and license

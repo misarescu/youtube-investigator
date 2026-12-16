@@ -22,7 +22,7 @@ Tokens = tuple[str, ...]
 
 class SemanticRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True)
-    query: str = Field(min_length=1, max_length=1024)
+    query: str = Field(max_length=1024)
     mode: Literal["semantic", "hybrid"] = "hybrid"
     translate_to: Language | None = None
     rerank: bool = False
@@ -63,7 +63,9 @@ def _unit(values: list[float]) -> list[float] | None:
 
 def _load(path: Path | None):
     if path is None:
-        raise ValueError("Semantic search disabled. Configure SEMANTIC_MODEL")
+        raise ValueError(
+            "Semantic search disabled. Configure SEMANTIC_MODEL with a local vector JSON file (see docs/semantic.md)."
+        )
     try:
         data = read_import(path.parent, path.name, 16 * 1024**2)
         model = _Model.model_validate(json.loads(data.decode(), object_pairs_hook=_unique))
@@ -155,6 +157,8 @@ def _candidates(store: Store, request: SemanticRequest, expression: str):
 
 def semantic_search(store: Store, request: SemanticRequest) -> dict:
     """Rank active passages without persisting vectors or altering the source record."""
+    if not request.query.strip():
+        raise ValueError("Search query cannot be empty. Provide at least one word to search.")
     vectors, translations, model = _load(store.settings.semantic_model)
     width = max(map(len, vectors))
     queries = [_tokens(request.query)]

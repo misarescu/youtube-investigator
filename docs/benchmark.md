@@ -59,6 +59,25 @@ TLS and SDK client-side schema validation. It does not exercise broad searches,
 live providers, model inference or concurrent ingestion. The separate stdio
 workload below measures different costs.
 
+### v0.11 pooled HTTP concurrency check
+
+Unlike serial per-client stdio subprocesses (where throughput plateaus around ~40–44 calls/s as client count rises), the shared Streamable HTTP MCP server (`python -m youtube_investigator.remote`) pools warm read-only SQLite connections across requests (`READER_POOL_SIZE`, default 8 in remote mode) and lets reads scale with WAL enabled (`REMOTE_WAL=true`).
+
+```sh
+python scripts/benchmark_service.py --clients 8 --videos 50 --passages-per-video 200 --rounds 10 --period 0.1 --wal --pool-size 8 --require-targets
+python scripts/benchmark_service.py --clients 32 --videos 50 --passages-per-video 200 --rounds 5 --period 0.2 --wal --pool-size 8 --require-targets
+# Add --http outside a network-disabled sandbox to measure loopback TCP via Uvicorn.
+```
+
+On 2026-12-16 (macOS arm64, 10 logical CPUs, Python 3.12.16, SQLite 3.54.1, 10,000 synthetic passages, WAL + 8-connection read pool, in-process ASGI):
+
+| Clients | Targeted search (calls/s · p50 / p95 ms) | Lookup (calls/s · p50 / p95 ms) | Burst search (calls/s · p50 / p95 ms) | Compact byte reduction |
+| ---: | --- | --- | --- | ---: |
+| 8 | 80.6/s · 4.8 / 5.5 ms | 80.6/s · 4.6 / 5.5 ms | 76.5/s · 21.0 / 104.6 ms | 82.8% |
+| 32 | 160.5/s · 3.4 / 4.4 ms | 160.5/s · 3.1 / 4.4 ms | 180.0/s · 54.5 / 148.7 ms | 82.8% |
+
+All calls succeeded with zero errors. Compact results now include clickable `https://youtu.be/{video_id}?t={start}` URLs and a parallel `videos` array while preserving >82% structured byte savings over full records.
+
 ## Reproduce a core or stdio run
 
 ```sh

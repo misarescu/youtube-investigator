@@ -22,7 +22,16 @@ Some tools advertise an open object. Runtime checks such as requiring a segment
 to end after it starts and enforcing mutually exclusive arguments also require
 behavioral tests.
 
-## Replay version 1
+## Replay version 2 (v0.11+)
+
+[The v2 golden sequence](../contracts/v2.json) supersedes the archived [v1 sequence](../contracts/v1.json) for v0.11+:
+
+- Equal-start cues preserve input order as the tiebreaker (previously sorted by `(start, end, text, ...)`). Existing upgraded databases retain their stored hashes and ordinals untouched.
+- `Provenance`, `Receipt`, `Source` and `Evidence` include an optional `title` field.
+- Compact `research_results` rows add a 6th `url` column (`https://youtu.be/{video_id}?t={start}`), a parallel `videos` array, a `truncated` boolean, and `partial` reflects whether more pages or search hits exist.
+- The final unannotated legacy fixture still verifies the v0.1 SHA-256 (`0f88846e4fb0e0e82a7c447317b3c7660b3c1c2f87a9dad5082b7918e1d46927`).
+
+## Replay version 1 (archived v0.10)
 
 [The golden sequence](../contracts/v1.json) contains synthetic data only.
 Never cite it. To compare another implementation, start with an empty database

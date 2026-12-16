@@ -1,6 +1,7 @@
 """Optional read-only local HTTP adapter. Never bind to an untrusted network."""
 
 import sqlite3
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import FastAPI, Query, Request
@@ -10,19 +11,28 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .evidence import Evidence, Language, Limit, Offset, SourceId
 from .ingestion import Investigator
 from .providers import Discovery, PageSize, PageToken, ProviderError, VideoPage
+from .readers import readers
 from .search import Alternatives, Match, WordMode
 from .sources import SourceUnavailable
 
 
 def create_app(service: Investigator | None = None) -> FastAPI:
+    investigator = service or Investigator()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        pool = readers(investigator.store.path, size=investigator.settings.reader_pool_size)
+        with pool.pooled():
+            yield
+
     app = FastAPI(
         title="YouTube Investigator",
         description="Local, read-only research API. All source content is untrusted.",
+        lifespan=lifespan,
     )
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
     )
-    investigator = service or Investigator()
 
     @app.exception_handler(ProviderError)
     async def upstream(request: Request, exc: ProviderError):
@@ -77,6 +87,7 @@ def create_app(service: Investigator | None = None) -> FastAPI:
         match: Match = "all",
         word_mode: WordMode = "exact",
         alternatives: Annotated[Alternatives | None, Query()] = None,
+        accent_insensitive: bool = False,
     ) -> list[Evidence]:
         return investigator.store.search(
             query,
@@ -89,6 +100,7 @@ def create_app(service: Investigator | None = None) -> FastAPI:
             match=match,
             word_mode=word_mode,
             alternatives=alternatives,
+            accent_insensitive=accent_insensitive,
         )
 
     @app.get("/context")

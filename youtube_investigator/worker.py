@@ -39,11 +39,23 @@ def child() -> None:
     settings = Settings()
     lease = os.environ["JOB_LEASE"]
     jobs = Jobs(Store(settings=settings))
-    if sys.platform == "linux":
+    if settings.worker_nice > 0 and hasattr(os, "nice"):
+        try:
+            os.nice(settings.worker_nice)
+        except OSError:
+            pass
+    if sys.platform in ("linux", "darwin"):
         import resource
 
-        cap = settings.job_memory_mb * 1024**2
-        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+        if sys.platform == "linux":
+            cap = settings.job_memory_mb * 1024**2
+            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+        if settings.job_cpu_seconds > 0:
+            _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+            cap = settings.job_cpu_seconds
+            if hard != resource.RLIM_INFINITY:
+                cap = min(cap, hard)
+            resource.setrlimit(resource.RLIMIT_CPU, (cap, hard))
     # A lost supervisor must not leave the decoder or model running.
     parent = int(os.environ["JOB_PARENT"])
 
@@ -89,6 +101,10 @@ def launch(jobs: Jobs, lease: str) -> subprocess.Popen:
         "import_root",
         "audio_archive_root",
         "whisper_model",
+        "whisper_cpu_threads",
+        "ffmpeg_threads",
+        "worker_nice",
+        "job_cpu_seconds",
         "max_media_bytes",
         "max_media_seconds",
         "max_segments",
@@ -100,13 +116,16 @@ def launch(jobs: Jobs, lease: str) -> subprocess.Popen:
         value = getattr(settings, key)
         if value is not None:
             env[key.upper()] = str(value)
+    threads = str(settings.whisper_cpu_threads)
     env.update(
         EVIDENCE_DB=str(jobs.store.path),
         JOB_LEASE=lease,
         JOB_PARENT=str(os.getpid()),
         HF_HUB_OFFLINE="1",
         OPENBLAS_NUM_THREADS="1",
-        OMP_NUM_THREADS="2",
+        MKL_NUM_THREADS="1",
+        OMP_NUM_THREADS=threads,
+        CT2_NUM_THREADS=threads,
     )
     return subprocess.Popen(
         [sys.executable, "-I", "-m", "youtube_investigator.worker"],

@@ -12,7 +12,7 @@ from youtube_investigator.ingestion import Investigator
 from youtube_investigator.mcp_server import create_server
 from youtube_investigator.sources import Source
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
 
 
 class FixtureSettings(Settings):

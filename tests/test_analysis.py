@@ -76,9 +76,12 @@ def test_comparisons_and_version_scoped_speakers(app):
     ids = [first, second, third, fourth, first]
     result = analyze(store, AnalysisRequest(evidence_ids=ids, near_threshold=0.5))
     assert [r["evidence_id"] for r in result["evidence"]] == ids[:-1]
-    exact, near, other = result["repeated_quotes"]
-    assert exact == {"kind": "exact", "evidence_ids": [first, second]}
-    assert near["kind"] == other["kind"] == "near"
+    assert result["format"] == "full"
+    (cluster,) = result["repeated_quotes"]
+    assert cluster["kind"] == "near"
+    assert cluster["evidence_ids"] == [first, second, third]
+    assert cluster["max_similarity"] == 1.0
+    assert 0.5 <= cluster["min_similarity"] < 1.0
     across, within = result["potential_conflicts"]
     assert across["evidence_ids"] == [first, third]
     assert across["reasons"] == ["numerical", "temporal", "promise", "differing_accounts"]
@@ -126,3 +129,48 @@ def test_fail_closed(app):
     app.sources.delete(active[0].split(":")[0], True)
     with pytest.raises(ValueError, match="unavailable"):
         analyze(store, AnalysisRequest(evidence_ids=active))
+
+
+def test_analyze_clusters_compact_entities_and_place_filtering(app):
+    from youtube_investigator.results import size
+
+    store = app.store
+    texts = [
+        "In January at Nvidia and from Deep Mind we saw AI breakthroughs in Cluj.",
+        "What a time to be alive, dear fellow scholars!",
+        "What a time to be alive, dear fellow scholars!",
+        "What a time to be alive, my dear fellow scholars!",
+        "What a time to be alive, dear fellow scholars today!",
+        "In Ianuarie at Acme Corp in Bucharest.",
+    ]
+    ids = _save(store, texts)
+    full = analyze(
+        store,
+        AnalysisRequest(
+            evidence_ids=ids,
+            entities=["Deep Mind", {"name": "Acme Corp", "kind": "organization"}],
+            near_threshold=0.75,
+        ),
+    )
+    assert full["entities"][0] == {"name": "Deep Mind", "kind": "other", "aliases": []}
+    places_0 = [f["text"] for f in full["claims"][0]["facts"] if f["kind"] == "place"]
+    assert places_0 == ["Cluj"]
+    places_5 = [f["text"] for f in full["claims"][5]["facts"] if f["kind"] == "place"]
+    assert places_5 == ["Bucharest"]
+    # 4 similar passages cluster into 1 cluster instead of 6 pairs.
+    assert len(full["repeated_quotes"]) == 1
+    assert full["repeated_quotes"][0]["evidence_ids"] == ids[1:5]
+    compact = analyze(
+        store,
+        AnalysisRequest(
+            evidence_ids=ids,
+            entities=["Deep Mind", {"name": "Acme Corp", "kind": "organization"}],
+            near_threshold=0.75,
+            format="compact",
+        ),
+    )
+    assert compact["format"] == "compact"
+    assert compact["videos"] == ["abcdefghijk"]
+    assert compact["evidence_columns"] == ["source_index", "ordinal", "start", "end", "text", "url"]
+    assert compact["evidence"][0][5] == "https://youtu.be/abcdefghijk?t=0"
+    assert size(compact) < 0.6 * size(full)

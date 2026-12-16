@@ -105,8 +105,10 @@ def validate(
         raise ValueError("Unexpected number of hits")
     for row in rows:
         if phase == "compact":
-            source, ordinal, _, _, text = row
+            source, ordinal, _, _, text, url = row
             citation = f"{result['sources'][source]}:{ordinal}"
+            if result["videos"][source] not in url:
+                raise ValueError("Unexpected compact citation url")
         else:
             citation, text = row["evidence_id"], row["text"]
         if query not in text.split() or not citation:

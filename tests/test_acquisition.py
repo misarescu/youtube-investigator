@@ -271,9 +271,35 @@ def test_upgrade_preserves_citations_and_jobs(tmp_path, broken, version):
     assert store.search("synthetic") == [store.lookup(sid + ":1")]
     assert store.lookup(sid + ":1")["acquisition"] is None
     with closing(store.connect()) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
         assert db.execute("SELECT chapters FROM sources").fetchone()[0] == "[]"
+        assert db.execute("SELECT title,enriched FROM sources").fetchone()[:] == (None, 0)
         assert tuple(db.execute("SELECT input_kind,state FROM media_jobs").fetchone()) == (
             "local",
             "queued",
         )
+
+
+def test_upgrade_v10_to_v11_preserves_citations_and_enriched_flag(tmp_path):
+    path = tmp_path / "v10.db"
+    store = Store(path)
+    sid_plain = store.ingest(V, [ROWS[0].model_dump()], "fixture")["source_id"]
+    sid_enriched = store.save(
+        V,
+        ROWS,
+        Provenance(origin="enriched-demo", channel="Two Minute Papers"),
+        enriched=True,
+    ).source_id
+    # Simulate a schema 10 database before title/enriched columns existed.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("ALTER TABLE sources DROP COLUMN title")
+        db.execute("ALTER TABLE sources DROP COLUMN enriched")
+        db.execute("PRAGMA user_version=10")
+    upgraded = Store(path)
+    assert upgraded.lookup(sid_plain + ":1")["text"] == ROWS[0].text
+    assert upgraded.lookup(sid_enriched + ":1")["channel"] == "Two Minute Papers"
+    with closing(upgraded.connect()) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+        flags = dict(db.execute("SELECT id,enriched FROM sources").fetchall())
+        assert flags == {sid_plain: 0, sid_enriched: 1}

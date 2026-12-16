@@ -20,6 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from .config import Settings, configure_logging
 from .ingestion import Investigator
 from .mcp_server import create_server
+from .readers import readers
 
 HOST = "127.0.0.1"
 Role = Literal["reader", "investigator", "worker", "reviewer", "administrator"]
@@ -57,6 +58,7 @@ class RemoteSettings(Settings):
     evidence_db: Path = Field(...)
     remote_wal: bool = False
     remote_port: int = Field(8765, ge=1024, le=65535)
+    reader_pool_size: int = Field(8, ge=1, le=32)
     remote_actors: tuple[Actor, ...] = Field(min_length=1, max_length=128, repr=False)
 
     @model_validator(mode="after")
@@ -134,10 +136,12 @@ def create_app(settings: RemoteSettings) -> Router:
 
     @asynccontextmanager
     async def lifespan(_: Router):
-        async with AsyncExitStack() as stack:
-            for manager in managers:
-                await stack.enter_async_context(manager.run())
-            yield
+        pool = readers(settings.evidence_db, size=settings.reader_pool_size)
+        with pool.pooled():
+            async with AsyncExitStack() as stack:
+                for manager in managers:
+                    await stack.enter_async_context(manager.run())
+                yield
 
     return Router(
         routes=[Route("/mcp", _Endpoint(host, apps))], lifespan=lifespan, redirect_slashes=False

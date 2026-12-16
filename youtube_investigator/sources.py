@@ -39,9 +39,11 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
-def deadlines(meta: Provenance, stamp: datetime) -> tuple[str | None, ...]:
+def deadlines(
+    meta: Provenance, stamp: datetime, *, enriched: bool = False
+) -> tuple[str | None, ...]:
     if meta.extraction_method == "youtube_captions" or (
-        meta.channel is not None and meta.extraction_method != "fixture"
+        enriched and meta.extraction_method != "fixture"
     ):
         return tuple(
             (stamp + timedelta(days=n)).isoformat(timespec="microseconds") for n in (0, 25, 30)
@@ -182,7 +184,7 @@ class Sources:
                 params.append(date.astimezone(UTC).isoformat())
         sql = (
             """SELECT s.id source_id,s.video video_id,s.added,s.origin,s.language,s.channel,
-            s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,
+            s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,
             s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,s.chapters,
             (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments
             FROM sources s WHERE """
@@ -209,6 +211,17 @@ class Sources:
         if not found:
             raise SourceUnavailable("Source unavailable or expired")
         return found[0]
+
+    def is_enriched(self, source_id: SourceId) -> bool:
+        with closing(self.store.connect()) as db:
+            stamp = read_snapshot(db, source_id)
+            row = db.execute(
+                "SELECT s.enriched FROM sources s WHERE s.id=? AND " + ACTIVE,
+                (source_id, stamp),
+            ).fetchone()
+            if row is None:
+                raise SourceUnavailable("Source unavailable or expired")
+            return bool(row[0])
 
     def delete(self, source_id: SourceId, confirm: bool = False) -> Removal:
         if confirm is not True:

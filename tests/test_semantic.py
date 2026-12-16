@@ -186,3 +186,36 @@ def test_semantic_cli_and_stdio(corpus):
             assert result.structuredContent == expected
 
     asyncio.run(run())
+
+
+def test_build_semantic_model_from_aligned_vec(tmp_path, app):
+    en_vec = tmp_path / "wiki.multi.en.vec"
+    ro_vec = tmp_path / "wiki.multi.ro.vec"
+    en_vec.write_text("2 2\nrevenue 1.0 0.0\nprofits 0.0 1.0\n", encoding="utf-8")
+    ro_vec.write_text("1 2\nvenituri 1.0 0.0\n", encoding="utf-8")
+    out = tmp_path / "model.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/build_semantic_model.py",
+            "--output",
+            str(out),
+            "--name",
+            "Synthetic MUSE",
+            "--vec",
+            str(en_vec),
+            str(ro_vec),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    info = json.loads(result.stdout)
+    assert info["entries"] == 3 and info["dimensions"] == 2
+    app.store.settings.semantic_model = out
+    app.store.ingest("abcdefghijk", [{"text": "Venituri mari", "start": 0, "end": 2}], "demo")
+    found = semantic_search(app.store, SemanticRequest(query="revenue", mode="semantic"))
+    assert found["total"] == 1 and found["items"][0]["cosine"] == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="cannot be empty"):
+        semantic_search(app.store, SemanticRequest(query=""))
