@@ -1,6 +1,6 @@
 # Working on YouTube Investigator
 
-Read README.md, ARCHITECTURE.md and ROADMAP.md before changing behavior. Start with git status and preserve local work. Keep milestones, limitations and reproducible commands current. The first deliverable is an evidence pipeline for agents. Keep inference optional and separate from the source record.
+Start with git status and preserve local work. Read README.md and ARCHITECTURE.md before changing behavior. Check [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and related issues for scope and acceptance criteria. Keep limitations and reproducible commands current. The first deliverable is an evidence pipeline for agents. Keep inference optional and separate from the source record.
 
 ## Engineering conventions
 

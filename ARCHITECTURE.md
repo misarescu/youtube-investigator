@@ -6,7 +6,7 @@ The uncommitted v0.1 tree contained core.py, thin CLI and FastMCP wrappers, a JS
 
 The URL parser accepted unsupported schemes and credentials. Live requests put keys in URLs and lacked bounded responses, caching and quota handling. The CLI opened arbitrary JSON paths. Third-party response shapes, malformed segments and failures lacked consistent validation. V0.1 stored text only inside the FTS virtual table and had no stable per-segment ID. It lacked an offline provider, authorized caption flow, subtitle parsing, media inference, typed MCP outputs and transport tests. Its only declared package was MCP 1.x.
 
-The implementation retained the public entry points and upgraded storage first, then added provider and import boundaries, shared adapters and offline integration tests. See [ROADMAP.md](ROADMAP.md) for what remains.
+The implementation retained the public entry points and upgraded storage first, then added provider and import boundaries, shared adapters and offline integration tests. See [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) for planned work.
 
 ## Runtime boundaries
 
