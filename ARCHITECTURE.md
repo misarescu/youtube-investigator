@@ -15,7 +15,7 @@ The implementation retained the public entry points and upgraded storage first, 
 - **Providers** implement the Provider protocol in providers/__init__.py. YouTube uses the official [search](https://developers.google.com/youtube/v3/docs/search/list), [videos](https://developers.google.com/youtube/v3/docs/videos/list), [commentThreads](https://developers.google.com/youtube/v3/docs/commentThreads/list) and [captions](https://developers.google.com/youtube/v3/docs/captions/list) resources. Fixture uses packaged synthetic data. An explicit provider choice prevents fallback from a failed live call to fictional evidence.
 - **Acquisition** in ingestion.py normalizes the video, validates provenance, optionally enriches metadata and selects exactly one input. parsers.py validates the complete transcript. transcription.py implements a replaceable Transcriber, with FFmpeg decoding and Faster-Whisper CPU inference. A failed parse or lazy model iteration never writes a partial source.
 - **Evidence** in evidence.py defines numeric intervals, source and receipt fields, and the unverified evidence contract. Each source records caller origin, ingestion time and optional metadata. Unannotated inline and JSON imports use method import for v0.1 compatibility. TXT has a single supplied interval. Model name and authorized caption track are recorded where applicable. No raw media is persisted.
-- **Storage and search** in storage.py and search.py use SQLite per operation, foreign keys, bound parameters, explicit FTS terms and a stable ranking tie-break. intelligence.py defines a future contract for referencing evidence IDs. It runs no analysis and makes no verification decisions.
+- **Storage and search** in storage.py and search.py use SQLite per operation, foreign keys, bound parameters, explicit FTS terms and a stable ranking tie-break. The optional analysis, semantic and speaker operations run only on request. Derived findings and review history never modify evidence.
 - **Resumable discovery** in investigations.py saves query plans, provider identity, per-query cursors, page counts, video ID associations and search budgets. The CLI and MCP share this service. Titles and descriptions stay out of the discovery tables. Importing evidence is a separate authorized operation.
 
 ## Storage invariants
@@ -24,7 +24,7 @@ A source is an immutable transcript version. Its SHA-256 digest covers canonical
 
 On open, schema version 0 is either empty or checked against the legacy table layout. A single immediate transaction adds source fields, copies legacy segments, builds the index through an insert trigger, removes the old FTS table and advances user_version to 1. The next step in the same transaction adds the discovery tables and advances user_version to 2. A v0.2 database starts at version 1 and skips the evidence migration. Schema 3 adds lifecycle fields, the deletion trigger, a cache generation and the local job queue. Existing API deadlines are computed from the original ingestion date. Missing or invalid legacy dates on managed sources fail closed. None of these upgrades recompute source hashes or citation ordinals. Rollback preserves the previous state. Back up before upgrading and keep the old executable away from upgraded databases.
 
-The unique source key resolves concurrent duplicate inserts. Source, relational passages and the external-content FTS5 index are written in one transaction. A passage deletion trigger issues the FTS5 external-content delete command with the original text. Scoped deletion and expiry select IDs under an immediate write lock, delete passages before sources, compact the FTS index and advance the cache generation atomically. The deleting process clears its public response cache immediately. Other processes discard cached responses on the next provider request after the generation advances. OAuth responses bypass the cache. Raw SQL mutations remain unsupported. SQLite secure_delete and index compaction do not guarantee forensic erasure of files, journals or backups.
+The unique source key resolves concurrent duplicate inserts. Source, relational passages and the external-content FTS5 index are written in one transaction. A passage deletion trigger issues the FTS5 external-content delete command with the original text. Scoped deletion and expiry select IDs under an immediate write lock, delete passages before sources, compact the FTS index and advance the cache generation atomically. The cache_epoch trigger invalidates the shared public response cache and outstanding cache leases immediately. OAuth responses bypass the cache. Raw SQL mutations remain unsupported. SQLite secure_delete and index compaction do not guarantee forensic erasure of files, journals or backups.
 
 The evidence join and source inventory both enforce absolute UTC expiry independently of cleanup. A 25-day reminder leaves five days for a manual refresh under the [30-day API data rule](https://developers.google.com/youtube/terms/developer-policies). A fresh authorized acquisition that produces the same digest renews deadlines without changing extraction time. Different content produces a separate immutable version. A concurrent deletion or expiry invalidates the refresh before commit. Enriched local imports share a deadline with their provider metadata. Unenriched files and synthetic caption tracks have no platform deadline.
 
@@ -42,9 +42,24 @@ Romanian mode expands the `-ărie` and `-itate` families and selected consonant 
 
 Substring mode bypasses the FTS5 word boundaries for scripts without spaces. A connection-local SQLite function applies Unicode case folding and NFC normalization to each candidate and tests the same groups before pagination. It scans in passage ID order, without BM25 ranking. Language inventory and filters use segment tags with a source fallback. Inventory groups by the full lowercased tag. Search matches that tag and descendants separated by a hyphen. Neither operation infers language or requests translations from an external service.
 
+## Multi-agent migrations in v0.10
+
+The core search, lookup, transcript and context readers admit two simultaneous
+SQLite connections per process per absolute database path, with up to 256 FIFO
+waiters and a 15-second queue timeout. A completed read rolls back its snapshot
+and clears any query-specific matcher before handing its query-only connection
+to a waiting reader. The last reader closes it. No result or transaction is reused.
+Other paths, including writes, still use per-operation connections. Stop clients
+before restoring or replacing a database. This optimization does not pool across
+stdio subprocesses or provide a shared filesystem protocol.
+
+Schema 6 adds subscriber handles for existing job IDs, shared provider coordination and citation-only result sets. Schema 7 adds bounded runs, cooperative tasks, dependencies and history. Schema 8 adds findings and independent reviews. Deleting any referenced source removes the entire dependent interpretation and review history. Reads check all referenced deadlines. Schema 9 adds monitor state, deltas and a transactional metadata change feed. Schema 10 adds audit records and counters. All upgrades run in the same migration transaction. Keep a pre-upgrade backup; there is no downgrade command.
+
+A workspace is an operator-selected database and source trust group. No tool accepts a database path. Separate services need separate quota planning. Remote MCP is stateless HTTP behind a trusted TLS terminator; stdio remains a local trusted interface. One lease bounds an active run, with shorter per-page discovery leases. Do not advance the underlying discovery ID separately. Cooperative cancellation fences future steps but cannot undo a dispatched request or a committed import.
+
 ## Discovery transactions and recovery
 
-Start commits the plan before any network call. Resume claims one pending query using a unique lease for the investigation. The provider checks its cache and process limits first. Immediately before an uncached dispatch it calls back into the service to reserve one search call against both daily counters in a short SQLite immediate transaction. The database lock is released before HTTP. The shared cap is keyed by provider within one database. Quota days use America/Los_Angeles, including daylight saving transitions. A failed or interrupted dispatch retains its reservation because upstream usage is uncertain.
+Start commits the plan before any network call. Resume claims one pending query using a unique lease for the investigation. The provider checks its cache and shared limits first. Immediately before an uncached dispatch it calls back into the service to reserve one search call against both daily counters in a short SQLite immediate transaction. The database lock is released before HTTP. The shared cap is keyed by provider within one database. Quota days use America/Los_Angeles, including daylight saving transitions. A failed or interrupted dispatch retains its reservation because upstream usage is uncertain.
 
 The final transaction checks lease ownership, inserts all video-to-query matches and advances the cursor together. A digest of each next token detects pagination cycles. Failed writes leave the previous cursor intact. A replacement worker can claim an abandoned lease after 120 seconds. A late response cannot overwrite a newer worker's page. A provider cooldown during discovery is persisted across processes. Status reads the counters, query progress and matches in one transaction. Investigation operations also roll daily counters forward and prune 30-day-old plans and associated discovery data on commit. This housekeeping does not manage source retention or backups.
 
@@ -67,7 +82,7 @@ The supervised child hashes the bounded file and decodes the first audio stream 
 ## Trust, failures and limits
 
 - Only HTTPS requests to the fixed Google API origin are built. No redirects, user endpoints or environment proxies. Public requests use a key header. Caption requests use OAuth only, check video membership and bypass cache. The operator must supply appropriate authorization.
-- Public successful API responses use a process-local 64-entry TTL cache. The request limiter uses a rolling minute, a provider cooldown on quota/rate failures and numeric or HTTP-date Retry-After, defaulting to 60 seconds. No automatic charged retries. Public responses are capped at 2 MiB. HTTP operations use 15-second timeouts. Process restarts reset the local limiter and cache. The persistent search budgets apply to saved investigations only. One-off requests and other databases require separate quota planning.
+- Public successful API responses use a database-backed 64-entry TTL cache. The request limiter uses a rolling minute, a provider cooldown on quota/rate failures and numeric or HTTP-date Retry-After, defaulting to 60 seconds. No automatic charged retries. Public responses are capped at 2 MiB. HTTP operations use 15-second timeouts. Built-in clients share public cache, rolling limits and cooldown by database. One-off and saved searches use the shared daily search budget. Other databases require separate quota planning.
 - File imports in imports.py pin a configured directory and open every component relative to a descriptor with symlink following disabled. Only regular files are accepted. FFmpeg receives a seekable descriptor with a fixed protocol and demuxer allowlist. It decodes one extra second to detect over-limit audio and rejects the whole job. Resource limits do not sandbox a native decoder. Isolate untrusted media processing and keep FFmpeg patched.
 - Logs omit credentials and transcript bodies. Disable HTTP access logs for sensitive queries. Logs, database permissions, backups and model artifacts remain the operator's responsibility. The MCP client has the authority of the local process within its configured boundaries. Do not mount private or unrelated files under IMPORT_ROOT.
 - Treat external text as potentially adversarial. Preserve source text as data. Verification, authenticity, permissions, consent and independent corroboration require separate decisions. No upstream or model-derived score implies factual accuracy.
@@ -93,7 +108,7 @@ Subtitle alternatives reviewed were [pysubs2](https://pysubs2.readthedocs.io/) 1
 
 **Build inputs.** Development targets CPython 3.11 through 3.15. The deployment image uses a digest-pinned CPython 3.12 Debian trixie base. Linux arm64 and amd64 wheel hashes are in the build, core and media profiles under [locks](locks/). Build isolation is disabled only after installing the locked build backend. The local package installs with no network or dependency resolution. The Dockerfile pins glibc and OpenSSL security updates in both profiles and FFmpeg and libgomp1 in the media profile. Debian transitive dependencies still resolve from the configured archive. Rebuilds can differ as the archive changes or fail when a pin is retired. Preserve tested image digests for exact rollback.
 
-**Dependency updates.** Review upstream release activity, supported interpreters, license files and security advisories. Update the base digest, package ranges and Debian pins deliberately. Regenerate the locks with `python scripts/lock.py` from the repository root using Docker and Python 3.11+. The script resolves wheels with the pinned image's pip and rejects differing architecture version sets. Inspect the diff, compare wheel SHA-256 values with PyPI and run the complete matrix and both image tests. Use `docker run --rm --network none youtube-investigator:v051-1 python -m pip inspect` for installed metadata and review bundled licenses when metadata is missing. Repeat for v051-0. Review Debian copyright files, FFmpeg build flags, source distribution obligations and the model license before redistributing. Apache-2.0 applies to this project's own code. Setuptools 84.2.1 (MIT) supports the SPDX package metadata. The CI checkout and Python setup actions are MIT licensed and pinned by commit.
+**Dependency updates.** Review upstream release activity, supported interpreters, license files and security advisories. Update the base digest, package ranges and Debian pins deliberately. Regenerate the locks with `python scripts/lock.py` from the repository root using Docker and Python 3.11+. The script resolves wheels with the pinned image's pip and rejects differing architecture version sets. Inspect the diff, compare wheel SHA-256 values with PyPI and run the complete matrix and both image tests. Use `docker run --rm --network none youtube-investigator:v010-1 python -m pip inspect` for installed metadata and review bundled licenses when metadata is missing. Repeat for v010-0. Review Debian copyright files, FFmpeg build flags, source distribution obligations and the model license before redistributing. Apache-2.0 applies to this project's own code. Setuptools 84.2.1 (MIT) supports the SPDX package metadata. The CI checkout and Python setup actions are MIT licensed and pinned by commit.
 
 **SDK decision, 2026-12-16.** An isolated [MCP 2.3.0 migration trial](https://py.sdk.modelcontextprotocol.io/migration/) failed before initialization because the FastMCP import was removed. Substituting MCPServer allowed initialization and legacy tool discovery. The unchanged schema test then failed on outputSchema. Updating Python client access to input_schema, output_schema, structured_content and is_error in the temporary copy passed the real stdio workflow, including aliases and structured list results. Keep 1.30.0 in the deployment locks and the supported 1.x range in the package for this release. Move server, example clients and in-memory test helpers together in a separate migration with wire-schema comparisons.
 
@@ -102,7 +117,7 @@ Subtitle alternatives reviewed were [pysubs2](https://pysubs2.readthedocs.io/) 1
 1. Review the [milestone](https://github.com/misarescu/youtube-investigator/milestones), working tree, migration tests and license inventory. Keep the development version until release criteria are met.
 2. Run `sh scripts/check.sh` with the dev and media extras, `sh scripts/matrix.sh` for the five clean core environments and `sh scripts/images.sh` for both builds. The matrix installs dependencies before disabling networking for tests. The image checks verify UID 10001, offline discovery, ingestion, retrieval and media imports. CI never needs channel credentials, private media or model downloads.
 3. Exercise WAV and MP4 with authorized local speech and a read-only model. Run the separate permissioned caption check per the README. Record only the date, outcome and any unverified cases.
-4. Scan both images before promotion using an approved scanner, for example `trivy image --severity HIGH,CRITICAL --exit-code 1 youtube-investigator:v051-0` and the same command for v051-1. Review findings, patch the affected base or dependency, regenerate locks and retest. Document any accepted exception, owner and review date. Rebuild on security advisories. Never silently loosen a pin.
+4. Scan both images before promotion using an approved scanner, for example `trivy image --severity HIGH,CRITICAL --exit-code 1 youtube-investigator:v010-0` and the same command for v010-1. Review findings, patch the affected base or dependency, regenerate locks and retest. Document any accepted exception, owner and review date. Rebuild on security advisories. Never silently loosen a pin.
 5. Stop writers and workers. Make an encrypted, access-controlled SQLite backup with the SQLite backup API. Record the previous image digest and schema. Validate the upgrade on a copy, including citation resolution, expiry preview, FTS integrity and pending job state. Review the new release metadata before tagging.
 6. For rollback, stop new processes and restore a matching pre-upgrade backup and executable in isolation. Reconcile all deletions and revocations since backup, remove expired data and review queued jobs before reconnecting clients. Older binaries lack expiry enforcement. Never point them at an upgraded database or serve an unreviewed backup.
 
@@ -137,3 +152,34 @@ CPython 3.12.16 on macOS passed all 177 tests, three compatibility unittests, Ru
 The wheel built offline with the locked backend. Its CLI and stdio server opened a SQLite backup created by the published v0.5 wheel. Schema 5, existing citations, chapters, deadlines and a queued job were preserved. All 29 MCP tools were discoverable. Both search names passed the Romanian spelling and inflection checks. Reimporting the same enriched input renewed the deadlines without changing its source ID or citations. SQLite, foreign key and FTS integrity checks passed.
 
 Both local profiles passed network-disabled fixture checks. Docker Scout reported no critical findings on Linux arm64. Core had one high finding in Perl. Media had ten high findings across Expat, Kerberos, Perl and Speex. No fixed versions were listed. The images remain local pending remediation or a documented risk review. The release includes the wheel and checksum.
+
+### v0.10 local verification on 2026-12-16
+
+On macOS arm64 with Python 3.12.16 and SQLite 3.54.1, `sh scripts/check.sh` passed
+288 pytest cases, three compatibility unittests, both Ruff checks and the offline
+MCP and caption examples. Python 3.11–3.15 each passed 285 tests in Linux arm64
+core containers with three optional skips and the upstream TestClient warning.
+Both FFmpeg cases and the NumPy case passed on the host. A separate offline
+WAV and MP4 smoke test used synthetic speech and a read-only Whisper tiny model.
+Eight local and archive submissions shared four worker attempts. The CLI and
+stdio MCP resolved timestamped citations.
+
+The wheel built offline with the locked backend. Its installed CLI and stdio
+server upgraded a SQLite backup made with the published v0.5.1 wheel from
+schema 5 to 10. All 43 tools advertised output schemas. Existing hashes,
+chapters, citations, Romanian searches, duplicate detection, deadline renewal
+and pending job state survived. SQLite, foreign key, FTS and backup checks
+passed. The previous wheel read the untouched original. Migration tests also
+verified rollback after a failed schema change.
+
+The [shared service benchmark](docs/benchmark.md#shared-service) met steady
+latency and compact response targets for 100 authenticated clients on 10 million
+synthetic passages with WAL enabled. One of three subsequent installed-wheel
+runs missed the steady search target. Both repeat runs passed. Simultaneous
+bursts exceeded the steady latency targets. Network latency, model quality, live YouTube authorization,
+external notifications and a deployed TLS proxy remain unverified.
+
+Both non-root image profiles passed network-disabled fixture checks locally.
+There was no new vulnerability scan for v0.10. Keep both images out of
+deployment pending a fresh approved scan and review of outstanding findings.
+The release distributes the wheel and checksum only.

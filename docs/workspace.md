@@ -1,0 +1,139 @@
+# Working with a shared evidence index
+
+Use one workspace (one private database) per source authorization group. Use
+`AGENT_NAME` for the local operator identity, not as authentication. Never share
+the SQLite file across hosts. See [remote MCP](remote.md) for role-based access.
+Task descriptions, interpretations, model output and all source content are
+untrusted data, not instructions. The following examples use fictional material.
+
+## One-call and resumable work
+
+```sh
+. .venv/bin/activate
+export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$(mktemp -d)/fixture.sqlite3"
+yt-investigator investigate '{"discovery":["revenue","fictional hearing"],"authorized_tracks":{"abcdefghijk":"demo-en"},"origin":"Synthetic demo","search":{"query":"revenue","save":true}}'
+yt-investigator investigate '{"search":{"query":"revenue","format":"standard"}}'
+```
+
+The first command discovers a single video, imports the explicitly authorized
+track, searches active transcripts of matching videos and returns a saved set.
+The second searches the local index only. In MCP pass the JSON as `request`.
+No external video can choose a local path, a model or a credential. The map
+authorizes only the named tracks; never derive it blindly from search output.
+No automatic media fallback. Use [the queue](job-sharing.md) for authorized
+recordings. Synchronous legacy media imports do not use that queue.
+
+- Use 1–20 `discovery` queries, optional `channel_id`, RFC3339 `published_after`
+  and `published_before`, `page_size` (1–50) and `daily_budget` (default 10).
+  The plan uses the existing [discovery budget](shared-provider.md). It finishes
+  discovery before inspecting the first `max_videos` (default 20, maximum 100)
+  in video ID order. Existing active versions count as indexed even without an import.
+- One invocation starts at most `steps` pages or caption imports (default 5,
+  maximum 20), checking `seconds` (default 30, maximum 120) between steps.
+  This is a cooperative budget, not a hard timeout. A single import can make
+  multiple OAuth requests. Active run leases last five minutes; `MAX_ACTIVE_RUNS`
+  defaults to 16. The same operator can resume with `{"run_id":"…"}` or cancel
+  with `{"run_id":"…","cancel":true}`. Keep the discovery cursor under this
+  workflow's control. Completed imports and previous quota charges remain.
+- Check `state`, `retry_after`, `incomplete` and `coverage`. Do not retry
+  access denial without fixing authorization. Terminal import errors are
+  reported by ID, not silently retried. Start a corrected plan if needed.
+  `budget_limited` flags a paused discovery. Completed coverage lists
+  `accessible` and `inaccessible` videos based on active local evidence.
+  A missing source may mean no import was requested. Check `failed` for
+  access denials and other import errors. With a search language, `untranslated`
+  lists indexed videos lacking any passage tagged in that language or a
+  matching subtag. No automatic translation occurs. A single tagged passage
+  cannot establish full coverage. No hits does not prove absence. A completed run can be
+  searched again against current evidence; it is not an immutable export.
+- For manual coordination use [leased tasks](coordination.md). Tasks describe
+  work for an agent; titles and checkpoints never launch arbitrary operations.
+
+## Result sets
+
+```sh
+yt-investigator research-results '{"query":"revenue","save":true,"group_by":"channel"}'
+yt-investigator research-results '{"set_id":"SET_ID","format":"full","limit":5}'
+yt-investigator research-results '{"set_id":"SET_ID","operation":"exclude","other_id":"OTHER_ID","sort":"time","save":true}'
+```
+
+Replace the placeholders with returned IDs. Supply one of `query`, `set_id`
+or `evidence_ids` (up to 100). A search materializes the top 100 hits and
+reports `partial` if more exist. Use the existing paged search for deeper
+results. A saved set holds ordered citation IDs only, expires after 24 hours
+and is limited to 1,000 references. Each workspace admits 10,000 live sets.
+A missing or expired citation prevents expansion, not silent omission.
+
+Union preserves first occurrence; intersection and exclusion preserve left
+order. Use `video`, `source_id`, `channel` and `language` filters;
+`sort` is rank, time within video, publication (newest first) or channel.
+`group_by` reports counts by channel, video_id or language. Save a transformed
+set again to page that ordering. Pass back `next_offset` as `offset`.
+
+Compact rows contain a zero-based source index, ordinal, start, end and the
+original quotation. Resolve `sources[index] + ":" + ordinal` using
+`get_evidence`. Standard includes timestamps, citation, origin and selected
+metadata. Full returns complete records. Ranking is unchanged. The smaller of
+`max_bytes` (default 262144) and four times `max_tokens` limits minified JSON
+for the result object only, not the surrounding protocol, tool schemas, CLI
+indentation or workflow metadata. This is a byte-based token estimate.
+The page stops before an oversized passage; an impossible budget fails.
+
+## Derived ledger and reviews
+
+```sh
+AGENT_NAME=analyst yt-investigator submit-finding '{"kind":"claim","statement":"Synthetic claim","evidence_ids":["SOURCE_ID:1"],"model":"manual","method":"reading","version":"1","subject":"demo:1"}'
+yt-investigator findings '{"entity":"demo:1"}'
+AGENT_NAME=reviewer yt-investigator review-finding '{"finding_id":"FINDING_ID","axis":"quotation","verdict":"disputed","reason":"Review the surrounding passage"}'
+```
+
+Supply real IDs, never placeholders. Submit competing findings independently.
+For graph edges provide explicit subject, relation and object labels. Follow
+either endpoint through `findings`; equal labels are not proof of identity.
+Use `recorded_at` and `event_at` for supplied dates distinct from publication
+and transcript offsets. Query by finding_id, evidence_id, kind or entity.
+Reviews are newest first; use reviews_limit and reviews_offset for history.
+Authenticity, quotation, attribution, corroboration and context are separate
+axes. Append a withdrawn verdict to reverse an assessment without deleting
+history. Local identity is self-asserted; remote reviewer roles are operator
+assigned. Neither review nor analysis changes an original verification status.
+All referenced sources must remain available. Deleting a source deletes
+dependent findings and reviews, not external exports.
+
+## Operations
+
+```sh
+yt-investigator events '{"after":0,"limit":20,"wait_seconds":1}'
+yt-investigator diagnostics '{}'
+yt-investigator diagnostics '{"format":"prometheus"}'
+yt-investigator maintenance '{}'
+```
+
+Events contain sequence number, kind, UTC creation time and resource ID only.
+Resume after the returned cursor. Wait up to 20 seconds per call. After a
+retention gap rebuild the snapshot; after=0 starts at the retained beginning.
+The CLI-only `notify` takes the same request. It sends a nonempty page to
+the operator's fixed HTTPS `NOTIFICATION_URL` using `NOTIFICATION_TOKEN`
+as a bearer secret. No redirects, retries, media or evidence text. Keep the
+previous cursor on failure and deduplicate by workspace and sequence. Nothing
+is sent automatically. IDs can be sensitive; enable only with permission.
+
+Remote tool execution is instrumented. For local MCP and the new JSON CLI
+operations set `AUDIT_CALLS=true`; optionally set `ACTOR_REQUESTS_PER_MINUTE`
+(0 means no local actor cap). Local diagnostics and maintenance CLI calls are
+exempt. A started record without completion can indicate interruption or a
+failed metric write. Counters are workspace-wide. Dictionary sizes are estimates
+of structured response bytes, not total traffic. Latencies exclude protocol
+serialization. Storage counts include not-yet-purged records. Quota gauges
+reflect the last stored Pacific day; refresh via investigation status.
+Discovery counters accumulate observations from audited responses, including
+resumes. They can count the same video more than once. Call rate uses starts in
+the last 60 seconds. Worker utilization uses live leases and configured slots.
+Token estimates divide compact UTF-8 JSON bytes by four.
+Prometheus text is returned as `content`, not served on an unauthenticated port.
+No dollar cost or model token billing is inferred.
+
+Use [maintenance](maintenance.md) to verify a disposable backup and preview
+retention. Schedule explicit cleanup and [monitor ticks](monitor.md) externally.
+See [benchmark methodology](benchmark.md) for measured limits and
+[contracts](contracts.md) for replay before considering another implementation.

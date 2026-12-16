@@ -23,9 +23,11 @@ from .evidence import (
     source_url,
     video_id,
 )
+from .readers import readers
 from .search import Alternatives, Match, WordMode, search_clause
 
 log = logging.getLogger(__name__)
+SOURCE_ID = TypeAdapter(SourceId)
 _SELECT = (
     """SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,
     coalesce(p.language,s.language) language,s.video,s.origin,s.added,s.channel,s.published_at,
@@ -53,7 +55,7 @@ def migrate(db: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version in (1, 2, 3, 4, 5):
+    if version in range(1, 11):
         expected = {"sources", "passages", "transcript_fts"}
         if version >= 2:
             expected.update(
@@ -67,6 +69,24 @@ def migrate(db: sqlite3.Connection) -> None:
             )
         if version >= 3:
             expected.update({"cache_epoch", "media_jobs"})
+        if version >= 6:
+            expected.update(
+                {
+                    "result_sets",
+                    "provider_cache",
+                    "provider_flights",
+                    "provider_requests",
+                    "job_subscribers",
+                }
+            )
+        if version >= 7:
+            expected.update({"tasks", "task_dependencies", "task_events", "runs"})
+        if version >= 8:
+            expected.update({"findings", "finding_refs", "reviews"})
+        if version >= 9:
+            expected.update({"monitors", "monitor_history", "changes", "feed_state"})
+        if version >= 10:
+            expected.update({"audit_log", "counters"})
         if not expected <= tables:
             raise RuntimeError("Not a YouTube Investigator database")
     elif version == 0:
@@ -84,6 +104,37 @@ def migrate(db: sqlite3.Connection) -> None:
     if version < 5:
         db.execute("ALTER TABLE sources ADD COLUMN chapters TEXT NOT NULL DEFAULT '[]'")
         db.execute("PRAGMA user_version=5")
+    if version < 6:
+        from . import jobs, results
+        from .providers import shared
+
+        for statement in (*jobs.SCHEMA, *shared.SCHEMA, *results.SCHEMA):
+            db.execute(statement)
+        db.execute("PRAGMA user_version=6")
+    if version < 7:
+        from . import coordination, workflow
+
+        for statement in (*coordination.SCHEMA, *workflow.SCHEMA):
+            db.execute(statement)
+        db.execute("PRAGMA user_version=7")
+    if version < 8:
+        from . import findings
+
+        for statement in findings.SCHEMA:
+            db.execute(statement)
+        db.execute("PRAGMA user_version=8")
+    if version < 9:
+        from . import events, monitor
+
+        for statement in (*monitor.SCHEMA, *events.SCHEMA):
+            db.execute(statement)
+        db.execute("PRAGMA user_version=9")
+    if version < 10:
+        from . import operations
+
+        for statement in operations.SCHEMA:
+            db.execute(statement)
+        db.execute("PRAGMA user_version=10")
 
 
 def _create_lifecycle(db: sqlite3.Connection) -> None:
@@ -321,18 +372,21 @@ class Store:
     ) -> list[dict]:
         if not 1 <= limit <= 500 or not 0 <= offset <= 10_000_000:
             raise ValueError("Invalid page size or offset")
-        with closing(self.connect()) as db:
+        with readers(self.path).read() as db:
             stamp = sources.read_snapshot(db, source_id)
             if matcher is not None:
                 # Normalize each candidate once, before SQL pagination. No changes to the index.
                 db.create_function("matches_query", 1, matcher, deterministic=True)
-            return [
+            rows = [
                 self.evidence(row)
                 for row in db.execute(
                     _SELECT + clause + " LIMIT ? OFFSET ?",
                     [stamp, *params, limit, offset],
                 )
             ]
+            if matcher is not None:
+                db.create_function("matches_query", 1, None)
+            return rows
 
     def search(
         self,
@@ -354,6 +408,12 @@ class Store:
             query, video, channel, language, source_id, match, word_mode, alternatives
         )
         return self._read(clause, params, limit, offset, source_id, matcher)
+
+    def search_window(
+        self, query: str, *, videos: list[str] | None = None, **filters
+    ) -> list[dict]:
+        clause, params, matcher = search_clause(query, videos=videos, **filters)
+        return self._read(clause, params, 101, 0, filters.get("source_id"), matcher)
 
     def context(
         self, source_id: str, start: float, end: float, limit: int = 100, offset: int = 0
@@ -383,8 +443,30 @@ class Store:
             raise ValueError("Expected source_id:ordinal")
         rows = self._read(
             "WHERE s.id=? AND p.ordinal=?",
-            [TypeAdapter(SourceId).validate_python(sid), int(ordinal)],
+            [SOURCE_ID.validate_python(sid), int(ordinal)],
             1,
             0,
         )
         return rows[0] if rows else None
+
+    def resolve(self, evidence_ids: list[str]) -> list[dict]:
+        if len(evidence_ids) > 1000:
+            raise ValueError("At most 1000 citations per batch")
+        rows = []
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            stamp = sources.read_snapshot(db, None)
+            for evidence_id in evidence_ids:
+                source, _, ordinal = evidence_id.partition(":")
+                if not ordinal.isascii() or not ordinal.isdecimal() or len(ordinal) > 9:
+                    raise ValueError("Expected source_id:ordinal")
+                row = db.execute(
+                    _SELECT + "WHERE s.id=? AND p.ordinal=?", (stamp, source, int(ordinal))
+                ).fetchone()
+                if row is None:
+                    raise sources.SourceUnavailable("Citation unavailable or expired")
+                evidence = self.evidence(row)
+                if evidence["evidence_id"] != evidence_id:
+                    raise ValueError("Noncanonical citation")
+                rows.append(evidence)
+        return rows

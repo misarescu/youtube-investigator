@@ -152,9 +152,16 @@ def search_clause(
     match: Match = "all",
     word_mode: WordMode = "exact",
     alternatives: Alternatives | None = None,
+    videos: list[str] | None = None,
 ) -> tuple[str, list[Any], Callable[[str], bool] | None]:
     conditions = []
     params: list[Any] = []
+    if videos is not None:
+        if len(videos) > 100:
+            raise ValueError("Too many videos")
+        marks = ",".join("?" for _ in videos)
+        conditions.append(f"s.video IN ({marks})" if videos else "0")
+        params.extend(video_id(value) for value in videos)
     for field, value in (
         ("s.video", video_id(video) if video is not None else None),
         ("s.channel", channel),

@@ -1,0 +1,358 @@
+{
+  "contract_version": 1,
+  "provider": "fixture",
+  "calls": [
+    {
+      "name": "discover",
+      "arguments": {
+        "query": "revenue"
+      },
+      "isError": false,
+      "structuredContent": {
+        "videos": [
+          {
+            "video_id": "abcdefghijk",
+            "title": "Fictional revenue hearing",
+            "channel": "Synthetic Research Channel",
+            "channel_id": "UC0000000000000000000000",
+            "published_at": "2025-01-15T12:00:00Z",
+            "url": "https://www.youtube.com/watch?v=abcdefghijk"
+          }
+        ],
+        "next_page_token": null
+      }
+    },
+    {
+      "name": "metadata",
+      "arguments": {
+        "video": "abcdefghijk"
+      },
+      "isError": false,
+      "structuredContent": {
+        "id": "abcdefghijk",
+        "snippet": {
+          "title": "Fictional revenue hearing",
+          "channelTitle": "Synthetic Research Channel",
+          "channelId": "UC0000000000000000000000",
+          "publishedAt": "2025-01-15T12:00:00Z",
+          "description": "Synthetic fixture only. Never cite as real evidence."
+        }
+      }
+    },
+    {
+      "name": "ingest_transcript",
+      "arguments": {
+        "video": "https://youtu.be/abcdefghijk",
+        "origin": "Synthetic fixture only",
+        "segments": [
+          {
+            "start": 18,
+            "end": 24,
+            "text": "Bugetul rămâne incert.",
+            "language": "ro"
+          },
+          {
+            "start": 12.5,
+            "end": 18,
+            "text": "  The fictional budget doubled.  ",
+            "speaker": "Demo",
+            "confidence": 0.75
+          },
+          {
+            "start": 12.5,
+            "end": 13,
+            "text": "A budget question."
+          }
+        ],
+        "language": "en",
+        "chapters": [
+          {
+            "start": 12.5,
+            "title": "Synthetic budget hearing"
+          }
+        ]
+      },
+      "isError": false,
+      "structuredContent": {
+        "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35",
+        "segments": 3,
+        "duplicate": false,
+        "duplicate_starts": 1,
+        "channel": null,
+        "published_at": null,
+        "refresh_after": null,
+        "expires_at": null
+      }
+    },
+    {
+      "name": "ingest_transcript",
+      "arguments": {
+        "video": "https://youtu.be/abcdefghijk",
+        "origin": "Synthetic fixture only",
+        "segments": [
+          {
+            "start": 18,
+            "end": 24,
+            "text": "Bugetul rămâne incert.",
+            "language": "ro"
+          },
+          {
+            "start": 12.5,
+            "end": 18,
+            "text": "  The fictional budget doubled.  ",
+            "speaker": "Demo",
+            "confidence": 0.75
+          },
+          {
+            "start": 12.5,
+            "end": 13,
+            "text": "A budget question."
+          }
+        ],
+        "language": "en",
+        "chapters": [
+          {
+            "start": 12.5,
+            "title": "Synthetic budget hearing"
+          }
+        ]
+      },
+      "isError": false,
+      "structuredContent": {
+        "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35",
+        "segments": 3,
+        "duplicate": true,
+        "duplicate_starts": 1,
+        "channel": null,
+        "published_at": null,
+        "refresh_after": null,
+        "expires_at": null
+      }
+    },
+    {
+      "name": "get_source",
+      "arguments": {
+        "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35"
+      },
+      "isError": false,
+      "structuredContent": {
+        "origin": "Synthetic fixture only",
+        "channel": null,
+        "published_at": null,
+        "language": "en",
+        "extraction_method": "import",
+        "track_id": null,
+        "model": null,
+        "model_revision": null,
+        "acquisition": null,
+        "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35",
+        "video_id": "abcdefghijk",
+        "added": "2026-12-16T15:43:18.906329+00:00",
+        "segments": 3,
+        "chapters": [
+          {
+            "start": 12.5,
+            "title": "Synthetic budget hearing"
+          }
+        ],
+        "refreshed_at": null,
+        "refresh_after": null,
+        "expires_at": null
+      }
+    },
+    {
+      "name": "search_transcripts",
+      "arguments": {
+        "query": "doubled",
+        "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35"
+      },
+      "isError": false,
+      "structuredContent": {
+        "result": [
+          {
+            "origin": "Synthetic fixture only",
+            "channel": null,
+            "published_at": null,
+            "language": "en",
+            "extraction_method": "import",
+            "track_id": null,
+            "model": null,
+            "model_revision": null,
+            "acquisition": null,
+            "start": 12.5,
+            "end": 18.0,
+            "text": "  The fictional budget doubled.  ",
+            "speaker": "Demo",
+            "confidence": 0.75,
+            "evidence_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35:2",
+            "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35",
+            "video": "abcdefghijk",
+            "video_id": "abcdefghijk",
+            "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "added": "2026-12-16T15:43:18.906329+00:00",
+            "extracted_at": "2026-12-16T15:43:18.906329+00:00",
+            "verification_status": "unverified",
+            "related_entities": [],
+            "related_claims": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "get_evidence",
+      "arguments": {
+        "evidence_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35:2"
+      },
+      "isError": false,
+      "structuredContent": {
+        "origin": "Synthetic fixture only",
+        "channel": null,
+        "published_at": null,
+        "language": "en",
+        "extraction_method": "import",
+        "track_id": null,
+        "model": null,
+        "model_revision": null,
+        "acquisition": null,
+        "start": 12.5,
+        "end": 18.0,
+        "text": "  The fictional budget doubled.  ",
+        "speaker": "Demo",
+        "confidence": 0.75,
+        "evidence_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35:2",
+        "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35",
+        "video": "abcdefghijk",
+        "video_id": "abcdefghijk",
+        "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
+        "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+        "added": "2026-12-16T15:43:18.906329+00:00",
+        "extracted_at": "2026-12-16T15:43:18.906329+00:00",
+        "verification_status": "unverified",
+        "related_entities": [],
+        "related_claims": []
+      }
+    },
+    {
+      "name": "get_context",
+      "arguments": {
+        "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35",
+        "start": 18,
+        "end": 19
+      },
+      "isError": false,
+      "structuredContent": {
+        "result": [
+          {
+            "origin": "Synthetic fixture only",
+            "channel": null,
+            "published_at": null,
+            "language": "ro",
+            "extraction_method": "import",
+            "track_id": null,
+            "model": null,
+            "model_revision": null,
+            "acquisition": null,
+            "start": 18.0,
+            "end": 24.0,
+            "text": "Bugetul rămâne incert.",
+            "speaker": null,
+            "confidence": null,
+            "evidence_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35:3",
+            "source_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35",
+            "video": "abcdefghijk",
+            "video_id": "abcdefghijk",
+            "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=18s",
+            "added": "2026-12-16T15:43:18.906329+00:00",
+            "extracted_at": "2026-12-16T15:43:18.906329+00:00",
+            "verification_status": "unverified",
+            "related_entities": [],
+            "related_claims": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "research_results",
+      "arguments": {
+        "request": {
+          "query": "budget",
+          "alternatives": [
+            "bugetul"
+          ],
+          "sort": "time",
+          "format": "compact",
+          "limit": 2
+        }
+      },
+      "isError": false,
+      "structuredContent": {
+        "format": "compact",
+        "total": 3,
+        "partial": false,
+        "verification_status": "unverified",
+        "next_offset": 2,
+        "sources": [
+          "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35"
+        ],
+        "columns": [
+          "source_index",
+          "ordinal",
+          "start",
+          "end",
+          "text"
+        ],
+        "items": [
+          [
+            0,
+            1,
+            12.5,
+            13.0,
+            "A budget question."
+          ],
+          [
+            0,
+            2,
+            12.5,
+            18.0,
+            "  The fictional budget doubled.  "
+          ]
+        ]
+      }
+    },
+    {
+      "name": "get_evidence",
+      "arguments": {
+        "evidence_id": "e1effd500cd0079eddcce02c1a44a9bc2e1e43f22ed90fc136bc50d4dccbfb35:4"
+      },
+      "isError": true,
+      "structuredContent": null
+    },
+    {
+      "name": "ingest_transcript",
+      "arguments": {
+        "video": "abcdefghijk",
+        "origin": "Synthetic legacy fixture",
+        "segments": [
+          {
+            "start": 0,
+            "end": 1,
+            "text": "Legacy fixture."
+          }
+        ]
+      },
+      "isError": false,
+      "structuredContent": {
+        "source_id": "0f88846e4fb0e0e82a7c447317b3c7660b3c1c2f87a9dad5082b7918e1d46927",
+        "segments": 1,
+        "duplicate": false,
+        "duplicate_starts": 0,
+        "channel": null,
+        "published_at": null,
+        "refresh_after": null,
+        "expires_at": null
+      }
+    }
+  ]
+}

@@ -177,7 +177,7 @@ def test_in_flight_page_does_not_lock_store_or_dispatch_twice():
 
 def test_failed_cursor_write_rolls_back_page_and_recovers_lease(clock):
     clock[0] += 60  # Keep both attempts on the same Pacific quota day.
-    service = remote(lambda _: page(V))
+    service = remote(lambda _: page(V), youtube_cache_seconds=0)
     key = service.start(["test"]).investigation_id
     with closing(service.store.connect()) as db, db:
         db.execute("""CREATE TRIGGER broken BEFORE UPDATE OF pages ON discovery_queries

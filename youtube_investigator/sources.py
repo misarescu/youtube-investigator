@@ -80,6 +80,34 @@ class Sources:
         self.store = store
         self.invalidate = invalidate
 
+    def indexed_videos(self, videos: list[str], language: Language | None = None) -> list[str]:
+        if not videos:
+            return []
+        if len(videos) > 100:
+            raise ValueError("Too many videos")
+        ids = [video_id(value) for value in videos]
+        marks = ",".join("?" for _ in ids)
+        language_filter = ""
+        tags = []
+        if language is not None:
+            tag = TypeAdapter(Language).validate_python(language).lower()
+            tags = [tag, tag + "-*"]
+            language_filter = """ AND EXISTS (
+                SELECT 1 FROM passages p WHERE p.source_id=s.id AND
+                (lower(coalesce(p.language,s.language))=? OR
+                 lower(coalesce(p.language,s.language)) GLOB ?))"""
+        with closing(self.store.connect()) as db:
+            active = {
+                row[0]
+                for row in db.execute(
+                    f"SELECT DISTINCT s.video FROM sources s WHERE s.video IN ({marks}) AND "
+                    + ACTIVE
+                    + language_filter,
+                    (*ids, read_snapshot(db, None), *tags),
+                )
+            }
+        return [value for value in ids if value in active]
+
     def list_languages(
         self,
         video: str | None = None,

@@ -221,7 +221,7 @@ def test_lost_permission_or_lease_discards_results(archive, owner_archive, event
 
 
 @pytest.mark.parametrize("broken", [False, True])
-@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("version", [3, 4, 5])
 def test_upgrade_preserves_citations_and_jobs(tmp_path, broken, version):
     path = tmp_path / "previous.db"
     sid = version_id(V, Provenance(origin="fixture"), ROWS)
@@ -241,11 +241,16 @@ def test_upgrade_preserves_citations_and_jobs(tmp_path, broken, version):
             "INSERT INTO media_jobs(id,video,state,created) VALUES(?,?,'queued',0)",
             ("a" * 32, V),
         )
-        if version == 4:
+        if version >= 4:
             db.execute("ALTER TABLE sources ADD COLUMN acquisition TEXT")
             db.execute("ALTER TABLE media_jobs ADD COLUMN input_kind TEXT NOT NULL DEFAULT 'local'")
             db.execute("PRAGMA user_version=4")
-        if broken and version == 4:
+        if version == 5:
+            db.execute("ALTER TABLE sources ADD COLUMN chapters TEXT NOT NULL DEFAULT '[]'")
+            db.execute("PRAGMA user_version=5")
+        if broken and version == 5:
+            db.execute("CREATE TABLE result_sets(conflict TEXT)")
+        elif broken and version == 4:
             db.execute("ALTER TABLE sources ADD COLUMN chapters TEXT")
         elif broken:
             db.execute("ALTER TABLE media_jobs ADD COLUMN input_kind TEXT")
@@ -255,7 +260,10 @@ def test_upgrade_preserves_citations_and_jobs(tmp_path, broken, version):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == version
             columns = {r[1] for r in db.execute("PRAGMA table_info(sources)")}
-            assert ("acquisition" in columns) == (version == 4)
+            assert ("acquisition" in columns) == (version >= 4)
+            assert not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='job_subscribers'"
+            ).fetchone()
             assert db.execute("SELECT id FROM sources").fetchone()[0] == sid
         return
     store = Store(path)
@@ -263,7 +271,7 @@ def test_upgrade_preserves_citations_and_jobs(tmp_path, broken, version):
     assert store.search("synthetic") == [store.lookup(sid + ":1")]
     assert store.lookup(sid + ":1")["acquisition"] is None
     with closing(store.connect()) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert db.execute("SELECT chapters FROM sources").fetchone()[0] == "[]"
         assert tuple(db.execute("SELECT input_kind,state FROM media_jobs").fetchone()) == (
             "local",

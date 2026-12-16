@@ -15,6 +15,6 @@ ENV PATH="/venv/bin:$PATH"
 RUN python -m venv /venv && python -m pip install --no-cache-dir -e '.[dev]'
 DOCKER
     COPYFILE_DISABLE=1 tar --format=ustar -cf - cli.py core.py server.py test_core.py example.json \
-        tests/*.py examples/*.py scripts/*.py scripts/check.sh | \
+        tests/*.py examples/*.py scripts/*.py scripts/check.sh contracts/*.json | \
         docker run --rm --network none -i "$image" sh -ec 'tar xf -; python -V; sh scripts/check.sh'
 done

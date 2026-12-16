@@ -25,6 +25,7 @@ from . import (
     Video,
     VideoPage,
 )
+from .shared import Shared
 
 log = logging.getLogger(__name__)
 BASE = "https://www.googleapis.com/youtube/v3/"
@@ -82,9 +83,41 @@ def video_page(result: dict) -> VideoPage:
         raise ProviderError(INVALID) from None
 
 
+def _decode(data: bytes) -> dict:
+    try:
+        result = json.loads(data)
+        if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+            raise ProviderError(INVALID)
+        return result
+    except (ValueError, RecursionError):
+        raise ProviderError(INVALID) from None
+
+
+def _metadata(data: dict, video: str) -> dict:
+    if not data["items"]:
+        raise ProviderError("Video unavailable or private", 404)
+    item = data["items"][0]
+    if (
+        not isinstance(item, dict)
+        or item.get("id") != video
+        or not isinstance(item.get("snippet"), dict)
+    ):
+        raise ProviderError(INVALID)
+    return item
+
+
+def _comments(data: dict) -> CommentPage:
+    try:
+        comments = [item["snippet"]["topLevelComment"] for item in data["items"]]
+        return CommentPage(comments=comments, next_page_token=data.get("nextPageToken"))
+    except (KeyError, TypeError, ValueError):
+        raise ProviderError(INVALID) from None
+
+
 class YouTube:
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None):
         self.settings = settings
+        self.shared: Shared | None = None
         self.transport = transport
         self.lock = threading.Lock()
         self.requests: deque[float] = deque()
@@ -94,6 +127,8 @@ class YouTube:
         self.cache: OrderedDict[tuple, tuple[float, bytes]] = OrderedDict()
 
     def clear_cache(self) -> None:
+        if self.shared:
+            self.shared.clear()
         with self.lock:
             self.cache.clear()
             self.generation = -1
@@ -176,15 +211,41 @@ class YouTube:
                 else "Set YOUTUBE_API_KEY for discovery or select the fixture provider",
                 503,
             )
-        key = (resource, tuple(sorted(params.items())))
-        cached = self._reserve(key, not oauth and not fresh, reserve)
-        if cached is not None:
-            return cached
         headers = (
             {"Authorization": "Bearer " + secret.get_secret_value()}
             if oauth
             else {"X-Goog-Api-Key": secret.get_secret_value()}
         )
+        if self.shared:
+
+            def download() -> bytes:
+                body = self._download(resource, params, headers, oauth)
+                if not oauth:
+                    result = _decode(body)
+                    if resource == "search":
+                        video_page(result)
+                    elif resource == "videos":
+                        _metadata(result, params["id"])
+                    else:
+                        _comments(result)
+                    for credential in (
+                        self.settings.youtube_api_key,
+                        self.settings.youtube_oauth_token,
+                    ):
+                        if credential and credential.get_secret_value().encode() in body:
+                            raise ProviderError(INVALID)
+                return body
+
+            return self.shared.request(
+                resource, params, download, oauth=oauth, reserve=reserve, fresh=fresh
+            )
+        key = (resource, tuple(sorted(params.items())))
+        cached = self._reserve(key, not oauth and not fresh, reserve)
+        if cached is not None:
+            return cached
+        return self._download(resource, params, headers, oauth)
+
+    def _download(self, resource: str, params: dict, headers: dict, oauth: bool) -> bytes:
         cap = self.settings.max_transcript_bytes if oauth else 2 * 1024**2
         try:
             with (
@@ -215,6 +276,12 @@ class YouTube:
     ) -> dict:
         if resource not in {"search", "videos", "commentThreads", "captions"}:
             raise ValueError("Unsupported YouTube resource")
+        if self.shared:
+            return _decode(
+                self._request(
+                    resource, params, oauth=resource == "captions", reserve=reserve, fresh=fresh
+                )
+            )
         epoch = self.cache_epoch()
         with self.lock:
             if self.generation != epoch:
@@ -223,12 +290,7 @@ class YouTube:
         data = self._request(
             resource, params, oauth=resource == "captions", reserve=reserve, fresh=fresh
         )
-        try:
-            result = json.loads(data)
-            if not isinstance(result, dict) or not isinstance(result.get("items"), list):
-                raise ProviderError(INVALID)
-        except (ValueError, RecursionError):
-            raise ProviderError(INVALID) from None
+        result = _decode(data)
         if resource != "captions" and self.settings.youtube_cache_seconds:
             with self.lock:
                 key = (resource, tuple(sorted(params.items())))
@@ -248,19 +310,9 @@ class YouTube:
 
     def metadata(self, video: str, *, fresh: bool = False) -> dict:
         v = video_id(video)
-        items = self.api("videos", fresh=fresh, part="snippet,contentDetails,statistics", id=v)[
-            "items"
-        ]
-        if not items:
-            raise ProviderError("Video unavailable or private", 404)
-        item = items[0]
-        if (
-            not isinstance(item, dict)
-            or item.get("id") != v
-            or not isinstance(item.get("snippet"), dict)
-        ):
-            raise ProviderError(INVALID)
-        return item
+        return _metadata(
+            self.api("videos", fresh=fresh, part="snippet,contentDetails,statistics", id=v), v
+        )
 
     def comments(self, video: str, limit: int = 10, page_token: str | None = None) -> CommentPage:
         params = {
@@ -271,12 +323,7 @@ class YouTube:
         }
         if page_token:
             params["pageToken"] = TypeAdapter(PageToken).validate_python(page_token)
-        data = self.api("commentThreads", **params)
-        try:
-            comments = [item["snippet"]["topLevelComment"] for item in data["items"]]
-            return CommentPage(comments=comments, next_page_token=data.get("nextPageToken"))
-        except (KeyError, TypeError, ValueError):
-            raise ProviderError(INVALID) from None
+        return _comments(self.api("commentThreads", **params))
 
     def tracks(self, video: str) -> list[Track]:
         v = video_id(video)

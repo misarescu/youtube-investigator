@@ -1,0 +1,63 @@
+# Portable evidence contracts
+
+From the repository root with the editable dev install active, run
+
+```sh
+python scripts/contracts.py > /tmp/yt-investigator-contracts-v1.json
+python -m pytest -q tests/test_contracts.py
+```
+
+The exporter creates a temporary fixture database and lists the complete stdio
+profile using the default limits. It ignores operator settings. It writes one
+sorted JSON document to stdout. Archive that output with the revision and
+dependency versions being compared. SDK and Pydantic upgrades can change the
+generated schemas.
+
+Each entry in `tools` is keyed by tool name and contains the advertised
+`inputSchema` for MCP arguments and `outputSchema` for `structuredContent`.
+`models` provides standalone serialization schemas for evidence, source
+inventory, provenance, ingest receipts, segments and chapters. Treat each
+schema as its own JSON Schema document when resolving local `$ref` values.
+Some tools advertise an open object. Runtime checks such as requiring a segment
+to end after it starts and enforcing mutually exclusive arguments also require
+behavioral tests.
+
+## Replay version 1
+
+[The golden sequence](../contracts/v1.json) contains synthetic data only.
+Never cite it. To compare another implementation, start with an empty database
+and the [fictional provider data](../youtube_investigator/providers/fixture.json).
+Run every entry in `calls` in order in the same workspace. Pass `name` and
+`arguments` to MCP tools/call. Compare `isError` and `structuredContent` as
+JSON, including nulls, original whitespace, array order and the `result`
+wrapper for lists. Error message wording and transport request IDs are outside
+the comparison.
+
+The only variable value is the ingestion instant. Bind the UTC `added` value
+from `get_source` to the recorded instant for that source. Require every
+`added` and `extracted_at` on its evidence to agree before substituting the
+recorded instant. Compare all other fields directly.
+
+- The repeated import must retain the source hash and both simultaneous cues.
+  The second occurrence changes the duplicate flag. The final unannotated
+  import checks the legacy hash. Its SHA-256 input is the following exact
+  UTF-8 line without a trailing newline.
+
+  ```json
+  ["abcdefghijk", "Synthetic legacy fixture", [[0.0, 1.0, "Legacy fixture."]]]
+  ```
+
+- The search alias and citation lookup return the same unverified passage.
+  Its fractional start is preserved and the link uses whole seconds. Context
+  beginning at 18 seconds excludes the cue ending there.
+- In compact rows, join `sources[source_index]`, a colon and the one-based
+  ordinal to recover the citation. The source index is zero-based.
+  `next_offset` points to the first omitted item. Missing citations must fail.
+
+`contract_version` is independent of the database schema and package release.
+Keep existing vectors for compatible additions. For incompatible changes,
+retain the earlier vectors, add a new version and document the migration.
+The tests compare the export with real stdio discovery and replay these
+selected calls. They do not establish parity for every tool, live providers,
+media inference or database upgrades. See the [release and rollback
+checklist](../ARCHITECTURE.md#release-and-rollback) for upgrade verification.

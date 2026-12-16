@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..evidence import video_id
 from . import CommentPage, Discovery, ProviderError, Track, VideoPage
+from .shared import Shared
 from .youtube import video_page
 
 
@@ -12,11 +13,14 @@ class Fixture:
     """One explicitly fictional, local video with an authorized caption track."""
 
     def __init__(self):
+        self.shared: Shared | None = None
         self.data = json.loads(Path(__file__).with_name("fixture.json").read_text(encoding="utf-8"))
 
     def search(self, filters: Discovery, *, reserve: Callable[[], None] | None = None) -> VideoPage:
         if reserve:
             reserve()  # Simulate one search call in the isolated fixture budget.
+        elif self.shared:
+            self.shared.fixture_search()
         s = self.data["snippet"]
         published = datetime.fromisoformat(s["publishedAt"])
         text = " ".join(s.values()).casefold()

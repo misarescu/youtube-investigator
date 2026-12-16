@@ -32,6 +32,25 @@ yt-investigator comments abcdefghijk
 
 Repeat the ingest to see `duplicate: true`. Copy the returned source ID into `yt-investigator transcript SOURCE_ID` or `yt-investigator context SOURCE_ID 10 25`. Resolve an individual citation with `yt-investigator evidence EVIDENCE_ID`. Run `yt-investigator --help` or a subcommand with `--help` for options. The original `python cli.py`, `python server.py` and core imports remain available.
 
+## Multi-agent workspace in v0.10
+
+Use a separate local database for each group allowed to access the same evidence. Back up before opening an existing index. The earlier commands and stdio tools remain available. Try this in the persistent fixture shell above:
+
+```sh
+yt-investigator investigate '{"discovery":["revenue"],"authorized_tracks":{"abcdefghijk":"demo-en"},"origin":"Synthetic demo","search":{"query":"revenue","save":true}}'
+yt-investigator research-results '{"query":"revenue","format":"compact","max_tokens":500}'
+yt-investigator coordinate '{"action":"create","title":"Check synthetic revenue statements"}'
+yt-investigator events '{"after":0,"limit":10}'
+```
+
+These CLI commands accept one JSON request or `-` for stdin (256 KiB limit). Prefer stdin for sensitive values. In MCP use the underscore spelling and wrap the object in `{"request": …}`. Set `MCP_PROFILE=essential` for six tools, `research` for investigation and analysis, or `complete` (default) for legacy tools and administration. Profiles reduce advertised schemas, **not** access controls. Use the [authenticated service](docs/remote.md) for remote agents. Do not expose the read-only local HTTP API.
+
+- [Search, workflow and review](docs/workspace.md) · [Task coordination](docs/coordination.md) · [Shared requests](docs/shared-provider.md) · [Transcription queue](docs/job-sharing.md)
+- [Local semantic search](docs/semantic.md) · [Candidate analysis](docs/analysis.md) · [Anonymous speakers](docs/speakers.md)
+- [Monitoring](docs/monitor.md) · [Reports and audits](docs/reports.md) · [Offline benchmark](docs/benchmark.md) · [Maintenance](docs/maintenance.md) · [Portable contracts](docs/contracts.md)
+
+For large groups, use the shared service on local storage. With write-ahead logging enabled, 100 authenticated clients searching 10 million synthetic passages sustained 100 requests per second. Targeted searches took 13.4 ms at p95 and citation lookups took 8.9 ms. Bursts of 100 simultaneous calls took about 286 ms at p95. See the [benchmark](docs/benchmark.md) for reproduction steps, response sizes and the limits of this in-process measurement.
+
 ## Connect an agent
 
 Use [examples/mcp.json](examples/mcp.json) with absolute paths and an existing database parent directory. Configure environment variables in the client or its launcher. Use a dedicated, read-only import directory containing only authorized files. Omit IMPORT_ROOT to disable MCP file access. Start `yt-investigator-mcp` as a child process using stdio. Protocol messages use stdout and logs use stderr.
@@ -119,7 +138,7 @@ yt-investigator investigation-status "$id" --limit 10 --offset 0
 
 Expect one fictional video matching both queries. Each resume advances the pending query with the fewest completed pages, breaking ties in input order. While state is `ready`, resume explicitly for another page. Once `complete`, page through the results in video ID order. Results can move between pages during discovery. Use the resulting IDs with metadata and authorized ingestion tools separately.
 
-The [YouTube quota schedule](https://developers.google.com/youtube/v3/determine_quota_cost) assigns one search call per uncached page in a dedicated daily bucket. Each investigation defaults to 10 calls per Pacific day. Set DISCOVERY_DAILY_BUDGET for the shared cap across investigations in one database and provider (default 100). A lower cap takes effect immediately, increases wait until the next Pacific day. The fixture simulates charges separately. These counters exclude one-off discovery, other databases, metadata and captions. Allow for other users of the same Google project.
+The [YouTube quota schedule](https://developers.google.com/youtube/v3/determine_quota_cost) assigns one search call per uncached page in a dedicated daily bucket. Each investigation defaults to 10 calls per Pacific day. Set DISCOVERY_DAILY_BUDGET for the shared cap across investigations in one database and provider (default 100). A lower cap takes effect immediately, increases wait until the next Pacific day. The fixture simulates charges separately. The shared counter includes one-off discovery but excludes other databases, metadata and captions. Allow for other users of the same Google project.
 
 - For `budget_exhausted`, wait until midnight Pacific time. For `cooldown`, respect retry_after in seconds and check upstream quota before retrying. Failed requests can consume quota.
 - For `running`, check status again. After an interrupted request, the two-minute lease must expire before another attempt. The original reservation remains charged.
@@ -291,9 +310,9 @@ The last command starts the stdio server. Keep stdin attached without a TTY. The
 
 ## Operations
 
-[.env.example](.env.example) lists configuration. Settings are read from the process environment. No dotenv file is automatically loaded. Defaults are 8 MiB per transcript, 100,000 segments, 256 MiB per media file, 3,600 decoded seconds and a 120-second FFmpeg timeout. Normalized segment data also has to fit the transcript limit. The provider caches public responses in memory for 300 seconds and admits 30 requests per minute per process. Short-lived CLI invocations do not share these controls.
+[.env.example](.env.example) lists configuration. Settings are read from the process environment. No dotenv file is automatically loaded. Defaults are 8 MiB per transcript, 100,000 segments, 256 MiB per media file, 3,600 decoded seconds and a 120-second FFmpeg timeout. Normalized segment data also has to fit the transcript limit. The built-in YouTube provider caches public responses in SQLite for 300 seconds and admits 30 requests per minute across processes sharing the database. OAuth responses are not cached.
 
-Back up existing databases, including schema 4 indexes from v0.4, before first use. Opening one performs a one-way transactional upgrade to schema 5. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
+Back up existing databases, including schema 4 indexes from v0.4, before first use. Opening one performs a one-way transactional upgrade to schema 10. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable. Keep fixture and live indexes separate. Use only a trusted local MCP client. See [architecture](ARCHITECTURE.md), [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones) and [engineering conventions](AGENTS.md).
 
 
 ## Release checks and license

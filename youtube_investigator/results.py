@@ -1,0 +1,220 @@
+"""Bounded, citation-only snapshots. Never persist a second copy of evidence."""
+
+import json
+import time
+from collections import Counter
+from contextlib import closing
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .evidence import Language, Limit, Offset, SourceId, video_id
+from .operations import savings
+from .search import Alternatives, Match, WordMode
+from .storage import Store
+
+SCHEMA = (
+    """CREATE TABLE result_sets(
+        id TEXT PRIMARY KEY, expires REAL NOT NULL, citations TEXT NOT NULL, partial INTEGER NOT NULL)""",
+    "CREATE INDEX results_expiry ON result_sets(expires)",
+)
+SetId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+Citation = Annotated[str, Field(pattern=r"^[0-9a-f]{64}:[1-9][0-9]{0,8}$")]
+Format = Literal["compact", "standard", "full"]
+
+
+class ResultRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    query: str | None = Field(None, min_length=1, max_length=1024)
+    alternatives: Alternatives | None = None
+    word_mode: WordMode = "exact"
+    match: Match = "all"
+    evidence_ids: list[Citation] | None = Field(None, min_length=1, max_length=100)
+    set_id: SetId | None = None
+    operation: Literal["union", "intersection", "exclude"] | None = None
+    other_id: SetId | None = None
+    video: str | None = Field(None, max_length=2048)
+    source_id: SourceId | None = None
+    channel: str | None = Field(None, max_length=256)
+    language: Language | None = None
+    sort: Literal["rank", "time", "publication", "channel"] = "rank"
+    group_by: Literal["channel", "video_id", "language"] | None = None
+    format: Format = "compact"
+    limit: Limit = 20
+    offset: Offset = 0
+    save: bool = False
+    max_bytes: int = Field(262144, ge=512, le=2097152)
+    max_tokens: int | None = Field(None, ge=128, le=524288)
+
+    @model_validator(mode="after")
+    def check_inputs(self):
+        if sum(value is not None for value in (self.query, self.set_id, self.evidence_ids)) != 1:
+            raise ValueError("Supply query, set_id or evidence_ids")
+        if bool(self.operation) != bool(self.other_id):
+            raise ValueError("Supply operation and other_id together")
+        if not self.query and (
+            self.alternatives is not None or self.word_mode != "exact" or self.match != "all"
+        ):
+            raise ValueError("Search controls require query")
+        if self.video is not None:
+            self.video = video_id(self.video)
+        return self
+
+
+def size(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def save_set(store: Store, ids: list[str], partial: bool = False) -> str:
+    if len(ids) > 1000:
+        raise ValueError("Result set exceeds 1000 citations; narrow the filters")
+    key = uuid4().hex
+    with closing(store.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        db.execute("DELETE FROM result_sets WHERE expires<=?", (now,))
+        if db.execute("SELECT count(*) FROM result_sets").fetchone()[0] >= 10000:
+            raise ValueError("Result set capacity reached")
+        db.execute(
+            "INSERT INTO result_sets VALUES(?,?,?,?)", (key, now + 86400, json.dumps(ids), partial)
+        )
+    return key
+
+
+def load_set(store: Store, key: str) -> tuple[list[str], bool]:
+    with closing(store.connect()) as db:
+        row = db.execute(
+            "SELECT citations,partial FROM result_sets WHERE id=? AND expires>?", (key, time.time())
+        ).fetchone()
+        if row is None:
+            raise ValueError("Result set unavailable or expired")
+        return json.loads(row["citations"]), bool(row["partial"])
+
+
+def render(rows: list[dict], mode: Format) -> dict:
+    if mode == "full":
+        return {"items": rows}
+    if mode == "standard":
+        fields = (
+            "evidence_id",
+            "video_id",
+            "text",
+            "start",
+            "end",
+            "timestamp_url",
+            "speaker",
+            "language",
+            "origin",
+            "extraction_method",
+        )
+        return {"items": [{key: row[key] for key in fields} for row in rows]}
+    sources = {}
+    items = []
+    for row in rows:
+        index = sources.setdefault(row["source_id"], len(sources))
+        items.append(
+            [index, int(row["evidence_id"].split(":")[1]), row["start"], row["end"], row["text"]]
+        )
+    return {
+        "sources": list(sources),
+        "columns": ["source_index", "ordinal", "start", "end", "text"],
+        "items": items,
+    }
+
+
+def page(rows: list[dict], request: ResultRequest, partial: bool, key: str | None) -> dict:
+    budget = min(
+        request.max_bytes, 4 * request.max_tokens if request.max_tokens else request.max_bytes
+    )
+    meta = {
+        "format": request.format,
+        "total": len(rows),
+        "partial": partial,
+        "verification_status": "unverified",
+    }
+    if key:
+        meta["set_id"] = key
+    if request.group_by:
+        counts = Counter(row[request.group_by] for row in rows)
+        meta["groups"] = list(counts.items())
+    start = request.offset
+    candidates = rows[start : start + request.limit]
+    low, high = 0, len(candidates)
+    best = None
+    while low <= high:
+        count = (low + high) // 2
+        end = start + count
+        result = {
+            **meta,
+            "next_offset": end if end < len(rows) else None,
+            **render(candidates[:count], request.format),
+        }
+        if size(result) <= budget:
+            best = result
+            low = count + 1
+        else:
+            high = count - 1
+    if best is None or (candidates and not best["items"]):
+        raise ValueError("Increase response budget to fit metadata and one complete passage")
+    if savings.get() is not None and request.format != "full":
+        saved = size(render(candidates[: len(best["items"])], "full")) - size(
+            render(candidates[: len(best["items"])], request.format)
+        )
+        savings.set(saved)
+    return best
+
+
+def research_results(
+    store: Store, request: ResultRequest, *, videos: list[str] | None = None
+) -> dict:
+    partial = False
+    if request.query:
+        hits = store.search_window(
+            request.query,
+            videos=videos,
+            video=request.video,
+            source_id=request.source_id,
+            language=request.language,
+            channel=request.channel,
+            alternatives=request.alternatives,
+            match=request.match,
+            word_mode=request.word_mode,
+        )
+        ids = [row["evidence_id"] for row in hits[:100]]
+        partial = len(hits) > 100
+    elif request.set_id:
+        ids, partial = load_set(store, request.set_id)
+    else:
+        ids = list(dict.fromkeys(request.evidence_ids or []))
+    if request.other_id:
+        other, incomplete = load_set(store, request.other_id)
+        partial = partial or incomplete
+        membership = set(other)
+        if request.operation == "union":
+            ids = list(dict.fromkeys([*ids, *other]))
+        else:
+            ids = [
+                key for key in ids if (key in membership) == (request.operation == "intersection")
+            ]
+    rows = hits[:100] if request.query and not request.other_id else store.resolve(ids)
+    if not request.query or request.other_id:
+        for field in ("video", "source_id", "channel"):
+            value = getattr(request, field)
+            if value is not None:
+                rows = [row for row in rows if row[field] == value]
+        if request.language:
+            prefix = request.language.lower() + "-"
+            rows = [
+                row for row in rows if ((row["language"] or "").lower() + "-").startswith(prefix)
+            ]
+    if request.sort == "time":
+        rows.sort(key=lambda row: (row["video_id"], row["start"]))
+    elif request.sort == "publication":
+        rows.sort(key=lambda row: row["published_at"] or "", reverse=True)
+    elif request.sort == "channel":
+        rows.sort(key=lambda row: row["channel"] or "")
+    result = page(rows, request, partial, "0" * 32 if request.save else None)
+    if request.save:
+        result["set_id"] = save_set(store, [row["evidence_id"] for row in rows], partial)
+    return result

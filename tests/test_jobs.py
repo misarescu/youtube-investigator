@@ -82,11 +82,11 @@ def test_persistent_concurrency_detection_and_retry(queue):
 
 def test_concurrency_and_runtime_limits(queue):
     queue.settings.worker_concurrency = 2
-    keys = [submit(queue) for _ in range(3)]
+    jobs = [queue.submit(V, "test.wav", f"origin {index}", "ro") for index in range(3)]
     assert queue.claim() and queue.claim() and not queue.claim()
     with closing(queue.store.connect()) as db, db:
-        db.execute("UPDATE media_jobs SET deadline=0 WHERE id=?", (keys[0],))
-    assert queue.status(keys[0]).error == "Runtime limit exceeded"
+        db.execute("UPDATE media_jobs SET deadline=0 WHERE id=?", (jobs[0].work_id,))
+    assert queue.status(jobs[0].job_id).error == "Runtime limit exceeded"
     assert queue.claim()
     assert len(queue.list_jobs(state="running")) == 2
 

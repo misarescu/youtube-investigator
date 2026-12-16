@@ -7,11 +7,63 @@ from typing import get_args
 
 from pydantic import ValidationError
 
+from . import findings
+from .analysis import AnalysisRequest
+from .analysis import analyze as run_analyze
 from .config import Settings, configure_logging
+from .coordination import TaskRequest, coordinate
+from .events import EventRequest, notify
+from .events import events as run_events
 from .ingestion import Investigator
+from .maintenance import MaintenanceRequest, maintenance
+from .monitor import MonitorRequest, monitor
+from .operations import DiagnosticsRequest, diagnostics, measured
 from .providers import Discovery
+from .reports import AuditRequest, ExportRequest
+from .reports import audit_citations as run_audit_citations
+from .reports import export_evidence as run_export_evidence
+from .results import ResultRequest, research_results
 from .search import Match, WordMode
+from .semantic import SemanticRequest
+from .semantic import semantic_search as run_semantic_search
+from .speakers import SpeakerRequest
+from .speakers import speaker_turns as run_speaker_turns
 from .worker import supervise
+from .workflow import RunRequest, investigate
+
+REQUESTS = {
+    "maintenance": (MaintenanceRequest, maintenance),
+    "diagnostics": (DiagnosticsRequest, lambda app, request: diagnostics(app.store, request)),
+    "monitor": (MonitorRequest, monitor),
+    "export-evidence": (
+        ExportRequest,
+        lambda app, request: run_export_evidence(app.store, request),
+    ),
+    "audit-citations": (AuditRequest, lambda app, request: run_audit_citations(app.store, request)),
+    "events": (EventRequest, lambda app, request: run_events(app.store, request)),
+    "notify": (EventRequest, lambda app, request: notify(app.store, request)),
+    "semantic-search": (
+        SemanticRequest,
+        lambda app, request: run_semantic_search(app.store, request),
+    ),
+    "analyze": (AnalysisRequest, lambda app, request: run_analyze(app.store, request)),
+    "speaker-turns": (SpeakerRequest, lambda app, request: run_speaker_turns(app.store, request)),
+    "submit-finding": (
+        findings.Finding,
+        lambda app, request: findings.submit_finding(app.store, request, app.settings.agent_name),
+    ),
+    "review-finding": (
+        findings.Review,
+        lambda app, request: findings.review_finding(app.store, request, app.settings.agent_name),
+    ),
+    "findings": (findings.FindingQuery, lambda app, request: findings.findings(app.store, request)),
+    "research-results": (ResultRequest, lambda app, request: research_results(app.store, request)),
+    "investigate": (RunRequest, investigate),
+    "coordinate": (
+        TaskRequest,
+        lambda app, request: coordinate(app.store, request, app.settings.agent_name),
+    ),
+}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -79,6 +131,8 @@ def parser() -> argparse.ArgumentParser:
     acquire = commands.add_parser("acquire-audio", help="Queue a rights-holder archive recording")
     acquire.add_argument("video")
     acquire.add_argument("--language")
+    for action in (submit, acquire):
+        action.add_argument("--priority", type=int, default=0)
     acquire.add_argument("--confirm", action="store_true", help="Confirm permission to transcribe")
     for name in ("job-status", "cancel-job", "retry-job"):
         commands.add_parser(name).add_argument("job_id")
@@ -120,6 +174,8 @@ def parser() -> argparse.ArgumentParser:
         action.add_argument("--limit", type=int, default=20 if action is search else 100)
         action.add_argument("--offset", type=int, default=0)
     commands.add_parser("evidence").add_argument("evidence_id")
+    for name in REQUESTS:
+        commands.add_parser(name).add_argument("request", help="JSON request or - for stdin")
     return root
 
 
@@ -130,6 +186,15 @@ def run(args: argparse.Namespace):
     app = Investigator(settings)
     params = vars(args).copy()
     command = params.pop("command")
+    if command in REQUESTS:
+        raw = sys.stdin.buffer.read(262145) if args.request == "-" else args.request.encode()
+        if len(raw) > 262144:
+            raise ValueError("Request exceeds 256 KiB")
+        contract, operation = REQUESTS[command]
+        payload = contract.model_validate_json(raw)
+        if settings.audit_calls and command not in {"diagnostics", "maintenance"}:
+            return measured(app.store, command, lambda: operation(app, payload))
+        return operation(app, payload)
     match command:
         case "languages":
             return [item.model_dump() for item in app.sources.list_languages(**params)]

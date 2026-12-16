@@ -35,6 +35,7 @@ async def run(work: Path, report: dict, errors: TextIO) -> None:
         env={
             "EVIDENCE_DB": str(settings.evidence_db),
             "AUDIO_ARCHIVE_ROOT": str(settings.audio_archive_root),
+            "WHISPER_MODEL": settings.whisper_model,
             "MAX_MEDIA_BYTES": str(settings.max_media_bytes),
             "MAX_MEDIA_SECONDS": str(settings.max_media_seconds),
         },

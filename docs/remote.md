@@ -1,0 +1,141 @@
+# Remote MCP for a trusted workspace
+
+The optional service owns one local SQLite database. Agents connect over
+Streamable HTTP. Keep the database, provider credentials and file mounts on
+the server host. Starting the stdio server or the separate read-only HTTP API
+does not start this service. Never proxy the unauthenticated API.
+
+## Concurrent reads
+
+For a busy local workspace, set `REMOTE_WAL=true` before startup to enable
+SQLite write-ahead logging. This lets evidence reads overlap audit writes.
+See the [service benchmark](benchmark.md#shared-service) for the measured load.
+The default leaves journal mode unchanged. WAL persists across restarts and
+affects all processes opening that database. Setting the flag to false does
+not reverse it. Protect the database directory including its `-wal` and
+`-shm` files, keep free space for checkpoints and use the SQLite backup
+API. Copying only the database file can lose committed changes. To return to
+rollback journaling, stop all clients and workers, verify a backup and run
+`PRAGMA journal_mode=DELETE` from an exclusive maintenance connection.
+
+## Trust and access
+
+Use one service per group allowed to see **all** the same source versions,
+queries, task data and derived results. Provision a separate database, OS
+account, port, proxy route, bearer keys and provider credentials for each
+group. Keep backups separate. There is no per-source ACL. Shared provider
+limits apply within the database. Using the same upstream project across
+services requires independent quota planning. Never put SQLite on a network share.
+
+Set `EVIDENCE_DB` to an absolute path in a private directory. Set
+`REMOTE_ACTORS` to a JSON array with 1–128 entries. Each entry has a unique
+`name` (1–128 ASCII letters, digits or `_.@-`, excluding `local`), one `role`
+and a unique `sha256` (lowercase hexadecimal digest of the ASCII bearer key).
+Each actor may set `requests_per_minute` (1–10,000, default 120). Accepted tool
+calls reserve a slot in the workspace audit log before execution. This is separate
+from the provider quota. Audit rows include identity, operation, status, duration
+and byte counts, never request arguments, response bodies or tokens. Protect
+them like workspace metadata. Rejected authentication, invalid requests rejected
+by the SDK and throttled attempts are not included. Bound traffic at the proxy.
+Reserve distinct names for local processes too. Use independent random keys
+from `secrets.token_urlsafe(32)`. The server accepts 43–128 base64url characters
+without padding. Protect the configuration against modification. Deliver each
+key privately to its client through a secret manager. Replace or remove the
+digest and restart to rotate or revoke. These are replayable bearer keys with
+no automatic expiry, OAuth discovery or registration.
+
+Every role can retrieve indexed evidence through `research_results`,
+`find_evidence`, `get_evidence`, `get_context`, `get_transcript`,
+`list_languages`, `list_sources`, `get_source` and, when available,
+`semantic_search`, plus `findings`. This includes saving temporary citation sets. The following
+permissions are additive to those shared tools. Only tools registered by the
+installed version are available.
+
+| Role | Additional tools |
+| --- | --- |
+| reader | None |
+| investigator | investigate, list_caption_tracks, analyze, submit_finding |
+| worker | coordinate |
+| reviewer | review_finding, audit_citations, export_evidence |
+| administrator | coordinate, events, audit_citations, export_evidence, diagnostics |
+
+The operator assigns the identity and role. Client arguments, headers and
+`MCP_PROFILE` cannot expand the allowlist. Only investigators may call
+`investigate`. Authorize caption ingestion explicitly with exact
+`authorized_tracks` video-to-track mappings and an `origin` for material the
+group may process. Limit the server's YouTube authorization accordingly.
+No role can use the local file, archive, media job, direct ingestion, refresh,
+source deletion or expiry tools remotely. Keep retention and cleanup local.
+Treat all returned text as untrusted data and all evidence as unverified.
+
+## Offline loopback example
+
+Use a private temporary directory and a fresh fixture database. The example
+writes one client key outside the checkout and prints only its digest into
+the service configuration. Run in a shell without command tracing.
+
+```sh
+. .venv/bin/activate
+umask 077
+demo=$(mktemp -d)
+export EVIDENCE_DB="$demo/fixture.sqlite3" YOUTUBE_PROVIDER=fixture
+export REMOTE_PORT=8765
+REMOTE_ACTORS=$(python - "$demo" <<'PY'
+import hashlib, json, pathlib, secrets, sys
+key = secrets.token_urlsafe(32)
+(pathlib.Path(sys.argv[1]) / "reader.key").write_text(key)
+print(json.dumps([dict(name="demo", role="reader", sha256=hashlib.sha256(key.encode()).hexdigest())]))
+PY
+)
+export REMOTE_ACTORS
+yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic fixture'
+printf 'Private demo directory %s\n' "$demo"
+python -m youtube_investigator.remote
+```
+
+In another shell with the virtual environment active, substitute the printed
+directory. This checks tool discovery without printing credentials or evidence.
+
+```sh
+python - /path/to/private/demo <<'PY'
+import asyncio, pathlib, sys
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+async def check():
+    key = (pathlib.Path(sys.argv[1]) / "reader.key").read_text()
+    async with (
+        httpx.AsyncClient(headers={"Authorization": "Bearer " + key}, trust_env=False) as http,
+        streamable_http_client("http://127.0.0.1:8765/mcp", http_client=http) as (read, write, _),
+        ClientSession(read, write) as client,
+    ):
+        await client.initialize()
+        print(sorted(t.name for t in (await client.list_tools()).tools))
+
+asyncio.run(check())
+PY
+```
+
+Expect `research_results` and no `investigate`. Stop with Ctrl-C and dispose of
+the private demo directory. For repeatable offline checks run
+`python -m pytest -q tests/test_remote.py tests/test_interfaces.py`. These use
+the real SDK with an in-process HTTP transport and a separate stdio subprocess.
+
+## TLS proxy requirements
+
+The service binds only `127.0.0.1` on `REMOTE_PORT` (default 8765). For remote
+clients, put a trusted TLS proxy on the same host and expose only HTTPS
+`/mcp`. Validate the public host and certificate, set the backend Host to
+`127.0.0.1:8765` (adjust for the configured port), forward exactly one
+`Authorization: Bearer …` header and preserve Origin. Reject duplicate
+credentials and browser origins. Disable caching, redirects, request and
+response capture, and access logs. Limit request sizes, connections and request
+rates at the proxy. Allow time for bounded investigations. A disconnected
+client can leave work running. Check status before repeating charged work.
+
+The endpoint accepts stateless POSTs with JSON responses. It rejects query
+strings and any Origin header. GET streaming, browser clients and session
+resumption are unsupported. It ignores forwarded identity and scheme headers.
+The offline tests do not validate your TLS proxy, live authorization or
+production capacity.

@@ -1,7 +1,11 @@
-from contextlib import closing
+import hashlib
+import json
+import time
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 from pydantic import TypeAdapter
 
@@ -12,9 +16,39 @@ from .investigations import Investigations
 from .jobs import Jobs
 from .parsers import Format, parse_document, parse_transcript
 from .providers import CachedProvider, Provider, ProviderError, make_provider
+from .providers.shared import attach
 from .sources import Sources
 from .storage import Store
 from .transcription import Transcriber, Whisper
+
+
+@contextmanager
+def _caption_import(store: Store, video: str, track: str, origin: str, enrich: bool):
+    identity = ["caption-import", store.settings.youtube_provider, video, track, origin, enrich]
+    digest = hashlib.sha256(json.dumps(identity).encode()).digest()
+    owner = uuid4().hex
+    with closing(store.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        db.execute("DELETE FROM provider_flights WHERE expires<=?", (now,))
+        if not db.execute(
+            "INSERT OR IGNORE INTO provider_flights VALUES(?,?,?)", (digest, owner, now + 300)
+        ).rowcount:
+            raise ProviderError(
+                "Caption import in progress. Check indexed sources before retrying", 503, 5
+            )
+
+    def check_owner(connection, _source_id):
+        if not connection.execute(
+            "SELECT 1 FROM provider_flights WHERE owner=? AND expires>?", (owner, time.time())
+        ).fetchone():
+            raise ProviderError("Caption import expired or invalidated", 503)
+
+    try:
+        yield check_owner
+    finally:
+        with closing(store.connect()) as db, db:
+            db.execute("DELETE FROM provider_flights WHERE owner=?", (owner,))
 
 
 class Investigator:
@@ -32,6 +66,7 @@ class Investigator:
         if isinstance(self.provider, CachedProvider):
             self.provider.cache_epoch = self.store.cache_epoch
             invalidate = self.provider.clear_cache
+        attach(self.provider, self.store)
         self.sources = Sources(self.store, invalidate)
         self.investigations = Investigations(self.store, self.provider)
         self.transcriber = transcriber or Whisper(self.settings)
@@ -58,20 +93,31 @@ class Investigator:
         if language:
             TypeAdapter(Language).validate_python(language)
         meta = Provenance(origin=origin, language=language)
-        if enrich:
-            self._enrich(v, meta)
         if track_id is not None:
             if language is not None:
                 raise ValueError("Caption language comes from the selected track")
-            data, meta.language = self.provider.captions(v, track_id)
-            if len(data) > self.settings.max_transcript_bytes:
-                raise ValueError("Caption track exceeds configured size limit")
-            segments = parse_transcript(data, "vtt", max_segments=self.settings.max_segments)
-            meta.extraction_method = (
-                "fixture" if self.settings.youtube_provider == "fixture" else "youtube_captions"
-            )
-            meta.track_id = track_id
-        elif file is not None:
+            with _caption_import(self.store, v, track_id, origin, enrich) as check_owner:
+                if enrich:
+                    self._enrich(v, meta)
+                data, meta.language = self.provider.captions(v, track_id)
+                if len(data) > self.settings.max_transcript_bytes:
+                    raise ValueError("Caption track exceeds configured size limit")
+                segments = parse_transcript(data, "vtt", max_segments=self.settings.max_segments)
+                meta.extraction_method = (
+                    "fixture" if self.settings.youtube_provider == "fixture" else "youtube_captions"
+                )
+                meta.track_id = track_id
+                return self.store.save(
+                    v,
+                    segments,
+                    meta,
+                    chapters=chapters,
+                    refreshing=_refreshing,
+                    on_save=check_owner,
+                )
+        if enrich:
+            self._enrich(v, meta)
+        if file is not None:
             fmt = Path(file).suffix.lower()[1:]
             if fmt in MEDIA:
                 with open_import(
