@@ -18,7 +18,7 @@ use crate::evidence::{
     Acquisition, Chapter, Provenance, Receipt, Segment, id_re, validate_language,
     validate_languages, video_id,
 };
-use crate::imports::{is_media_ext, open_import, read_import};
+use crate::imports::{file_identity, is_media_ext, open_import, read_import};
 use crate::investigations::Investigations;
 use crate::jobs::Jobs;
 use crate::parsers::{Format, is_youtube_transcript, parse_document};
@@ -157,6 +157,15 @@ pub fn authorize_archive(
     Ok(entry)
 }
 
+/// Ignore relative PATH entries so a file in the import directory cannot become a tool.
+pub(crate) fn executable(name: &str) -> Result<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|root| root.is_absolute())
+        .map(|root| root.join(name))
+        .find(|path| path.is_file())
+        .ok_or_else(|| Error::runtime(format!("Install {name} on PATH for local transcription")))
+}
+
 pub fn decode_ffmpeg_fd(media: File, settings: &Settings) -> Result<Vec<u8>> {
     #[cfg(unix)]
     let (proto, input) = ("fd", "fd:");
@@ -165,7 +174,7 @@ pub fn decode_ffmpeg_fd(media: File, settings: &Settings) -> Result<Vec<u8>> {
     let bad =
         || Error::validation("Cannot decode authorized media. Check format and audio track");
     let limit = (settings.max_media_seconds as usize) * 32_000;
-    let mut command = Command::new("ffmpeg");
+    let mut command = Command::new(executable("ffmpeg")?);
     command
         .args([
             "-nostdin",
@@ -267,7 +276,6 @@ pub fn decode_ffmpeg_fd(media: File, settings: &Settings) -> Result<Vec<u8>> {
     Ok(pcm)
 }
 
-#[allow(dead_code)]
 pub fn verify_archive_pcm(
     settings: &Settings,
     entry: &ArchiveRecording,
@@ -281,6 +289,7 @@ pub fn verify_archive_pcm(
     .map_err(|_| {
         Error::archive("Audio unavailable. Check archive file, permissions and MAX_MEDIA_BYTES")
     })?;
+    let original = file_identity(&media)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut total = 0usize;
@@ -303,9 +312,13 @@ pub fn verify_archive_pcm(
     media
         .seek(SeekFrom::Start(0))
         .map_err(|_| Error::archive("Archive decode failed. Check FFmpeg, audio track, duration and timeout"))?;
-    let pcm = decode_ffmpeg_fd(media, settings).map_err(|_| {
+    let decoder_input = media.try_clone().map_err(|_| Error::archive("Archive file unavailable"))?;
+    let pcm = decode_ffmpeg_fd(decoder_input, settings).map_err(|_| {
         Error::archive("Archive decode failed. Check FFmpeg, audio track, duration and timeout")
     })?;
+    if file_identity(&media)? != original {
+        return Err(Error::archive("Recording changed during decoding"));
+    }
     let samples = (pcm.len() / 2) as i64;
     if (samples - entry.video_duration_ms * 16).abs() > 800 {
         return Err(Error::archive(
@@ -578,7 +591,7 @@ impl Investigator {
                 .to_ascii_lowercase();
             if is_media_ext(&ext) {
                 return Err(Error::validation(
-                    "Synchronous local media transcription requires the worker queue (`submit_job`) or media runtime",
+                    "Queue local media with submit_job and run yt-investigator worker",
                 ));
             }
             let fmt = match ext.as_str() {

@@ -102,7 +102,7 @@ impl Default for Settings {
             youtube_oauth_token: None,
             import_root: None,
             audio_archive_root: None,
-            whisper_model: "tiny".to_string(),
+            whisper_model: "./models/tiny".to_string(),
             semantic_model: None,
             notification_url: None,
             notification_token: None,
