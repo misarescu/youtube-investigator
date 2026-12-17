@@ -195,7 +195,7 @@ fn copy_db(src: &Path, dst: &Path) {
     let from =
         rusqlite::Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open source database");
-    from.backup(rusqlite::DatabaseName::Main, dst, None)
+    from.backup(rusqlite::MAIN_DB, dst, None::<fn(rusqlite::backup::Progress)>)
         .expect("backup database");
 }
 
