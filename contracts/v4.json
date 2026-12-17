@@ -1,9 +1,9 @@
 {
-  "contract_version": 3,
+  "contract_version": 4,
   "provider": "fixture",
   "calls": [
     {
-      "name": "discover",
+      "name": "search_videos",
       "arguments": {
         "query": "revenue"
       },
@@ -23,7 +23,7 @@
       }
     },
     {
-      "name": "metadata",
+      "name": "get_video_metadata",
       "arguments": {
         "video": "abcdefghijk"
       },
@@ -165,7 +165,7 @@
       }
     },
     {
-      "name": "search_transcripts",
+      "name": "find_evidence",
       "arguments": {
         "query": "doubled",
         "source_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10"
@@ -345,32 +345,6 @@
       },
       "isError": true,
       "structuredContent": null
-    },
-    {
-      "name": "ingest_transcript",
-      "arguments": {
-        "video": "abcdefghijk",
-        "origin": "Synthetic legacy fixture",
-        "segments": [
-          {
-            "start": 0,
-            "end": 1,
-            "text": "Legacy fixture."
-          }
-        ]
-      },
-      "isError": false,
-      "structuredContent": {
-        "source_id": "0f88846e4fb0e0e82a7c447317b3c7660b3c1c2f87a9dad5082b7918e1d46927",
-        "segments": 1,
-        "duplicate": false,
-        "duplicate_starts": 0,
-        "channel": null,
-        "title": null,
-        "published_at": null,
-        "refresh_after": null,
-        "expires_at": null
-      }
     }
   ]
 }

@@ -107,7 +107,7 @@ fn parse_hms(caps: &regex::Captures<'_>) -> (u32, u32, u32) {
 }
 
 /// Build (once per shape) the anchored label pattern for an exact timestamp, mirroring
-/// Python's `_spoken_label_regex`: the unit set is chosen by the value, so a singular
+/// The unit set is chosen by the value, so a singular
 /// "1 second" never swallows a following "s" that belongs to the cue text.
 fn spoken_label_regex(h: u32, m: u32, s: u32, full: bool) -> &'static Regex {
     static CACHE: [OnceLock<Regex>; 128] = [const { OnceLock::new() }; 128];
@@ -152,7 +152,7 @@ fn match_spoken_label(rest: &str, h: u32, m: u32, s: u32, full: bool) -> Option<
         return None;
     }
     let caps = spoken_label_regex(h, m, s, full).captures(rest)?;
-    // The pattern captures digit runs; require the exact decimal value like Python's literal.
+    // The pattern captures digit runs; require the exact decimal value.
     for (name, value) in [("h", h), ("m", m), ("s", s)] {
         if let Some(found) = caps.name(name) {
             let digits = found.as_str();

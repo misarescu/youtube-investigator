@@ -11,7 +11,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::db::Store;
 use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{
-    Evidence, PyJson, citation_re, py_float_repr, py_json, set_id_re, source_url, validate_limit,
+    Evidence, JsonStyle, citation_re, format_decimal, format_json, set_id_re, source_url, validate_limit,
     validate_offset, validate_source_id,
 };
 use crate::results::{json_size, load_set};
@@ -97,18 +97,17 @@ fn canonical_value(v: &Value) -> Value {
     }
 }
 
-/// Python `json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))`.
+/// Compact UTF-8 JSON with sorted keys.
 fn compact_sorted_json(value: &Value) -> String {
-    py_json(&canonical_value(value), PyJson { compact: true, ensure_ascii: false })
+    format_json(&canonical_value(value), JsonStyle { compact: true, ensure_ascii: false })
 }
 
-/// Python `json.dumps(value, sort_keys=True)`: default separators and ASCII-only escapes.
+/// Sorted JSON with spaces and ASCII escapes.
 fn ascii_sorted_json(value: &Value) -> String {
-    py_json(&canonical_value(value), PyJson { compact: false, ensure_ascii: true })
+    format_json(&canonical_value(value), JsonStyle { compact: false, ensure_ascii: true })
 }
 
-/// Unicode general category C (control, format, surrogate, private use, unassigned),
-/// matching Python's `unicodedata.category(char).startswith("C")`.
+/// Unicode general category C (control, format, surrogate, private use, unassigned).
 fn is_other_category(ch: char) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let mut buf = [0u8; 4];
@@ -150,7 +149,7 @@ fn render_csv(rows: &[Value]) -> Result<String> {
         ks.sort();
         ks
     };
-    // Python's csv module ends every record with CRLF.
+    // End every CSV record with CRLF.
     let mut wtr = csv::WriterBuilder::new()
         .quote_style(csv::QuoteStyle::Always)
         .terminator(csv::Terminator::CRLF)
@@ -169,7 +168,7 @@ fn render_csv(rows: &[Value]) -> Result<String> {
     String::from_utf8(bytes).map_err(|e| Error::runtime(e.to_string()))
 }
 
-/// Python's `html.escape(s, quote=True)`.
+/// Escape HTML text and both quote characters.
 fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -199,7 +198,7 @@ fn xml_text_escape(s: &str) -> String {
     out
 }
 
-/// Byte-identical to Python's ElementTree output: source IDs are hex, so attributes need no escaping.
+/// Source IDs are hex, so attributes need no escaping.
 fn render_graphml(rows: &[Evidence], row_vals: &[Value]) -> String {
     let mut out = String::from(
         "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\
@@ -218,7 +217,7 @@ fn render_graphml(rows: &[Evidence], row_vals: &[Value]) -> String {
         }
     }
     for (idx, rv) in row_vals.iter().enumerate() {
-        // Python writes passage records with json.dumps(row, sort_keys=True).
+        // Sort passage record keys for reproducible exports.
         let rec = ascii_sorted_json(rv);
         out.push_str(&format!(
             "<node id=\"p{idx}\"><data key=\"record\">{}</data></node>",
@@ -250,8 +249,8 @@ fn render_report(rows: &[Evidence], row_vals: &[Value], web: bool) -> String {
         let heading = format!(
             "{} ({}–{} s)",
             row.evidence_id,
-            py_float_repr(row.start),
-            py_float_repr(row.end)
+            format_decimal(row.start),
+            format_decimal(row.end)
         );
         let url = &row.timestamp_url;
         let mut details_map = rv.as_object().cloned().unwrap_or_default();
@@ -486,7 +485,7 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
     let mut stmt = db.prepare(&sql)?;
 
     let mut out_claims = Vec::with_capacity(req.claims.len());
-    // Python's dict(Counter(...)) keeps first-seen order; serde_json's preserve_order Map does too.
+    // Retain first-seen order using serde_json’s preserve_order feature.
     let mut counts: Map<String, Value> = Map::new();
 
     for (index, claim) in req.claims.iter().enumerate() {

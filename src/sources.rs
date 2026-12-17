@@ -82,7 +82,7 @@ pub struct Source {
 }
 
 impl Source {
-    /// The slim `view="summary"` row, in Python's `SourceSummary` field order.
+    /// The slim `view="summary"` row.
     pub fn summary(&self) -> Value {
         json!({
             "source_id": self.source_id,

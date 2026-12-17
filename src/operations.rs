@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::db::Store;
 use crate::error::{Error, Result};
-use crate::evidence::py_float_repr;
+use crate::evidence::format_decimal;
 use crate::results::json_size;
 
 const COUNTERS: &[&str] = &[
@@ -389,7 +389,7 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
     let mut total_dict_bytes = 0i64;
     let mut total_saved_bytes = 0i64;
     let mut total_elapsed = 0.0f64;
-    // Python keeps SQLite's types: coalesce(..., 0) is INTEGER 0 when an operation has no timings.
+    // Preserve SQLite types. coalesce(..., 0) is INTEGER 0 when an operation has no timings.
     let mut max_ms = json!(0);
     {
         let mut stmt = db.prepare(
@@ -420,7 +420,7 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
             total_failures += fail;
             total_completed += comp;
             total_elapsed += el.as_f64().unwrap_or(0.0);
-            // Like Python's max(): keep the first maximal value and its type.
+            // Keep the first maximal value and its type.
             if mx_ms.as_f64().unwrap_or(0.0) > max_ms.as_f64().unwrap_or(0.0) {
                 max_ms = mx_ms.clone();
             }
@@ -462,7 +462,7 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
         let mut content = String::new();
         for k in keys {
             let value = match &values[k] {
-                Value::Number(n) if n.is_f64() => py_float_repr(n.as_f64().unwrap_or(0.0)),
+                Value::Number(n) if n.is_f64() => format_decimal(n.as_f64().unwrap_or(0.0)),
                 other => other.to_string(),
             };
             content.push_str(&format!("youtube_investigator_{k} {value}\n"));

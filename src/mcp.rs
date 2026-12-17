@@ -321,7 +321,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             )?;
             Ok(serde_json::to_value(inv).unwrap())
         }
-        "search_videos" | "discover" => {
+        "search_videos" => {
             let query = req_str(args, "query")?;
             let ch = match opt_str(args, "channel_id")? {
                 Some(c) => Some(app.provider.resolve_channel(c)?),
@@ -355,7 +355,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             )?;
             Ok(serde_json::to_value(page).unwrap())
         }
-        "get_video_metadata" | "metadata" => app.provider.metadata(req_str(args, "video")?, false),
+        "get_video_metadata" => app.provider.metadata(req_str(args, "video")?, false),
         "get_comments" => {
             let page = app.provider.comments(
                 req_str(args, "video")?,
@@ -534,7 +534,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                 .transcript(req_str(args, "source_id")?, limit, offset)?;
             Ok(json!({"result": rows}))
         }
-        "find_evidence" | "search_transcripts" => {
+        "find_evidence" => {
             let limit = crate::evidence::validate_limit(opt_i64(args, "limit", 20)?)?;
             let offset = crate::evidence::validate_offset(opt_i64(args, "offset", 0)?)?;
             let alts = opt_str_vec(args, "alternatives")?;
@@ -576,18 +576,6 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
     }
 }
 
-/// Tools whose Python implementation returns a list, wrapped as `{"result": [...]}` in structuredContent.
-const LIST_TOOLS: &[&str] = &[
-    "list_caption_tracks",
-    "list_languages",
-    "list_sources",
-    "list_jobs",
-    "get_transcript",
-    "find_evidence",
-    "search_transcripts",
-    "get_context",
-];
-
 fn text_block(text: serde_json::Result<String>) -> Value {
     json!({"type": "text", "text": text.unwrap_or_default()})
 }
@@ -626,14 +614,7 @@ pub fn call_tool(
             let content = match app.settings.mcp_text_content {
                 TextContentMode::Omit => Vec::new(),
                 TextContentMode::Compact => vec![text_block(serde_json::to_string(&structured))],
-                // v0.13 (FastMCP) layout: one block per item for list-returning tools, none when empty.
-                TextContentMode::Pretty => match structured.get("result") {
-                    Some(Value::Array(items)) if LIST_TOOLS.contains(&name) => items
-                        .iter()
-                        .map(|item| text_block(serde_json::to_string_pretty(item)))
-                        .collect(),
-                    _ => vec![text_block(serde_json::to_string_pretty(&structured))],
-                },
+                TextContentMode::Pretty => vec![text_block(serde_json::to_string_pretty(&structured))],
             };
             json!({
                 "content": content,
