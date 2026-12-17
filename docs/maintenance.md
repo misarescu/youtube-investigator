@@ -2,7 +2,7 @@
 
 Use the CLI on the operator's host with `EVIDENCE_DB` set to the intended workspace.
 Stop writers, workers and scheduled monitors. Keep a separate encrypted SQLite backup
-before upgrading or removing data. Opening a database can initialize or migrate it,
+before upgrading or removing data. Opening an empty database can initialize it,
 even for a preview. Check the path first.
 
 ```sh

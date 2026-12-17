@@ -6,33 +6,29 @@ A local, timestamped evidence index for YouTube research. Discover videos, impor
 
 ## Quick start
 
-### Standalone Rust binaries (v1.2)
+### Standalone Rust binaries
 
 Prebuilt release packages are published on [GitHub Releases](https://github.com/misarescu/youtube-investigator/releases) for **Windows** (`.zip`), **macOS** (`arm64` / `x86_64` `.tar.gz`), and **Linux** (`.deb`, `.rpm`, `.flatpak`, and `.tar.gz`), or build from source with **Rust 1.89 or newer** (`rust-version` in `Cargo.toml`; bundled SQLite/FTS5, zero runtime dependencies):
 
 ```sh
 cargo build --release --locked --bins
+export PATH="$PWD/target/release:$PATH"
 export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$PWD/demo.sqlite3"
-./target/release/yt-investigator discover revenue
-./target/release/yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic demo' --enrich
-./target/release/yt-investigator search revenue
-./target/release/yt-investigator research-results '{"query":"revenue","format":"compact","save":true}'
+yt-investigator discover revenue
+yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic demo' --enrich
+yt-investigator search revenue
+yt-investigator research-results '{"query":"revenue","format":"compact","save":true}'
 ```
 
-Start `./target/release/yt-investigator-mcp` (or `./target/release/yt-investigator mcp`) for stdio MCP, `./target/release/yt-investigator remote` for multi-agent Streamable HTTP MCP, or `./target/release/yt-investigator api` (always binds `127.0.0.1`; `--port`, default `8000`) for the read-only local HTTP API. See [deployment & platform installs](docs/deployment.md) for `.deb`, `.rpm`, Flatpak, Windows, macOS, and Docker instructions.
+Start `yt-investigator-mcp` (or `yt-investigator mcp`) for stdio MCP, `yt-investigator remote` for multi-agent Streamable HTTP MCP, or `yt-investigator api` (always binds `127.0.0.1`; `--port`, default `8000`) for the read-only local HTTP API. See [deployment & platform installs](docs/deployment.md) for `.deb`, `.rpm`, Flatpak, Windows, macOS, and Docker instructions.
 
-### Python environment & compatibility wrappers
+### Moving to the Rust CLI
 
-Python 3.11+ (with SQLite 3.25+ FTS5) remains supported for the v0.1–v0.13 compatibility wrappers (`core.py`, `cli.py`, `server.py`), test harness, benchmarks, and optional local Whisper transcription and the background `worker` supervisor (`cli.py` / `pip install -e '.[media]'`):
+The CLI, MCP servers, HTTP API and job supervisor run in Rust. Use the native binaries above in place of the retired Python package, scripts and wheel. If you have an older editable install, check `yt-investigator --version` and make sure your shell and MCP client point to the Rust executables.
 
-```sh
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e '.[dev]'
-python examples/offline_mcp.py
-```
-
-The offline demo starts a real stdio MCP server against a temporary database with no API keys, imports a fictional caption track, searches it, and resolves a timestamped citation.
+- Use a new database or an existing v1 schema-12 workspace. Older layouts are rejected without conversion. Existing source IDs and citations stay unchanged.
+- For MCP use `search_videos`, `get_video_metadata` and `find_evidence`. The old `discover`, `metadata` and `search_transcripts` tool aliases are gone. CLI `discover`, `metadata` and `search` are unchanged.
+- For authorized audio or video, queue a job and run `yt-investigator worker` on Linux or macOS. Only [optional local speech recognition](docs/ingestion.md#local-transcription-faster-whisper) needs FFmpeg, a local model and the Faster-Whisper Python binding.
 
 Run `yt-investigator --version` (Rust CLI), `yt-investigator --help`, or `<subcommand> --help` for options — every CLI subcommand provides a `--help` description. JSON subcommands (like `investigate`, `research-results`, `analyze`, `ingest-batch`) accept a JSON argument or `-` for stdin (256 KiB limit).
 
@@ -41,16 +37,16 @@ Run `yt-investigator --version` (Rust CLI), `yt-investigator --help`, or `<subco
 Start `yt-investigator-mcp` over stdio using [examples/mcp.json](examples/mcp.json) (protocol on stdout, logs on stderr). For busy multi-agent workspaces, use the [shared Streamable HTTP MCP service](docs/remote.md) with `REMOTE_WAL=true` and pooled reads (`READER_POOL_SIZE`).
 
 - **`IMPORT_ROOT`**: dedicated read-only directory for authorized local files (omit to disable MCP file access).
-- **`MCP_PROFILE`**: `essential` (6 core tools), `research` (24 tools: investigation & analysis), or `complete` (default, all 45 tools). Profiles reduce advertised schemas, not access controls.
-- **`MCP_TEXT_CONTENT`**: `compact` (default: one minified JSON text block mirroring `structuredContent`), `omit` (no duplicate text block for clients that read `structuredContent`, cutting response tokens roughly in half), or `pretty` (the v0.13 layout: indented JSON, one block per item for list-returning tools and none for an empty list).
+- **`MCP_PROFILE`**: `essential` (6 core tools), `research` (24 tools: investigation & analysis), or `complete` (default, all 42 tools). Profiles reduce advertised schemas, not access controls.
+- **`MCP_TEXT_CONTENT`**: `compact` (default: one minified JSON text block mirroring `structuredContent`), `omit` (no duplicate text block for clients that read `structuredContent`, cutting response tokens roughly in half), or `pretty` (one indented JSON block mirroring `structuredContent`, including empty lists).
 
 ### Agent cheat sheet
 
 | Task | Key MCP tools | Notes |
 | --- | --- | --- |
 | **Discover** | `search_videos`, `get_channel_videos`, `get_video_metadata`, `get_comments`, `start_investigation` / `resume_investigation` / `investigation_status`, `monitor` | `channel_id` accepts `UC…` IDs or `@handle` across discovery, `investigate`, `start_investigation`, and `monitor`. `start_investigation` takes top-level fields and also accepts the `{"request": {...}}` envelope used by `investigate`, `research_results` and `monitor`. `contentDetails.caption` can report `"false"` even when panel transcripts exist. |
-| **Ingest** | `ingest_video`, `ingest_batch`, `ingest_transcript`, `set_source_languages`, `list_caption_tracks`, `submit_job`, `acquire_audio`, `job_status`, `list_jobs`, `cancel_job`, `retry_job` | `.txt` auto-parses YouTube "Show transcript" panel copy-pastes (standalone, inline, glued clipboard cues including singular `1 second`/`1 minute`/`1 hour` before `s`-starting cue text, `Chapter N:` headings, `[lang:xx]` tags with or without space). Supply `channel`/`title`/`published_at` directly (or `no_expiry=true` with `enrich=true`) for local imports without 30-day API expiry. Use `languages=["fr","pl"]` (or `set_source_languages` on existing sources) for mixed-language videos. Local Whisper transcription and `worker` require the Python `media` runtime (`cli.py` / `.[media]`). |
-| **Search & retrieve** | `research_results`, `find_evidence`, `get_evidence`, `get_context`, `get_transcript`, `list_languages`, `list_sources`, `get_source` | Prefer `research_results` (`format="compact"`, default) for token efficiency: rows include clickable `youtu.be` URLs and parallel `videos`/`sources` arrays. Resolve full provenance with `get_evidence` (`sources[source_index]:ordinal`). `list_sources(view="summary")` (CLI `sources --view summary`) returns only IDs, title, channel, languages and segment counts (about a third of the full size). v0.1 aliases (`discover`, `metadata`, `search_transcripts`) remain registered in `complete`. |
+| **Ingest** | `ingest_video`, `ingest_batch`, `ingest_transcript`, `set_source_languages`, `list_caption_tracks`, `submit_job`, `acquire_audio`, `job_status`, `list_jobs`, `cancel_job`, `retry_job` | `.txt` auto-parses YouTube "Show transcript" panel copy-pastes (standalone, inline, glued clipboard cues including singular `1 second`/`1 minute`/`1 hour` before `s`-starting cue text, `Chapter N:` headings, `[lang:xx]` tags with or without space). Supply `channel`/`title`/`published_at` directly (or `no_expiry=true` with `enrich=true`) for local imports without 30-day API expiry. Use `languages=["fr","pl"]` (or `set_source_languages` on existing sources) for mixed-language videos. Run `yt-investigator worker` separately for queued transcription jobs. |
+| **Search & retrieve** | `research_results`, `find_evidence`, `get_evidence`, `get_context`, `get_transcript`, `list_languages`, `list_sources`, `get_source` | Prefer `research_results` (`format="compact"`, default) for token efficiency: rows include clickable `youtu.be` URLs and parallel `videos`/`sources` arrays. Resolve full provenance with `get_evidence` (`sources[source_index]:ordinal`). `list_sources(view="summary")` (CLI `sources --view summary`) returns only IDs, title, channel, languages and segment counts (about a third of the full size). |
 | **Investigate & analyze** | `investigate`, `analyze`, `semantic_search`, `speaker_turns` | `investigate` works locally or with discovery, returning a resumable `run_id` and `coverage` (`accessible`, `inaccessible`, `not_attempted`, `untranslated`). `analyze` defaults to `format="compact"` and clusters near-duplicates. |
 | **Coordinate & audit** | `coordinate`, `submit_finding`, `review_finding`, `findings`, `audit_citations`, `export_evidence`, `events`, `diagnostics`, `refresh_source`, `expire_sources`, `delete_source` | **`review_finding` and `audit_citations` do not assess whether cited passages support a claim or are factually true** — `audit_citations` checks citation resolution, literal quotes, timestamps, and adjacent context only. |
 
@@ -76,4 +72,4 @@ Start `yt-investigator-mcp` over stdio using [examples/mcp.json](examples/mcp.js
 
 ## Verification and license
 
-Run `cargo test --offline --locked`, `cargo build --release --offline --locked --bins`, and `sh scripts/check.sh` in the dev environment (see [deployment & release checks](docs/deployment.md#release-checks) and [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones)). Licensed under [Apache-2.0](LICENSE); third-party packages, model weights, and imported content retain their own terms.
+Run `cargo fetch --locked` once, then `sh scripts/check.sh` for offline Rust tests and a release build (see [deployment & release checks](docs/deployment.md#release-checks) and [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones)). Licensed under [Apache-2.0](LICENSE); third-party packages, model weights, and imported content retain their own terms.

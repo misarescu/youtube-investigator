@@ -7,23 +7,16 @@ no destination or file path. They make no requests to URLs found in the evidence
 
 ## Reproduce an offline bundle
 
-From the repository root with the development environment active, use a temporary
+From the repository root with the Rust CLI and `jq` on PATH, use a temporary
 database and the fictional fixture. Never cite it as real evidence.
 
 ```sh
 export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$(mktemp -d)/demo.sqlite3"
 yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic demo'
 yt-investigator research-results '{"query":"revenue","save":true}' |
-  python -c 'import json,sys
-print(json.dumps(dict(set_id=json.load(sys.stdin)["set_id"],confirm=True,format="bundle")))' |
+  jq -c '{set_id,confirm:true,format:"bundle"}' |
   yt-investigator export-evidence - |
-  python -c 'import hashlib,json,sys
-result=json.load(sys.stdin)
-digest=lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest()
-assert digest(result["content"]) == result["sha256"]
-bundle=json.loads(result["content"])
-assert bundle["manifest"]["sha256"] == {k:digest(v) for k,v in bundle["files"].items()}
-print(bundle["manifest"])'
+  jq '.content | fromjson | .manifest'
 ```
 
 Confirm permission to copy the material with the JSON boolean `confirm: true`.
@@ -52,12 +45,7 @@ in seconds, and a YouTube link rounded down to whole seconds.
 | html | Escaped text (`&`, `<`, `>`, `"` and `'`) with a restrictive content security policy, no external assets and only generated timestamp links. Times print as in markdown. |
 | graphml | Directed edges from version nodes to passage nodes. The `record` attribute contains JSON; passage records use sorted keys and `\uXXXX` escapes for non-ASCII. XML text escapes only `&`, `<` and `>`. |
 
-The byte format of every export is stable and identical between the Rust runtime and the
-Python package, so the same records produce the same `sha256` from either. The format
-follows v0.13: CSV rows end in CRLF; markdown and HTML print floating-point seconds with
-at least one decimal (`142.0`, Python `repr`); GraphML leaves quotes unescaped in element
-text. A change to any export byte is a breaking change and must be called out in the
-release notes. `tests/test_rust_parity.py` compares all seven formats byte for byte.
+Keep exported records and their digests together. CSV rows end in CRLF, Markdown and HTML use decimal seconds, and GraphML escapes XML text. Check the [Rust format tests](../tests/rust_integration.rs) before changing any of these conventions.
 
 Hashes cover exact bytes before transport encoding. The same ordered page and
 stored records reproduce the same bundle. Reimporting into a fresh database can
@@ -98,8 +86,7 @@ cues. Missing neighbors fail requested checks.
 
 Results refer to claims by zero-based index. Top-level keys are returned in fixed
 order (`claims`, `counts`, `verification_status`, `claim_support`), and `counts`
-preserves first-seen claim status order (matching Python's `Counter` order,
-byte-identical across Rust and Python). Malformed `evidence_id` values fail with
+preserves first-seen claim status order. Malformed `evidence_id` values fail with
 the expected `source_id:ordinal` format (`64 hex characters, a colon, then the
 passage number`). An empty citation list is `uncited`.
 For mixed citations the first applicable status wins in this order.

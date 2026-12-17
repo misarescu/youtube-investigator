@@ -5,13 +5,13 @@ Creation schedules an immediate first run. Only an explicit tick does work. No d
 no media or captions are acquired and no notifications are sent. Use the local CLI or the
 stdio MCP tool `monitor` with the same JSON object under `request`.
 
-Run this example with an activated virtual environment. It uses fictional evidence.
+Run this example with the Rust CLI and `jq` on PATH. It uses fictional evidence.
 
 ```sh
 export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$(mktemp -d)/monitor.sqlite3"
 yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic example'
 created=$(yt-investigator monitor '{"action":"create","query":"revenue","interval_seconds":60,"max_runs":4}')
-id=$(printf '%s' "$created" | python -c 'import json,sys; print(json.load(sys.stdin)["monitor_id"])')
+id=$(printf '%s' "$created" | jq -er '.monitor_id')
 yt-investigator monitor '{"action":"tick"}'
 yt-investigator monitor "{\"action\":\"status\",\"monitor_id\":\"$id\",\"run\":1}"
 yt-investigator monitor "{\"action\":\"stop\",\"monitor_id\":\"$id\"}"

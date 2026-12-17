@@ -46,10 +46,8 @@ calls reserve a slot in the workspace audit log before execution. This is separa
 from the provider quota. Audit rows include identity, operation, status, duration
 and byte counts, never request arguments, response bodies or tokens. Protect
 them like workspace metadata. Rejected authentication and throttled attempts are
-never audited; in Python, invalid tool arguments rejected by FastMCP before
-dispatch are excluded, whereas in the standalone Rust server tool argument
-validation runs inside the audited handler so malformed arguments are recorded as
-error rows and consume a rate-limit slot. A call to a tool outside the actor's
+never audited. Tool argument validation runs inside the audited handler, so
+malformed arguments are recorded as error rows and consume a rate-limit slot. A call to a tool outside the actor's
 role, or to a name that does not exist, is recorded as operation `refused`,
 never under the requested name.
 
@@ -58,7 +56,7 @@ HTTP request: each actor may send `4 × requests_per_minute + 60` requests a
 minute and have `max(2, READER_POOL_SIZE / 2)` calls in flight. Beyond either
 limit the answer is 429 with `Retry-After`. Still bound traffic at the proxy.
 Reserve distinct names for local processes too. Use independent random keys
-from `secrets.token_urlsafe(32)`. The server accepts 43–128 base64url characters
+with at least 32 random bytes. The server accepts 43–128 base64url characters
 without padding. Protect the configuration against modification. Deliver each
 key privately to its client through a secret manager. Replace or remove the
 digest and restart to rotate or revoke. These are replayable bearer keys with
@@ -95,55 +93,30 @@ writes one client key outside the checkout and prints only its digest into
 the service configuration. Run in a shell without command tracing.
 
 ```sh
-. .venv/bin/activate
 umask 077
 demo=$(mktemp -d)
 export EVIDENCE_DB="$demo/fixture.sqlite3" YOUTUBE_PROVIDER=fixture
 export REMOTE_PORT=8765
-REMOTE_ACTORS=$(python - "$demo" <<'PY'
-import hashlib, json, pathlib, secrets, sys
-key = secrets.token_urlsafe(32)
-(pathlib.Path(sys.argv[1]) / "reader.key").write_text(key)
-print(json.dumps([dict(name="demo", role="reader", sha256=hashlib.sha256(key.encode()).hexdigest())]))
-PY
-)
+openssl rand -hex 32 | tr -d '\n' > "$demo/reader.key"
+digest=$(openssl dgst -sha256 -r < "$demo/reader.key" | cut -d' ' -f1)
+REMOTE_ACTORS=$(jq -cn --arg hash "$digest" '[{name:"demo",role:"reader",sha256:$hash}]')
 export REMOTE_ACTORS
 yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic fixture'
 printf 'Private demo directory %s\n' "$demo"
-# Standalone Rust binary (recommended):
 yt-investigator remote
-# Or Python compatibility wrapper:
-# python -m youtube_investigator.remote
 ```
 
-In another shell with the virtual environment active, substitute the printed
-directory. This checks tool discovery without printing credentials or evidence.
+In another shell, substitute the printed directory. Pipe the header to curl so the key stays out of command arguments.
 
 ```sh
-python - /path/to/private/demo <<'PY'
-import asyncio, pathlib, sys
-import httpx
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
-
-async def check():
-    key = (pathlib.Path(sys.argv[1]) / "reader.key").read_text()
-    async with (
-        httpx.AsyncClient(headers={"Authorization": "Bearer " + key}, trust_env=False) as http,
-        streamable_http_client("http://127.0.0.1:8765/mcp", http_client=http) as (read, write, _),
-        ClientSession(read, write) as client,
-    ):
-        await client.initialize()
-        print(sorted(t.name for t in (await client.list_tools()).tools))
-
-asyncio.run(check())
-PY
+demo=/path/to/private/demo
+{ printf 'Authorization: Bearer '; cat "$demo/reader.key"; printf '\n'; } |
+  curl -fsS --noproxy '*' -H @- -H 'Content-Type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' http://127.0.0.1:8765/mcp |
+  jq -r '.result.tools[].name'
 ```
 
-Expect `research_results` and no `investigate`. Stop with Ctrl-C and dispose of
-the private demo directory. For repeatable offline checks run
-`python -m pytest -q tests/test_remote.py tests/test_interfaces.py`. These use
-the real SDK with an in-process HTTP transport and a separate stdio subprocess.
+Expect `research_results` and no `investigate`. Stop with Ctrl-C and dispose of the private demo directory. Run `cargo test --offline --locked --test security` for the HTTP checks and `cargo test --offline --locked --test contracts` for the stdio client.
 
 ## TLS proxy requirements
 

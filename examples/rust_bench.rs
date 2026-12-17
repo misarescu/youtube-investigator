@@ -1,4 +1,4 @@
-//! Repeatable offline Rust v1.0 benchmark matching `scripts/profile_v1.py` workloads.
+//! Repeatable offline benchmark of indexing, retrieval and analysis.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};

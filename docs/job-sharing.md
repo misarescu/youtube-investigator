@@ -7,7 +7,7 @@ queue can list and cancel handles. Use separate databases for separate trust dom
 
 ## Try it offline
 
-Run these commands from the checkout in an activated development environment with no
+Run these commands with the Rust CLI on PATH with no
 worker watching the temporary database. The synthetic file is a queue fixture only.
 
 ```sh
@@ -23,7 +23,7 @@ yt-investigator job-status SECOND_JOB_ID
 yt-investigator cancel-job SECOND_JOB_ID
 ```
 
-Replace the placeholders with the two returned job IDs. Note that `submit-job` requires `IMPORT_ROOT` explicitly (it does not fall back to the current working directory), `yt-investigator retry-job JOB_ID` requeues a failed job with its original input, and executing queued jobs requires the Python `media` worker (`python cli.py worker` or `.venv/bin/yt-investigator worker`). The second job stays queued
+Replace the placeholders with the two returned job IDs. Note that `submit-job` requires `IMPORT_ROOT` explicitly (it does not fall back to the current working directory), `yt-investigator retry-job JOB_ID` requeues a failed job with its original input, and executing queued jobs requires [local inference dependencies](ingestion.md#local-transcription-faster-whisper) and `yt-investigator worker`. The second job stays queued
 after the first cancellation. The last cancellation releases the queue slot and, for
 running work, revokes the worker lease. A cancelled handle stays cancelled even when
 other subscribers receive a source. Cancellation cannot undo committed evidence.
@@ -38,7 +38,7 @@ other subscribers receive a source. Cancellation cannot undo committed evidence.
   Archive requests match the entire validated catalog fingerprint.
 - Use identical settings, stable read-only inputs and the same immutable model on
   every process. Submission checks file metadata for configured model directories.
-  A cached model alias identifies the configured name only. The worker computes the
+  The worker computes the
   actual model revision from local content. Changed model settings require a fresh
   submission. A misconfigured worker can fail a claimed job.
 - A failed job stays failed until its subscriber explicitly retries. Retry preserves
@@ -46,9 +46,6 @@ other subscribers receive a source. Cancellation cannot undo committed evidence.
   and leaves other failed handles alone. Workers still recheck the file or approved
   catalog entry. Changed inputs require fresh submissions. A later submission after
   success runs again and may resolve to the same evidence version.
-- The schema upgrade keeps old job IDs, state, source references and leases. Pre-upgrade
-  jobs lack a model binding and run separately. Their first explicit retry binds to
-  the current configuration.
 
 ## Capacity and ordering
 
@@ -63,5 +60,4 @@ by one minute of queue time. A new priority-10 submission cannot pass work that
 has already waited ten minutes. Equal priorities use arrival order. Cancellation
 removes the subscriber's priority. Running work is never preempted.
 
-Run `python -m pytest -q tests/test_job_sharing.py tests/test_jobs.py tests/test_acquisition.py`
-for deterministic offline concurrency, retry, lease, provenance and archive checks.
+On Linux and macOS, run `cargo test --locked --offline --test worker` for offline supervisor, sharing, retry, cancellation and authorization checks. The tests use synthetic substitutes for FFmpeg and inference.

@@ -48,12 +48,4 @@ tokens, and digests can be guessed. Expired entries are ignored immediately
 and removed on subsequent requests. An idle database and backups need operator
 cleanup. SQLite deletion cannot guarantee forensic erasure.
 
-Run the offline checks from the repository root with the dev extra installed.
-
-```sh
-. .venv/bin/activate
-python -m pytest -q tests/test_shared_provider.py tests/test_investigations.py tests/test_sources.py tests/test_youtube.py
-```
-
-The tests use temporary databases and HTTPX mock transports. They do not verify
-live service quotas, live credentials or multi-host filesystems.
+Run `cargo test --locked --offline` from the repository root for fixture and quota checks. Live credentials, service quotas and multi-host filesystems are outside the offline tests.

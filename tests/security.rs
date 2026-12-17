@@ -473,7 +473,7 @@ fn stdio_server_survives_oversized_and_undecodable_messages() {
         stdin
             .write_all(
                 b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\
-                  \"params\":{\"name\":\"get_metadata\",\"arguments\":{\"video\":\"http:a\"}}}\n",
+                  \"params\":{\"name\":\"get_video_metadata\",\"arguments\":{\"video\":\"http:a\"}}}\n",
             )
             .unwrap();
         stdin

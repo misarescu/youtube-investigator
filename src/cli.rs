@@ -225,6 +225,15 @@ pub enum Command {
         #[arg(long, default_value_t = 100)]
         limit: i64,
     },
+    /// Process queued transcription jobs on Linux or macOS
+    Worker {
+        /// Process at most one waiting job, then exit
+        #[arg(long)]
+        once: bool,
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(hide = true)]
+    WorkerChild,
     /// Queue authorized local media for transcription
     SubmitJob {
         video: String,
@@ -435,6 +444,23 @@ pub fn run_cli() -> i32 {
 
 fn execute(cli: Cli) -> Result<Option<Value>> {
     match cli.command {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::WorkerChild => {
+            crate::jobs::worker::run_child()?;
+            return Ok(None);
+        }
+        Command::Worker { once } => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let started = crate::jobs::worker::supervise(Settings::from_env()?, once)?;
+                return Ok(Some(json!({"started": started})));
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = once;
+                return Err(Error::validation("The worker requires Linux or macOS"));
+            }
+        }
         Command::Mcp => {
             let settings = Settings::from_env()?;
             let app = Investigator::new(settings)?;
@@ -798,7 +824,9 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 coordinate(&app.store, &raw, &app.settings.agent_name)
             })?
         }
-        Command::Mcp | Command::Remote | Command::Api { .. } => unreachable!(),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::WorkerChild => unreachable!(),
+        Command::Mcp | Command::Remote | Command::Api { .. } | Command::Worker { .. } => unreachable!(),
     };
     Ok(Some(out))
 }

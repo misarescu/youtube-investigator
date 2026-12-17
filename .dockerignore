@@ -1,15 +1,9 @@
 **
 !Dockerfile
 !README.md
-!pyproject.toml
-!youtube_investigator/
-!youtube_investigator/**/*.py
-!youtube_investigator/providers/fixture.json
-youtube_investigator/**/__pycache__/
-
 !LICENSE
 !locks/
-!locks/*.txt
+!locks/media.txt
 !Cargo.toml
 !Cargo.lock
 !src/

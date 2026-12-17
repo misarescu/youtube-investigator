@@ -1,0 +1,147 @@
+//! Exercise the shipped stdio protocol with a fresh fictional workspace.
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use chrono::DateTime;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use youtube_investigator::db::migrate::migrate;
+
+#[test]
+fn stdio_contract() {
+    let dir = tempdir().unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_yt-investigator-mcp"))
+        .env_clear()
+        .env("EVIDENCE_DB", dir.path().join("workspace.db"))
+        .env("YOUTUBE_PROVIDER", "fixture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut id = 0;
+    let mut request = |method: &str, params: Value| {
+        id += 1;
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    };
+    let init = request(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"offline","version":"1"}}),
+    );
+    assert_eq!(init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    let list = request("tools/list", json!({}));
+    let mut names = HashSet::new();
+    for tool in list["tools"].as_array().unwrap() {
+        assert!(names.insert(tool["name"].as_str().unwrap()));
+        assert!(tool["inputSchema"].is_object() && tool["outputSchema"].is_object());
+        assert!(!tool["description"].as_str().unwrap().is_empty());
+    }
+    assert_eq!(names.len(), 42);
+    for alias in ["discover", "metadata", "search_transcripts"] {
+        assert!(!names.contains(alias));
+        let result = request("tools/call", json!({"name":alias,"arguments":{}}));
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Unknown tool")
+        );
+    }
+
+    let replay: Value = serde_json::from_str(include_str!("../contracts/v4.json")).unwrap();
+    assert_eq!(replay["contract_version"], 4);
+    let mut timestamp = None;
+    for case in replay["calls"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        assert!(names.contains(name));
+        let reply = request(
+            "tools/call",
+            json!({"name":name,"arguments":case["arguments"]}),
+        );
+        assert_eq!(reply["isError"], case["isError"], "{name}: {reply}");
+        let mut actual = reply["structuredContent"].clone();
+        let expected = &case["structuredContent"];
+        if actual.is_object() {
+            let text: Value =
+                serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, actual);
+        }
+        // Only the extraction time varies. Verify it once and require it to
+        // agree across the source and all of its evidence before normalizing.
+        if name == "get_source" {
+            let date = DateTime::parse_from_rfc3339(actual["added"].as_str().unwrap()).unwrap();
+            assert_eq!(date.offset().local_minus_utc(), 0);
+            timestamp = Some((actual["added"].clone(), expected["added"].clone()));
+        }
+        let rows = if actual["result"].is_array() {
+            actual["result"].as_array_mut().unwrap().as_mut_slice()
+        } else {
+            std::slice::from_mut(&mut actual)
+        };
+        for row in rows {
+            for field in ["added", "extracted_at"] {
+                if let Some(value) = row.get_mut(field) {
+                    let (observed, recorded) = timestamp.as_ref().unwrap();
+                    assert_eq!(value, observed);
+                    *value = recorded.clone();
+                }
+            }
+        }
+        assert_eq!(&actual, expected, "{name}");
+    }
+    drop(input);
+    assert!(server.wait().unwrap().success());
+    // Reopen the same workspace via the other binary and resolve the citation.
+    let hit = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+        .env_clear()
+        .env("EVIDENCE_DB", dir.path().join("workspace.db"))
+        .env("YOUTUBE_PROVIDER", "fixture")
+        .args(["search", "doubled"])
+        .output()
+        .unwrap();
+    assert!(hit.status.success());
+    let hits: Value = serde_json::from_slice(&hit.stdout).unwrap();
+    assert_eq!(
+        hits[0]["evidence_id"],
+        replay["calls"][6]["arguments"]["evidence_id"]
+    );
+}
+
+#[test]
+fn unsupported_databases_are_untouched() {
+    for version in [0, 1, 3, 10, 11, 12, 13] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE sources(id TEXT PRIMARY KEY, video TEXT, origin TEXT, added TEXT);
+            CREATE VIRTUAL TABLE segments USING fts5(source_id,video,start,end,text);
+            INSERT INTO segments VALUES('id','abcdefghijk',0,1,'fictional');",
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        assert!(migrate(&db).is_err());
+        assert!(db.is_autocommit());
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            version
+        );
+        assert_eq!(
+            db.query_row("SELECT text FROM segments", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "fictional"
+        );
+    }
+}

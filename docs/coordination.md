@@ -9,7 +9,7 @@ its backups private, run the storage owner on one host and never share the file 
 
 ## Try it offline
 
-From the repository root with the dev environment active, run this example in a fresh shell.
+From the repository root with the Rust CLI and `jq` on PATH, run this example in a fresh shell.
 The claim is piped directly into a completion request to keep the lease out of shell history.
 
 ```sh
@@ -18,10 +18,9 @@ export AGENT_NAME=planner
 yt-investigator coordinate '{"action":"create","title":"Review synthetic fixture","priority":2}'
 export AGENT_NAME=reviewer
 yt-investigator coordinate '{"action":"claim"}' |
-  python -c 'import json,sys; t=json.load(sys.stdin); print(json.dumps(dict(action="complete",task_id=t["task_id"],lease=t["lease"])))' |
+  jq -c '{action:"complete", task_id, lease}' |
   yt-investigator coordinate -
 yt-investigator coordinate '{"action":"list","limit":1}'
-python -m pytest -q tests/test_coordination.py
 ```
 
 Expect one complete task with one attempt. In MCP use the research or complete profile

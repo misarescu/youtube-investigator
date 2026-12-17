@@ -106,7 +106,7 @@ pub fn video_id(value: &str) -> Result<String> {
     if !u.username().is_empty() || u.password().is_some() || u.port().is_some() {
         return Err(err());
     }
-    // Reject explicit default port like :443 or :80 (Python urlsplit netloc != hostname).
+    // Reject explicit default port like :443 or :80.
     // `Url::parse` also accepts `http:a`, which has no authority to compare.
     let after_scheme = value
         .get(u.scheme().len()..)
@@ -369,7 +369,7 @@ impl Provenance {
         Ok(())
     }
 
-    /// Equivalent to Python `provenance.model_dump(exclude_defaults=True, exclude={"origin"}, exclude_none=True)`.
+    /// Optional provenance fields in digest order. The origin is encoded separately.
     pub fn extras_for_digest(&self) -> Map<String, Value> {
         let mut map = Map::new();
         if let Some(v) = &self.channel {
@@ -468,9 +468,9 @@ pub struct Evidence {
     pub related_claims: Vec<String>,
 }
 
-/// Python's `repr(float)`: shortest round-trip digits, `.0` on integral values, and
+/// Use the shortest round-trip digits, `.0` on integral values, and
 /// scientific notation with a signed two-digit exponent outside `1e-4 <= |x| < 1e16`.
-pub fn py_float_repr(value: f64) -> String {
+pub fn format_decimal(value: f64) -> String {
     if value.is_nan() {
         return "NaN".into();
     }
@@ -492,26 +492,26 @@ pub fn py_float_repr(value: f64) -> String {
     }
 }
 
-/// Separators and escaping for a Python `json.dumps` call.
+/// Separators and escaping for stable hashes and exports.
 #[derive(Clone, Copy)]
-pub struct PyJson {
+pub struct JsonStyle {
     pub compact: bool,
     pub ensure_ascii: bool,
 }
 
-/// Format JSON identically to Python's `json.dumps(value, ensure_ascii=False)` (default separators `", "` and `": "`).
-pub fn py_json_dumps(value: &Value) -> String {
-    py_json(value, PyJson { compact: false, ensure_ascii: false })
+/// Source hashes cover UTF-8 JSON with a space after commas and colons.
+pub fn digest_json(value: &Value) -> String {
+    format_json(value, JsonStyle { compact: false, ensure_ascii: false })
 }
 
-/// Format JSON like Python's `json.dumps` with the given separators and `ensure_ascii`, keeping key order.
-pub fn py_json(value: &Value, style: PyJson) -> String {
+/// Encode JSON in insertion order using the supplied separators and escaping.
+pub fn format_json(value: &Value, style: JsonStyle) -> String {
     let mut out = String::new();
-    write_py_json(value, style, &mut out);
+    write_json_value(value, style, &mut out);
     out
 }
 
-fn write_py_string(s: &str, ensure_ascii: bool, out: &mut String) {
+fn write_json_string(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -534,7 +534,7 @@ fn write_py_string(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
 }
 
-fn write_py_json(value: &Value, style: PyJson, out: &mut String) {
+fn write_json_value(value: &Value, style: JsonStyle, out: &mut String) {
     let (item_sep, key_sep) = if style.compact { (",", ":") } else { (", ", ": ") };
     match value {
         Value::Null => out.push_str("null"),
@@ -546,17 +546,17 @@ fn write_py_json(value: &Value, style: PyJson, out: &mut String) {
             } else if let Some(u) = n.as_u64() {
                 out.push_str(&u.to_string());
             } else if let Some(f) = n.as_f64() {
-                out.push_str(&py_float_repr(f));
+                out.push_str(&format_decimal(f));
             }
         }
-        Value::String(s) => write_py_string(s, style.ensure_ascii, out),
+        Value::String(s) => write_json_string(s, style.ensure_ascii, out),
         Value::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(item_sep);
                 }
-                write_py_json(item, style, out);
+                write_json_value(item, style, out);
             }
             out.push(']');
         }
@@ -566,16 +566,16 @@ fn write_py_json(value: &Value, style: PyJson, out: &mut String) {
                 if i > 0 {
                     out.push_str(item_sep);
                 }
-                write_py_string(k, style.ensure_ascii, out);
+                write_json_string(k, style.ensure_ascii, out);
                 out.push_str(key_sep);
-                write_py_json(v, style, out);
+                write_json_value(v, style, out);
             }
             out.push('}');
         }
     }
 }
 
-/// Compute the immutable v0.1–v0.13 compatible SHA-256 source version ID.
+/// Compute the immutable SHA-256 source version ID.
 pub fn version_id(
     video: &str,
     provenance: &Provenance,
@@ -641,7 +641,7 @@ pub fn version_id(
         );
         payload.push(Value::Object(ch_obj));
     }
-    let serialized = py_json_dumps(&Value::Array(payload));
+    let serialized = digest_json(&Value::Array(payload));
     let digest = Sha256::digest(serialized.as_bytes());
     hex::encode(digest)
 }
@@ -669,8 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn v01_legacy_hash_parity() {
-        // Matches Python version_id("abcdefghijk", Provenance(origin="manual"), [Segment(start=0.0, end=5.0, text="Hello world")])
+    fn plain_source_digest_is_stable() {
         let rows = vec![Segment {
             start: 0.0,
             end: 5.0,
@@ -680,23 +679,23 @@ mod tests {
             language: None,
         }];
         let prov = Provenance::new("manual");
-        let payload = py_json_dumps(&serde_json::json!([
+        let payload = digest_json(&serde_json::json!([
             "abcdefghijk",
             "manual",
             [[0.0, 5.0, "Hello world"]]
         ]));
         assert_eq!(payload, r#"["abcdefghijk", "manual", [[0.0, 5.0, "Hello world"]]]"#);
         let h = version_id("abcdefghijk", &prov, &rows, &[]);
-        assert_eq!(h.len(), 64);
+        assert_eq!(h, "b827c7b76076bb468342ed2c90b973f071c257da3c6aa4a116383420b2eeb1f6");
     }
 }
 
 #[cfg(test)]
-mod py_format_tests {
+mod format_tests {
     use super::*;
 
     #[test]
-    fn float_repr_matches_python() {
+    fn stable_decimal_formatting() {
         let cases = [
             (0.0, "0.0"),
             (-0.0, "-0.0"),
@@ -721,19 +720,19 @@ mod py_format_tests {
             (1e-320, "1e-320"),
         ];
         for (value, want) in cases {
-            assert_eq!(py_float_repr(value), want, "{value:e}");
+            assert_eq!(format_decimal(value), want, "{value:e}");
         }
     }
 
     #[test]
-    fn json_styles_match_python() {
+    fn stable_json_encoding() {
         let value = serde_json::json!({"b": [1, 2.0, "é\u{7f}😀\"\n"], "a": null});
         assert_eq!(
-            py_json(&value, PyJson { compact: false, ensure_ascii: true }),
+            format_json(&value, JsonStyle { compact: false, ensure_ascii: true }),
             r#"{"b": [1, 2.0, "\u00e9\u007f\ud83d\ude00\"\n"], "a": null}"#
         );
         assert_eq!(
-            py_json(&value, PyJson { compact: true, ensure_ascii: false }),
+            format_json(&value, JsonStyle { compact: true, ensure_ascii: false }),
             "{\"b\":[1,2.0,\"é\u{7f}😀\\\"\\n\"],\"a\":null}"
         );
     }

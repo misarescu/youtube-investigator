@@ -1,5 +1,5 @@
-//! Native Rust integration tests covering schema 0–12 migrations, rollback,
-//! v0.1–v0.13 SHA-256 digests, native SQLite UDFs, parsers, analysis, semantic search,
+//! Native Rust integration tests covering schema initialization, rollback,
+//! source digests, native SQLite UDFs, parsers, analysis, semantic search,
 //! coordination, findings, reports, maintenance, and RBAC.
 
 use std::collections::HashSet;
@@ -52,16 +52,15 @@ fn schema_rollback_preserves_previous_version_on_corrupted_db() {
 }
 
 #[test]
-fn all_45_tools_advertised_and_end_to_end_workspace_flow() {
+fn all_42_tools_advertised_and_end_to_end_workspace_flow() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("ws.sqlite3");
     let mut s = fixture_settings(db);
     s.import_root = Some(dir.path().to_path_buf());
     let app = Investigator::new(s).unwrap();
 
-    // 45 tools advertised
     let tools = list_tools(None);
-    assert_eq!(tools.len(), 45);
+    assert_eq!(tools.len(), 42);
     let names: HashSet<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -406,7 +405,7 @@ fn mcp_tool_dispatch_and_parsers_glued_cues() {
     let res = call_tool(
         &app,
         None,
-        "discover",
+        "search_videos",
         json!({"query": "revenue"}).as_object().unwrap(),
     );
     assert_eq!(res["isError"], false);
@@ -433,8 +432,7 @@ fn mcp_tool_dispatch_and_parsers_glued_cues() {
 }
 
 #[test]
-fn raw_panel_fixtures_match_python_goldens() {
-    // Goldens come from the Python parser (scripts/raw_panel_fixtures.py); Rust must match them exactly.
+fn raw_panel_fixtures_match_expected_segments() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/raw_panel");
     let mut checked = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
@@ -554,7 +552,7 @@ fn romanian_is_accent_sensitive_by_default_and_list_sources_summary() {
 }
 
 #[test]
-fn text_content_compact_default_and_pretty_per_item() {
+fn text_content_mirrors_structured_content() {
     use youtube_investigator::config::TextContentMode;
     assert_eq!(Settings::default().mcp_text_content, TextContentMode::Compact);
     let dir = TempDir::new().unwrap();
@@ -569,21 +567,15 @@ fn text_content_compact_default_and_pretty_per_item() {
     let dir = TempDir::new().unwrap();
     let pretty = retest_app(&dir, TextContentMode::Pretty);
     let reply = tool(&pretty, "find_evidence", json!({"query": "primărie", "word_mode": "romanian"}));
-    let rows = reply["structuredContent"]["result"].as_array().unwrap();
-    let blocks = reply["content"].as_array().unwrap();
-    assert_eq!(blocks.len(), rows.len());
-    for (block, row) in blocks.iter().zip(rows) {
-        let text = block["text"].as_str().unwrap();
-        assert_eq!(text, serde_json::to_string_pretty(row).unwrap());
-    }
     let empty = tool(&pretty, "find_evidence", json!({"query": "zzzzzz"}));
-    assert_eq!(empty["content"], json!([]));
-    let single = tool(&pretty, "list_sources", json!({"view": "summary"}));
-    assert_eq!(single["content"].as_array().unwrap().len(), 1);
+    for response in [reply, empty] {
+        let expected = serde_json::to_string_pretty(&response["structuredContent"]).unwrap();
+        assert_eq!(response["content"], json!([{"type":"text","text":expected}]));
+    }
 }
 
 #[test]
-fn exports_audit_and_diagnostics_match_python_formatting() {
+fn exports_audit_and_diagnostics_have_stable_formatting() {
     use youtube_investigator::config::TextContentMode;
     let dir = TempDir::new().unwrap();
     let app = retest_app(&dir, TextContentMode::Compact);
@@ -602,11 +594,11 @@ fn exports_audit_and_diagnostics_match_python_formatting() {
     assert!(markdown.contains(&format!("{sid}:1 (0.0–3.0 s)")), "{markdown}");
     assert!(export("html").contains("(3.0–6.0 s)"));
     let graphml = export("graphml");
-    assert!(!graphml.contains("&quot;"), "ElementTree escapes only & < > in text");
-    assert!(graphml.contains(r#"{"acquisition": null, "added": "#), "json.dumps default separators: {graphml}");
+    assert!(!graphml.contains("&quot;"), "XML text escapes only & < > in text");
+    assert!(graphml.contains(r#"{"acquisition": null, "added": "#), "sorted keys and spaced separators: {graphml}");
     assert!(graphml.contains(r#"prim\u0103riei \u0219i \"asisten\u021bi\""#), "ensure_ascii escapes");
 
-    // dict(Counter(...)) order: statuses in first-seen claim order, stable across runs.
+    // Statuses in first-seen claim order, stable across runs.
     let audit = tool(&app, "audit_citations", json!({"request": {"claims": [
         {"text": "gone", "citations": [{"evidence_id": format!("{sid}:99")}]},
         {"text": "quoted", "citations": [{"evidence_id": format!("{sid}:1"), "quote": "Bugetul"}]},

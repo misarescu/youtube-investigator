@@ -23,12 +23,12 @@ yt-investigator ingest VIDEO_ID --track-id TRACK_ID --origin 'Authorized channel
 
 ## Resumable discovery investigations
 
-Save 1–20 queries and shared filters before any API call, then resume one page at a time across restarts (the standalone Rust binary bundles IANA tzdata; Python `zoneinfo` requires the system IANA time zone database):
+Save 1–20 queries and shared filters before any API call, then resume one page at a time across restarts (the Rust binary bundles IANA tzdata):
 
 ```sh
 export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$PWD/discovery.sqlite3"
 plan=$(yt-investigator start-investigation revenue 'fictional hearing' --daily-budget 2)
-id=$(printf '%s' "$plan" | python -c 'import json,sys; print(json.load(sys.stdin)["investigation_id"])')
+id=$(printf '%s' "$plan" | jq -er '.investigation_id')
 yt-investigator resume-investigation "$id"
 yt-investigator resume-investigation "$id"
 yt-investigator investigation-status "$id" --limit 10 --offset 0
@@ -64,4 +64,4 @@ yt-investigator delete-source SOURCE_ID --confirm
 
 ## Authorized caption smoke check
 
-Run `python examples/caption_smoke.py` to print the quota estimate, `python examples/caption_smoke.py --fixture` for the offline fixture check, or `--live` with `YOUTUBE_API_KEY`, `YOUTUBE_OAUTH_TOKEN`, `SMOKE_CHANNEL_ID`, `SMOKE_VIDEO_ID`, `SMOKE_QUERY`, `SMOKE_TRACK_ID`, `SMOKE_LANGUAGE`, and `SMOKE_TERM` in the process environment. Only redacted date/outcome JSON is printed.
+For the offline check use `cargo test --locked --offline --test rust_integration all_42_tools`. For a live check, use a temporary private workspace, the credentials above and a video you are authorized to edit. List its tracks, import the approved track ID and resolve a known passage with `search` and `evidence`. Verify the original wording, timestamp, track ID, extraction method and retention deadline locally. These requests consume quota. Record only the date and outcome.

@@ -15,6 +15,18 @@ use crate::evidence::{
 use crate::imports::{file_identity, is_media_ext, metadata_stamp, open_import};
 use crate::ingestion::authorize_archive;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod worker;
+
+const MODEL_FILES: &[&str] = &[
+    "model.bin",
+    "tokenizer.json",
+    "config.json",
+    "vocabulary.txt",
+    "vocabulary.json",
+    "preprocessor_config.json",
+];
+
 pub const LEASE_SECONDS: f64 = 30.0;
 pub const MAX_SUBSCRIBERS: i64 = 1000;
 
@@ -51,6 +63,22 @@ struct JobInput {
     language: Option<String>,
     file: Option<String>,
     origin: Option<String>,
+}
+
+impl JobInput {
+    fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Self, Option<String>)> {
+        Ok((
+            Self {
+                video: r.get(0)?,
+                input_kind: r.get(1)?,
+                identity: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                language: r.get(3)?,
+                file: r.get(4)?,
+                origin: r.get(5)?,
+            },
+            r.get(6)?,
+        ))
+    }
 }
 
 fn now_unix() -> f64 {
@@ -139,14 +167,7 @@ impl Jobs {
         };
         let model = Path::new(&self.store.settings.whisper_model);
         let mut parts: BTreeMap<&str, (u64, u64, u64, i128, i128)> = BTreeMap::new();
-        for name in [
-            "model.bin",
-            "tokenizer.json",
-            "config.json",
-            "vocabulary.txt",
-            "vocabulary.json",
-            "preprocessor_config.json",
-        ] {
+        for &name in MODEL_FILES {
             if let Ok(st) = std::fs::metadata(model.join(name)) {
                 parts.insert(name, metadata_stamp(&st));
             }
@@ -317,9 +338,7 @@ impl Jobs {
             self.store.settings.max_media_bytes,
         )
         .map_err(|_| {
-            Error::archive(
-                "Audio unavailable. Check archive file, permissions and MAX_MEDIA_BYTES",
-            )
+            Error::archive("Audio unavailable. Check archive file, permissions and MAX_MEDIA_BYTES")
         })?;
         let input = JobInput {
             video: entry.video_id.clone(),
@@ -338,7 +357,10 @@ impl Jobs {
 
     pub fn list_jobs(&self, state: Option<&str>, limit: i64, offset: i64) -> Result<Vec<Job>> {
         if let Some(st) = state {
-            if !matches!(st, "queued" | "running" | "completed" | "failed" | "cancelled") {
+            if !matches!(
+                st,
+                "queued" | "running" | "completed" | "failed" | "cancelled"
+            ) {
                 return Err(Error::validation("Invalid job state"));
             }
         }
@@ -360,7 +382,10 @@ impl Jobs {
         self.with_tx(|db| {
             let job = Self::get_job(db, job_id)?;
             if matches!(job.state.as_str(), "queued" | "running") {
-                db.execute("UPDATE job_subscribers SET cancelled=1 WHERE id=?", [job_id])?;
+                db.execute(
+                    "UPDATE job_subscribers SET cancelled=1 WHERE id=?",
+                    [job_id],
+                )?;
                 Self::release_work(db, &job.work_id)?;
             }
             Self::get_job(db, job_id)
@@ -376,19 +401,7 @@ impl Jobs {
             let (input, prev_key): (JobInput, Option<String>) = db.query_row(
                 "SELECT video,input_kind,identity,language,file,origin,work_key FROM media_jobs WHERE id=?",
                 [&job.work_id],
-                |r| {
-                    Ok((
-                        JobInput {
-                            video: r.get(0)?,
-                            input_kind: r.get(1)?,
-                            identity: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                            language: r.get(3)?,
-                            file: r.get(4)?,
-                            origin: r.get(5)?,
-                        },
-                        r.get(6)?,
-                    ))
-                },
+                JobInput::from_row,
             )?;
             self.enqueue(db, &input, job.priority, Some(&job), prev_key.as_deref())
         })
