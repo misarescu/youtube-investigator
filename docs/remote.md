@@ -72,14 +72,16 @@ installed version are available.
 | Role | Additional tools |
 | --- | --- |
 | reader | None |
-| investigator | investigate, list_caption_tracks, analyze, submit_finding |
+| investigator | investigate, list_caption_tracks, analyze, submit_finding, label_speaker |
 | worker | coordinate |
 | reviewer | review_finding, audit_citations, export_evidence |
 | administrator | coordinate, events, audit_citations, export_evidence, diagnostics |
 
 The operator assigns the identity and role. Client arguments, headers and
 `MCP_PROFILE` cannot expand the allowlist. Only investigators may call
-`investigate`. Authorize caption ingestion explicitly with exact
+`investigate` and `label_speaker`. A speaker label is shared by the whole
+workspace: the latest investigator to label a passage replaces the earlier
+label, and the label records that actor. Authorize caption ingestion explicitly with exact
 `authorized_tracks` video-to-track mappings and an `origin` for material the
 group may process. Limit the server's YouTube authorization accordingly.
 No role can use the local file, archive, media job, direct ingestion, refresh,

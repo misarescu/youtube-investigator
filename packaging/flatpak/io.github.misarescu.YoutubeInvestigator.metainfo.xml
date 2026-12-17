@@ -20,6 +20,11 @@
     <binary>yt-investigator-mcp</binary>
   </provides>
   <releases>
+    <release version="1.4.1" date="2026-12-17">
+      <description>
+        <p>find_evidence, get_context and get_transcript report total, truncated and next_offset in every format. Every MCP tool declares read-only, destructive, idempotent and open-world hints, so clients stop asking for approval on reads such as get_transcript. The new label_speaker tool attributes a passage interval to a named speaker without changing the source record, results carry the label, and find_evidence and research_results filter by speakers. Opening a workspace upgrades schema 13 to 14 in one transaction.</p>
+      </description>
+    </release>
     <release version="1.4.0" date="2026-12-17">
       <description>
         <p>Reject unknown parameters on all MCP tools, allow raw_text transcript ingestion without IMPORT_ROOT, skip standalone Chapters panel headings and empty chapter headings with line-numbered parse errors, default find_evidence, get_context and get_transcript to compact output, add multi-source source_ids and videos filters, per-term case sensitivity, optional fuzzy ASR-variant matching, true totals in research_results, compact analyze output and exact_casefold repeats, detailed audit_citations mismatches with accent_insensitive, submit_finding citation echo, author withdrawal in review_finding, paginated list_sources totals and summary timestamps, start_investigation Pacific timezone labels and daily_budget=0, optional markdown include_provenance, full CLI help descriptions, and versioned schema refusal errors.</p>

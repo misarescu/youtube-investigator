@@ -12,7 +12,9 @@ use crate::evidence::{
     Evidence, citation_re, set_id_re, validate_language, validate_source_id, video_id,
 };
 use crate::operations::record_savings;
-use crate::search::{MatchMode, SearchAlternative, SearchOptions, WordMode, acronym_warnings};
+use crate::search::{
+    MatchMode, SearchAlternative, SearchOptions, WordMode, acronym_warnings, validate_speakers,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -86,6 +88,8 @@ pub struct ResultRequest {
     pub channel: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
+    #[serde(default)]
+    pub speakers: Option<Vec<String>>,
     #[serde(default)]
     pub sort: SortOrder,
     #[serde(default)]
@@ -186,6 +190,9 @@ impl ResultRequest {
         }
         if let Some(lang) = &self.language {
             validate_language(lang)?;
+        }
+        if let Some(names) = &self.speakers {
+            validate_speakers(names)?;
         }
         if !(1..=100).contains(&self.limit) {
             return Err(Error::validation("Limit must be between 1 and 100"));
@@ -321,7 +328,7 @@ pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
             let items: Vec<Value> = rows
                 .iter()
                 .map(|r| {
-                    json!({
+                    let mut item = json!({
                         "evidence_id": r.evidence_id,
                         "video_id": r.video_id,
                         "text": r.text,
@@ -332,7 +339,11 @@ pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
                         "language": r.language,
                         "origin": r.origin,
                         "extraction_method": r.extraction_method,
-                    })
+                    });
+                    if let Some(label) = &r.speaker_label {
+                        item["speaker_label"] = Value::String(label.clone());
+                    }
+                    item
                 })
                 .collect();
             map.insert("items".into(), Value::Array(items));
@@ -367,6 +378,14 @@ pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
                 json!(["source_index", "ordinal", "start", "end", "text", "url"]),
             );
             map.insert("items".into(), Value::Array(items));
+            // Rows keep their six columns. Labels travel beside them, one per
+            // item, and only when the page has any.
+            if rows.iter().any(|r| r.speaker_label.is_some()) {
+                map.insert(
+                    "speaker_labels".into(),
+                    rows.iter().map(|r| json!(r.speaker_label)).collect(),
+                );
+            }
         }
     }
     map
@@ -551,6 +570,7 @@ pub(crate) fn research_results_with_lease(
             accent_insensitive: request.accent_insensitive,
             case_sensitive: request.case_sensitive,
             fuzzy: request.fuzzy,
+            speakers: request.speakers.as_deref(),
         };
         let (page_rows, window_len, total, trunc) =
             store.search_window_fast(q, &opts, request.limit, request.offset)?;
@@ -591,6 +611,7 @@ pub(crate) fn research_results_with_lease(
             accent_insensitive: request.accent_insensitive,
             case_sensitive: request.case_sensitive,
             fuzzy: request.fuzzy,
+            speakers: request.speakers.as_deref(),
         };
         let (hits, total_hits, trunc) =
             store.search_window_with_total(q, &opts, request.other_id.is_none())?;
@@ -641,6 +662,12 @@ pub(crate) fn research_results_with_lease(
         }
         if let Some(lang) = &request.language {
             rows.retain(|r| matches_language(r, lang));
+        }
+        if let Some(names) = &request.speakers {
+            rows.retain(|r| {
+                let effective = r.speaker_label.as_ref().or(r.speaker.as_ref());
+                effective.is_some_and(|name| names.contains(name))
+            });
         }
     }
 

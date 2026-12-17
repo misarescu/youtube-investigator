@@ -1401,6 +1401,37 @@ pub struct SearchOptions<'a> {
     pub accent_insensitive: bool,
     pub case_sensitive: bool,
     pub fuzzy: bool,
+    /// Keep passages attributed to one of these names: the manual label, or
+    /// the speaker in the source record where no label is set.
+    pub speakers: Option<&'a [String]>,
+}
+
+/// The manual label of a passage, else the speaker recorded at ingestion.
+pub const EFFECTIVE_SPEAKER_SQL: &str = "coalesce((SELECT l.speaker FROM speaker_labels l \
+     WHERE l.source_id=p.source_id AND l.ordinal=p.ordinal),p.speaker)";
+
+pub fn validate_speaker(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(Error::validation(
+            "Speaker must be 1–256 characters without control characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Filter values match stored names exactly, so they are bounded but not rewritten.
+pub fn validate_speakers(names: &[String]) -> Result<()> {
+    if names.is_empty() || names.len() > 20 {
+        return Err(Error::validation("Expected 1–20 speakers"));
+    }
+    if names
+        .iter()
+        .any(|name| name.is_empty() || name.chars().nth(256).is_some())
+    {
+        return Err(Error::validation("Speaker must be 1–256 characters"));
+    }
+    Ok(())
 }
 
 pub struct SearchClause {
@@ -1462,6 +1493,12 @@ pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<Sear
         let (lsql, lparams) = language_condition(lang)?;
         conditions.push(lsql);
         params.extend(lparams);
+    }
+    if let Some(names) = opts.speakers {
+        validate_speakers(names)?;
+        let marks = vec!["?"; names.len()].join(",");
+        conditions.push(format!("{EFFECTIVE_SPEAKER_SQL} IN ({marks})"));
+        params.extend(names.iter().cloned());
     }
 
     let groups = parse_groups(

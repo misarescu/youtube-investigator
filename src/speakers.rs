@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{validate_origin, validate_source_id};
+use crate::search::validate_speaker;
+use crate::sources::{ACTIVE, iso_micros, now_utc};
 
 fn label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -287,5 +289,89 @@ pub fn speaker_turns(store: &Store, req: SpeakerRequest) -> Result<Value> {
         },
         "turns": aligned,
         "attributions": attributions,
+    }))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelRequest {
+    pub source_id: String,
+    pub start: f64,
+    pub end: f64,
+    /// A name to attribute the interval to, or null to remove its labels.
+    pub speaker: Option<String>,
+}
+
+/// Attribute every passage overlapping `[start, end)` to a speaker, or remove
+/// those attributions. Labels are stored beside the source record: its text,
+/// ingested speaker tags, hash and citation IDs never change.
+pub fn label_speaker(store: &Store, req: LabelRequest, actor: &str) -> Result<Value> {
+    let sid = validate_source_id(&req.source_id)?;
+    let (start, end) = (req.start, req.end);
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || start >= end || end > 1e9 {
+        return Err(Error::validation("Invalid time interval"));
+    }
+    let speaker = req.speaker.as_deref().map(validate_speaker).transpose()?;
+
+    let mut db = store.connect()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let stamp = iso_micros(now_utc());
+    let active: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM sources s WHERE s.id=? AND {ACTIVE})"),
+        rusqlite::params![&sid, &stamp],
+        |r| r.get(0),
+    )?;
+    if !active {
+        return Err(Error::source_unavailable("Source unavailable or expired"));
+    }
+    const OVERLAP: &str = "FROM passages p WHERE p.source_id=?1 AND p.end>?2 AND p.start<?3";
+    let (passages, first, last): (i64, Option<i64>, Option<i64>) = tx.query_row(
+        &format!("SELECT count(*),min(p.ordinal),max(p.ordinal) {OVERLAP}"),
+        rusqlite::params![&sid, start, end],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let (Some(first), Some(last)) = (first, last) else {
+        return Err(Error::validation("No passages overlap that interval"));
+    };
+    let replaced = match &speaker {
+        Some(name) => {
+            let replaced: i64 = tx.query_row(
+                &format!(
+                    "SELECT count(*) FROM speaker_labels WHERE source_id=?1 \
+                     AND ordinal IN (SELECT p.ordinal {OVERLAP})"
+                ),
+                rusqlite::params![&sid, start, end],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO speaker_labels(source_id,ordinal,speaker,actor,created) \
+                     SELECT p.source_id,p.ordinal,?4,?5,?6 {OVERLAP} \
+                     ON CONFLICT(source_id,ordinal) DO UPDATE SET \
+                     speaker=excluded.speaker,actor=excluded.actor,created=excluded.created"
+                ),
+                rusqlite::params![&sid, start, end, name, actor, &stamp],
+            )?;
+            replaced
+        }
+        None => tx.execute(
+            &format!(
+                "DELETE FROM speaker_labels WHERE source_id=?1 \
+                 AND ordinal IN (SELECT p.ordinal {OVERLAP})"
+            ),
+            rusqlite::params![&sid, start, end],
+        )? as i64,
+    };
+    tx.commit()?;
+    Ok(json!({
+        "source_id": sid,
+        "start": start,
+        "end": end,
+        "speaker": speaker,
+        "passages": passages,
+        "replaced": replaced,
+        "first_evidence_id": format!("{sid}:{first}"),
+        "last_evidence_id": format!("{sid}:{last}"),
+        "verification_status": "unverified",
     }))
 }
