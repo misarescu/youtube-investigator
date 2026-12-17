@@ -2,7 +2,9 @@
 
 ## Platform packages
 
-Download the v1.3 packages from [GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.3) and verify them against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows). From v1.2 each asset also has a signed build provenance attestation: `gh attestation verify <file> --repo misarescu/youtube-investigator` confirms it was built by this repository's release workflow:
+Download [v1.3.0 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.3.0). Use the full `v1.3.0` tag for source builds too. The earlier `v1.3` tag failed Windows validation and has no release packages.
+
+Verify downloads against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows). To check signed build provenance, run `gh attestation verify <file> --repo misarescu/youtube-investigator`.
 
 - **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.3.0-1_amd64.deb` (or `youtube-investigator_1.3.0-1_arm64.deb`)
 - **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.3.0-1.x86_64.rpm` (or `youtube-investigator-1.3.0-1.aarch64.rpm`)

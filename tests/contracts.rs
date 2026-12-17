@@ -119,7 +119,12 @@ fn stdio_contract() {
         .args(["search", "doubled"])
         .output()
         .unwrap();
-    assert!(hit.status.success());
+    assert!(
+        hit.status.success(),
+        "CLI search of the MCP workspace failed ({}): {}",
+        hit.status,
+        String::from_utf8_lossy(&hit.stderr)
+    );
     let hits: Value = serde_json::from_slice(&hit.stdout).unwrap();
     assert_eq!(
         hits[0]["evidence_id"],
