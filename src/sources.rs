@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::db::Store;
 use crate::error::{Error, Result};
@@ -78,6 +79,21 @@ pub struct Source {
     pub refreshed_at: Option<String>,
     pub refresh_after: Option<String>,
     pub expires_at: Option<String>,
+}
+
+impl Source {
+    /// The slim `view="summary"` row, in Python's `SourceSummary` field order.
+    pub fn summary(&self) -> Value {
+        json!({
+            "source_id": self.source_id,
+            "video_id": self.video_id,
+            "title": self.title,
+            "channel": self.channel,
+            "language": self.language,
+            "languages": self.languages,
+            "segments": self.segments,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

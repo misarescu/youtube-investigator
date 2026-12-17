@@ -141,12 +141,12 @@ impl ResultRequest {
         }
         if let Some(sid) = &self.set_id {
             if !set_id_re().is_match(sid) {
-                return Err(Error::validation("Invalid set_id"));
+                return Err(Error::invalid_hex_id("set_id"));
             }
         }
         if let Some(oid) = &self.other_id {
             if !set_id_re().is_match(oid) {
-                return Err(Error::validation("Invalid other_id"));
+                return Err(Error::invalid_hex_id("other_id"));
             }
         }
         if let Some(v) = &self.video {

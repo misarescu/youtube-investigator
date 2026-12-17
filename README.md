@@ -8,7 +8,7 @@ A local, timestamped evidence index for YouTube research. Discover videos, impor
 
 ### Standalone Rust binaries (v1.0)
 
-Prebuilt release packages are published on [GitHub Releases](https://github.com/misarescu/youtube-investigator/releases) for **Windows** (`.zip`), **macOS** (`arm64` / `x86_64` `.tar.gz`), and **Linux** (`.deb`, `.rpm`, `.flatpak`, and `.tar.gz`), or build from source (bundled SQLite/FTS5, zero runtime dependencies):
+Prebuilt release packages are published on [GitHub Releases](https://github.com/misarescu/youtube-investigator/releases) for **Windows** (`.zip`), **macOS** (`arm64` / `x86_64` `.tar.gz`), and **Linux** (`.deb`, `.rpm`, `.flatpak`, and `.tar.gz`), or build from source with **Rust 1.89 or newer** (`rust-version` in `Cargo.toml`; bundled SQLite/FTS5, zero runtime dependencies):
 
 ```sh
 cargo build --release --locked --bins
@@ -42,15 +42,15 @@ Start `yt-investigator-mcp` over stdio using [examples/mcp.json](examples/mcp.js
 
 - **`IMPORT_ROOT`**: dedicated read-only directory for authorized local files (omit to disable MCP file access).
 - **`MCP_PROFILE`**: `essential` (6 core tools), `research` (investigation & analysis), or `complete` (default, all tools). Profiles reduce advertised schemas, not access controls.
-- **`MCP_TEXT_CONTENT`**: `pretty` (default), `compact`, or `omit` (skips the duplicate JSON text block when clients read `structuredContent`, cutting response tokens roughly in half).
+- **`MCP_TEXT_CONTENT`**: `compact` (default: one minified JSON text block mirroring `structuredContent`), `omit` (no duplicate text block for clients that read `structuredContent`, cutting response tokens roughly in half), or `pretty` (the v0.13 layout: indented JSON, one block per item for list-returning tools and none for an empty list).
 
 ### Agent cheat sheet
 
 | Task | Key MCP tools | Notes |
 | --- | --- | --- |
-| **Discover** | `search_videos`, `get_channel_videos`, `get_video_metadata`, `get_comments`, `start_investigation` / `resume_investigation` | `channel_id` accepts `UC…` IDs or `@handle` across discovery, `investigate`, `start_investigation`, and `monitor`. `contentDetails.caption` can report `"false"` even when panel transcripts exist. |
+| **Discover** | `search_videos`, `get_channel_videos`, `get_video_metadata`, `get_comments`, `start_investigation` / `resume_investigation` | `channel_id` accepts `UC…` IDs or `@handle` across discovery, `investigate`, `start_investigation`, and `monitor`. `start_investigation` takes top-level fields and also accepts the `{"request": {...}}` envelope used by `investigate`, `research_results` and `monitor`. `contentDetails.caption` can report `"false"` even when panel transcripts exist. |
 | **Ingest** | `ingest_video`, `ingest_batch`, `ingest_transcript`, `set_source_languages`, `list_caption_tracks`, `submit_job`, `acquire_audio` | `.txt` auto-parses YouTube "Show transcript" panel copy-pastes (standalone, inline, glued clipboard cues, `Chapter N:` headings, `[lang:xx]` tags with or without space). Supply `channel`/`title`/`published_at` directly (or `no_expiry=true` with `enrich=true`) for local imports without 30-day API expiry. Use `languages=["fr","pl"]` (or `set_source_languages` on existing sources) for mixed-language videos. |
-| **Search & retrieve** | `research_results`, `find_evidence`, `get_evidence`, `get_context`, `get_transcript`, `list_languages`, `list_sources` | Prefer `research_results` (`format="compact"`, default) for token efficiency: rows include clickable `youtu.be` URLs and parallel `videos`/`sources` arrays. Resolve full provenance with `get_evidence` (`sources[source_index]:ordinal`). |
+| **Search & retrieve** | `research_results`, `find_evidence`, `get_evidence`, `get_context`, `get_transcript`, `list_languages`, `list_sources` | Prefer `research_results` (`format="compact"`, default) for token efficiency: rows include clickable `youtu.be` URLs and parallel `videos`/`sources` arrays. Resolve full provenance with `get_evidence` (`sources[source_index]:ordinal`). `list_sources(view="summary")` returns only IDs, title, channel, languages and segment counts (about a third of the full size). |
 | **Investigate & analyze** | `investigate`, `analyze`, `semantic_search`, `speaker_turns` | `investigate` works locally or with discovery, returning a resumable `run_id` and `coverage` (`accessible`, `inaccessible`, `not_attempted`, `untranslated`). `analyze` defaults to `format="compact"` and clusters near-duplicates. |
 | **Coordinate & audit** | `coordinate`, `submit_finding`, `review_finding`, `findings`, `audit_citations`, `export_evidence`, `events` | **`review_finding` and `audit_citations` do not assess whether cited passages support a claim or are factually true** — `audit_citations` checks citation resolution, literal quotes, timestamps, and adjacent context only. |
 

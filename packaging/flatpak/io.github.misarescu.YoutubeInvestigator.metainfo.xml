@@ -20,6 +20,11 @@
     <binary>yt-investigator-mcp</binary>
   </provides>
   <releases>
+    <release version="1.1.0" date="2026-12-17">
+      <description>
+        <p>Fixes from the v1.0 retest: correct parsing of singular spoken labels in pasted transcript panels, v0.13 byte-identical exports, field-specific validation errors, a slim list_sources view, compact MCP text content by default, and a documented Rust 1.89 minimum.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-16">
       <description>
         <p>Standalone compiled Rust runtime with full v0.13 parity across all 45 MCP tools and schema 0-12 migrations.</p>

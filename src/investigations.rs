@@ -162,7 +162,10 @@ impl Investigations {
             return Err(Error::validation("Expected 1–20 queries"));
         }
         if !(1..=1_000_000).contains(&daily_budget) {
-            return Err(Error::validation("daily_budget must be between 1 and 1000000"));
+            return Err(Error::out_of_range("daily_budget", 1, 1_000_000));
+        }
+        if !(1..=50).contains(&page_size) {
+            return Err(Error::out_of_range("page_size", 1, 50));
         }
         let resolved_channel = match channel_id {
             Some(ch) => Some(self.provider.resolve_channel(ch)?),
@@ -205,7 +208,7 @@ impl Investigations {
 
     pub fn status(&self, investigation_id: &str, limit: i64, offset: i64) -> Result<Investigation> {
         if !set_id_re().is_match(investigation_id) {
-            return Err(Error::validation("Invalid investigation_id"));
+            return Err(Error::invalid_hex_id("investigation_id"));
         }
         let limit = validate_limit(limit)? as i64;
         let offset = validate_offset(offset)? as i64;
@@ -332,7 +335,7 @@ impl Investigations {
 
     pub fn resume(&self, investigation_id: &str) -> Result<Investigation> {
         if !set_id_re().is_match(investigation_id) {
-            return Err(Error::validation("Invalid investigation_id"));
+            return Err(Error::invalid_hex_id("investigation_id"));
         }
         let lease = Uuid::new_v4().simple().to_string();
         let claimed: Option<(i64, String, Option<String>)> = self.with_tx(|db, now, day| {

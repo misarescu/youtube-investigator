@@ -103,7 +103,30 @@ On macOS arm64 (Apple M1 Pro, 10 logical CPUs, 16 GiB RAM, 10,000,000 synthetic 
 | Burst search (100) | 169.97 / 259.09 | **163.89 / 266.81** | 363.7 | 4,134.2 |
 | Burst lookup (100) | 227.53 / 303.56 | **65.31 / 71.92** | 1,381.0 | 829.5 |
 
-At 100k passages over loopback TCP (`--clients 32 --rounds 5 --period 0.2`, 160 req/s target, WAL, `omit`), Rust eliminated the Python `compact`/`full` saturation cliff (p95 **4.32 / 4.62 ms** vs. 1,538 / 1,343 ms) and increased 32-client lookup burst throughput 11.3× (**1,926/s**, p95 16.5 ms vs. 170/s, p95 186.7 ms). Over 8 concurrent `stdio` MCP subprocesses (`benchmark_swarm.py --research`, 100k passages), Rust reached **4,989/s** compact (p95 2.10 ms) and **4,720/s** full (p95 2.04 ms) vs. 1,947 / 1,976/s on Python.
+At 100k passages over loopback TCP (`--clients 32 --rounds 5 --period 0.2`, 160 req/s target, WAL, `omit`), Rust eliminated the Python `compact`/`full` saturation cliff (p95 **4.32 / 4.62 ms** vs. 1,538 / 1,343 ms) and increased 32-client lookup burst throughput 11.3× (**1,926/s**, p95 16.5 ms vs. 170/s, p95 186.7 ms). Over 8 concurrent `stdio` MCP subprocesses (`benchmark_swarm.py --research --rust-bin …`, 100k passages), Rust reached a **burst rate** of 4,989/s compact (p95 2.10 ms) and 4,720/s full (p95 2.04 ms) vs. 1,947 / 1,976/s on Python. These are 40-call bursts (8 clients × `--rounds 5`, timed from the barrier release to the last reply), measured with Python MCP SDK clients in separate processes. They are not sustained throughput: see the next section.
+
+### Sustained stdio throughput (reproducible Rust client)
+
+A single Python MCP SDK client process tops out near 50 read calls/s whatever the server, and eight separate Python client processes near 400/s, so they measure the client rather than the server. [`examples/stdio_load.rs`](../examples/stdio_load.rs) is a Rust load client: one thread and one server subprocess per client, newline-delimited JSON-RPC, one request at a time, for a fixed duration on a backup copy of the database. `read` cycles `research_results`, `find_evidence` and `get_transcript` over six queries; `mixed` makes every fifth call a saved `research_results` (a write). Server CPU per call comes from `getrusage(RUSAGE_CHILDREN)`.
+
+```sh
+cargo build --release --locked --bins --example stdio_load
+target/release/examples/stdio_load --db evidence.sqlite3 --clients 8 --seconds 15 --mix read
+target/release/examples/stdio_load --db evidence.sqlite3 --clients 8 --seconds 15 --mix mixed
+# Same client against the Python server:
+target/release/examples/stdio_load --db evidence.sqlite3 --mix read --server ".venv/bin/python server.py"
+```
+
+Without `--db` it seeds a synthetic corpus. On an Apple M1 Pro (10 logical CPUs, 16 GiB, macOS 27) against the 16-source, 1,274-passage v0.13 retest database, with 8 clients, 15 s per round, two rounds each and the default `MCP_TEXT_CONTENT=compact`, there were 0 errors and 0 lock failures:
+
+| Server | Mix | Calls/s (2 rounds) | p50 / p95 ms | Server CPU ms/call |
+| --- | --- | ---: | ---: | ---: |
+| Rust v1.0 | read | 15,740 – 19,167 | 0.35–0.41 / 1.07–1.23 | 0.31–0.33 |
+| Rust v1.0 | mixed | 2,064 – 2,211 | 0.36–0.38 / 10.3–10.8 | 0.44–0.47 |
+| Python v0.13 server | read | 3,939 – 3,987 | 1.76–1.78 / 3.66–3.70 | 1.80–1.82 |
+| Python v0.13 server | mixed | 1,501 – 1,519 | 2.60–2.64 / 14.6 | 1.92–1.96 |
+
+Mixed throughput is bound by SQLite's single writer. The read rounds also cost the client 24–27 s of CPU for 15 s of wall time, so a faster client or host can report more.
 
 ## Reproduce a core or stdio run
 

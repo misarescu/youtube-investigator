@@ -27,6 +27,9 @@ from .search import Alternatives, Match, WordMode, search_clause
 
 log = logging.getLogger(__name__)
 SOURCE_ID = TypeAdapter(SourceId)
+EVIDENCE_ID_ERROR = "Invalid evidence_id: expected source_id:ordinal (64 hex characters, a colon, then the passage number)"
+
+
 _SELECT = (
     """SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,
     coalesce(p.language,s.language) language,s.languages,s.video,s.origin,s.added,s.channel,
@@ -489,7 +492,7 @@ class Store:
     def lookup(self, evidence_id: str) -> dict | None:
         sid, _, ordinal = evidence_id.partition(":")
         if not ordinal.isascii() or not ordinal.isdecimal() or len(ordinal) > 9:
-            raise ValueError("Expected source_id:ordinal")
+            raise ValueError(EVIDENCE_ID_ERROR)
         rows = self._read(
             "WHERE s.id=? AND p.ordinal=?",
             [SOURCE_ID.validate_python(sid), int(ordinal)],
@@ -508,7 +511,7 @@ class Store:
             for evidence_id in evidence_ids:
                 source, _, ordinal = evidence_id.partition(":")
                 if not ordinal.isascii() or not ordinal.isdecimal() or len(ordinal) > 9:
-                    raise ValueError("Expected source_id:ordinal")
+                    raise ValueError(EVIDENCE_ID_ERROR)
                 row = db.execute(
                     _SELECT + "WHERE s.id=? AND p.ordinal=?", (stamp, source, int(ordinal))
                 ).fetchone()

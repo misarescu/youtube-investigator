@@ -7,7 +7,7 @@ use crate::analysis::{AnalysisRequest, analyze};
 use crate::api::serve_api;
 use crate::config::{RemoteSettings, Settings};
 use crate::coordination::coordinate;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, parse_json};
 use crate::events::{EventRequest, events, notify};
 use crate::evidence::{validate_limit, validate_offset};
 use crate::findings::{Finding, FindingQuery, Review, findings, review_finding, submit_finding};
@@ -40,6 +40,12 @@ impl From<CliMatch> for MatchMode {
             CliMatch::Phrase => MatchMode::Phrase,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SourceView {
+    Full,
+    Summary,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -79,6 +85,7 @@ pub enum Command {
         #[arg(long, default_value_t = 8000)]
         port: u16,
     },
+    /// Discover videos by keyword and/or channel (uses provider quota)
     Discover {
         query: Option<String>,
         #[arg(long)]
@@ -92,6 +99,7 @@ pub enum Command {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Save 1–20 queries without dispatch
     StartInvestigation {
         #[arg(required = true)]
         queries: Vec<String>,
@@ -106,9 +114,11 @@ pub enum Command {
         #[arg(long)]
         published_before: Option<String>,
     },
+    /// Attempt one discovery page
     ResumeInvestigation {
         investigation_id: String,
     },
+    /// Inspect progress and matching IDs
     InvestigationStatus {
         investigation_id: String,
         #[arg(long, default_value_t = 20)]
@@ -116,12 +126,15 @@ pub enum Command {
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
+    /// Fetch untrusted public metadata for a video URL or ID
     Metadata {
         video: String,
     },
+    /// List caption tracks available with the configured authorization
     Tracks {
         video: String,
     },
+    /// Read a page of untrusted public top-level comments
     Comments {
         video: String,
         #[arg(long)]
@@ -129,6 +142,7 @@ pub enum Command {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Index one authorized local file (under IMPORT_ROOT) or caption track
     Ingest {
         video: String,
         file: Option<String>,
@@ -153,6 +167,7 @@ pub enum Command {
         #[arg(long)]
         no_expiry: bool,
     },
+    /// List active source versions (--view summary for a compact inventory)
     Sources {
         #[arg(long)]
         video: Option<String>,
@@ -168,7 +183,11 @@ pub enum Command {
         limit: i64,
         #[arg(long, default_value_t = 0)]
         offset: i64,
+        /// summary lists only IDs, title, channel, language tags and segment counts
+        #[arg(long, value_enum, default_value_t = SourceView::Full)]
+        view: SourceView,
     },
+    /// Count active segments by language tag
     Languages {
         #[arg(long)]
         video: Option<String>,
@@ -179,28 +198,34 @@ pub enum Command {
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
+    /// Inspect one active source version
     Source {
         source_id: String,
     },
+    /// Set multi-language BCP-47 tags on an existing source
     SetLanguages {
         source_id: String,
         #[arg(required = true)]
         languages: Vec<String>,
     },
+    /// Refresh a source before it expires
     RefreshSource {
         source_id: String,
     },
+    /// Permanently delete one source version (requires --confirm)
     DeleteSource {
         source_id: String,
         #[arg(long)]
         confirm: bool,
     },
+    /// Preview expired IDs unless --apply is given
     ExpireSources {
         #[arg(long)]
         apply: bool,
         #[arg(long, default_value_t = 100)]
         limit: i64,
     },
+    /// Queue authorized local media for transcription
     SubmitJob {
         video: String,
         file: String,
@@ -211,6 +236,7 @@ pub enum Command {
         #[arg(long, default_value_t = 0)]
         priority: i64,
     },
+    /// Queue a rights-holder archive recording
     AcquireAudio {
         video: String,
         #[arg(long)]
@@ -220,15 +246,19 @@ pub enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Read a job's status, failure or completed source ID
     JobStatus {
         job_id: String,
     },
+    /// Cancel queued or running work
     CancelJob {
         job_id: String,
     },
+    /// Requeue a failed job with its original input
     RetryJob {
         job_id: String,
     },
+    /// Page transcription jobs newest first
     Jobs {
         #[arg(long)]
         state: Option<String>,
@@ -237,6 +267,7 @@ pub enum Command {
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
+    /// Search indexed transcripts for timestamped evidence
     Search {
         query: String,
         #[arg(long = "alternative")]
@@ -245,6 +276,7 @@ pub enum Command {
         match_mode: CliMatch,
         #[arg(long, value_enum, default_value_t = CliWordMode::Exact)]
         word_mode: CliWordMode,
+        /// Fold diacritics in romanian or substring word modes
         #[arg(long)]
         accent_insensitive: bool,
         #[arg(long)]
@@ -262,6 +294,7 @@ pub enum Command {
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
+    /// Read segments overlapping [start, end) seconds in one source
     Context {
         source_id: String,
         start: f64,
@@ -271,6 +304,7 @@ pub enum Command {
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
+    /// Read a source's transcript in timestamp order
     Transcript {
         source_id: String,
         #[arg(long, default_value_t = 100)]
@@ -278,57 +312,75 @@ pub enum Command {
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
+    /// Resolve a source_id:ordinal citation with full provenance
     Evidence {
         evidence_id: String,
     },
+    /// Run operator checks and bounded retention (JSON request)
     Maintenance {
         request: String,
     },
+    /// Report workspace counters and instrumented operations (JSON request)
     Diagnostics {
         request: String,
     },
+    /// Create, inspect, tick or stop an opt-in monitor (JSON request)
     Monitor {
         request: String,
     },
+    /// Export citations or a saved set as a report (JSON request)
     ExportEvidence {
         request: String,
     },
+    /// Check citation IDs, quotes, timestamps and context (JSON request)
     AuditCitations {
         request: String,
     },
+    /// Read metadata changes after a cursor (JSON request)
     Events {
         request: String,
     },
+    /// Send pending events to NOTIFICATION_URL (JSON request)
     Notify {
         request: String,
     },
+    /// Retrieve by local vector similarity or hybrid rank (JSON request)
     SemanticSearch {
         request: String,
     },
+    /// Find entities, statements, duplicates and conflicts in citations (JSON request)
     Analyze {
         request: String,
     },
+    /// Align supplied diarization turns with one source (JSON request)
     SpeakerTurns {
         request: String,
     },
+    /// Append a sourced interpretation to the findings ledger (JSON request)
     SubmitFinding {
         request: String,
     },
+    /// Append an attributed review or withdrawal of a finding (JSON request)
     ReviewFinding {
         request: String,
     },
+    /// Page findings and review history (JSON request)
     Findings {
         request: String,
     },
+    /// Search, resolve IDs or page a saved result set (JSON request)
     ResearchResults {
         request: String,
     },
+    /// Run, resume or cancel a bounded investigation (JSON request)
     Investigate {
         request: String,
     },
+    /// Index 1–100 authorized local files under IMPORT_ROOT (JSON request)
     IngestBatch {
         request: String,
     },
+    /// Create, claim, checkpoint or finish workspace tasks (JSON request)
     Coordinate {
         request: String,
     },
@@ -530,16 +582,22 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             added_before,
             limit,
             offset,
-        } => serde_json::to_value(app.sources.list_sources(
-            video.as_deref(),
-            source_id.as_deref(),
-            extraction_method.as_deref(),
-            added_after.as_deref(),
-            added_before.as_deref(),
-            limit,
-            offset,
-        )?)
-        .unwrap(),
+            view,
+        } => {
+            let rows = app.sources.list_sources(
+                video.as_deref(),
+                source_id.as_deref(),
+                extraction_method.as_deref(),
+                added_after.as_deref(),
+                added_before.as_deref(),
+                limit,
+                offset,
+            )?;
+            match view {
+                SourceView::Full => serde_json::to_value(rows).unwrap(),
+                SourceView::Summary => Value::Array(rows.iter().map(|s| s.summary()).collect()),
+            }
+        }
         Command::Languages {
             video,
             source_id,
@@ -665,13 +723,11 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             serde_json::to_value(row).unwrap()
         }
         Command::Maintenance { request } => {
-            let req: MaintenanceRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: MaintenanceRequest = parse_json(read_json_arg(&request)?, "request")?;
             maintenance(&app, req)?
         }
         Command::Diagnostics { request } => {
-            let req: DiagnosticsRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: DiagnosticsRequest = parse_json(read_json_arg(&request)?, "request")?;
             diagnostics(&app.store, req)?
         }
         Command::Monitor { request } => {
@@ -679,62 +735,51 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             run_audited(&app, "monitor", || monitor(&app, &raw))?
         }
         Command::ExportEvidence { request } => {
-            let req: ExportRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: ExportRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "export-evidence", || export_evidence(&app.store, req))?
         }
         Command::AuditCitations { request } => {
-            let req: AuditRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: AuditRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "audit-citations", || audit_citations(&app.store, req))?
         }
         Command::Events { request } => {
-            let req: EventRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: EventRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "events", || events(&app.store, req))?
         }
         Command::Notify { request } => {
-            let req: EventRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: EventRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "notify", || notify(&app.store, req))?
         }
         Command::SemanticSearch { request } => {
-            let req: SemanticRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: SemanticRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "semantic-search", || semantic_search(&app.store, req))?
         }
         Command::Analyze { request } => {
-            let req: AnalysisRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: AnalysisRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "analyze", || analyze(&app.store, req))?
         }
         Command::SpeakerTurns { request } => {
-            let req: SpeakerRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: SpeakerRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "speaker-turns", || speaker_turns(&app.store, req))?
         }
         Command::SubmitFinding { request } => {
-            let req: Finding = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: Finding = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "submit-finding", || {
                 submit_finding(&app.store, req, &app.settings.agent_name)
             })?
         }
         Command::ReviewFinding { request } => {
-            let req: Review = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: Review = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "review-finding", || {
                 review_finding(&app.store, req, &app.settings.agent_name)
             })?
         }
         Command::Findings { request } => {
-            let req: FindingQuery = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: FindingQuery = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "findings", || findings(&app.store, req))?
         }
         Command::ResearchResults { request } => {
-            let req: ResultRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: ResultRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "research-results", || {
                 research_results(&app.store, req, None, None)
             })?
@@ -744,8 +789,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             run_audited(&app, "investigate", || investigate(&app, &raw))?
         }
         Command::IngestBatch { request } => {
-            let req: BatchIngestRequest = serde_json::from_value(read_json_arg(&request)?)
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: BatchIngestRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "ingest-batch", || app.ingest_batch(req))?
         }
         Command::Coordinate { request } => {

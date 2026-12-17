@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, check_range, parse_json};
 use crate::evidence::{set_id_re, video_id};
 use crate::findings;
 use crate::ingestion::Investigator;
@@ -60,7 +60,7 @@ fn now_unix() -> f64 {
 
 fn validate_monitor(raw: &Value) -> Result<MonitorRequest> {
     let mut req: MonitorRequest =
-        serde_json::from_value(raw.clone()).map_err(|e| Error::validation(e.to_string()))?;
+        parse_json(raw.clone(), "request")?;
     for s in [
         &mut req.query,
         &mut req.channel_id,
@@ -73,27 +73,26 @@ fn validate_monitor(raw: &Value) -> Result<MonitorRequest> {
         }
     }
     if !matches!(req.action.as_str(), "create" | "status" | "tick" | "stop") {
-        return Err(Error::validation("Invalid monitor action"));
+        return Err(Error::validation(
+            "Invalid monitor action: expected one of create, status, tick, stop",
+        ));
     }
-    if !(60..=604_800).contains(&req.interval_seconds)
-        || !(1..=1000).contains(&req.daily_budget)
-        || !(1..=1000).contains(&req.max_runs)
-    {
-        return Err(Error::validation("Monitor settings out of bounds"));
-    }
+    check_range("interval_seconds", req.interval_seconds, 60, 604_800)?;
+    check_range("daily_budget", req.daily_budget, 1, 1000)?;
+    check_range("max_runs", req.max_runs, 1, 1000)?;
     if let Some(ref mid) = req.monitor_id {
         if !set_id_re().is_match(mid) {
-            return Err(Error::validation("Invalid monitor_id"));
+            return Err(Error::invalid_hex_id("monitor_id"));
         }
     }
     if let Some(run) = req.run {
         if !(1..=1000).contains(&run) {
-            return Err(Error::validation("Invalid run number"));
+            return Err(Error::out_of_range("run", 1, 1000));
         }
     }
     if let Some(ref cid) = req.claim_id {
         if !set_id_re().is_match(cid) {
-            return Err(Error::validation("Invalid claim_id"));
+            return Err(Error::invalid_hex_id("claim_id"));
         }
     }
     if let Some(ref ch) = req.channel_id {

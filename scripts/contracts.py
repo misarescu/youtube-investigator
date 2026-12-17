@@ -21,6 +21,18 @@ class FixtureSettings(Settings):
         return (init_settings,)
 
 
+async def rust_tool_list() -> list[dict]:
+    """The advertised tool list, in the layout `src/mcp_schemas.json` embeds for the Rust server."""
+    with TemporaryDirectory() as work:
+        settings = FixtureSettings(
+            evidence_db=Path(work) / "fixture.sqlite3",
+            youtube_provider="fixture",
+            mcp_profile="complete",
+        )
+        tools = await create_server(Investigator(settings)).list_tools()
+        return [tool.model_dump(mode="json", exclude_none=True) for tool in tools]
+
+
 async def export_contracts() -> dict:
     with TemporaryDirectory() as work:
         settings = FixtureSettings(
@@ -49,5 +61,18 @@ async def export_contracts() -> dict:
 
 
 if __name__ == "__main__":
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    print(json.dumps(asyncio.run(export_contracts()), sort_keys=True, indent=2, allow_nan=False))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--rust-schemas",
+        type=Path,
+        metavar="PATH",
+        help="write the tool list embedded by the Rust server (src/mcp_schemas.json) instead",
+    )
+    args = parser.parse_args()
+    if args.rust_schemas:
+        body = json.dumps(asyncio.run(rust_tool_list()), ensure_ascii=False, indent=2) + "\n"
+        args.rust_schemas.write_text(body, encoding="utf-8")
+    else:
+        print(
+            json.dumps(asyncio.run(export_contracts()), sort_keys=True, indent=2, allow_nan=False)
+        )

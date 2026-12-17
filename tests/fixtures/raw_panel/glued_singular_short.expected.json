@@ -1,0 +1,20 @@
+{
+  "segments": [
+    {
+      "start": 1.0,
+      "end": 61.0,
+      "text": "soup is hot"
+    },
+    {
+      "start": 61.0,
+      "end": 3601.0,
+      "text": "soup is cold"
+    },
+    {
+      "start": 3601.0,
+      "end": 3602.0,
+      "text": "soup is gone"
+    }
+  ],
+  "chapters": []
+}

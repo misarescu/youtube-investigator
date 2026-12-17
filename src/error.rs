@@ -50,6 +50,18 @@ impl Error {
         Self::Runtime(msg.into())
     }
 
+    /// Name the field and its inclusive bounds, e.g. "steps must be between 1 and 20".
+    pub fn out_of_range(field: &str, lo: impl std::fmt::Display, hi: impl std::fmt::Display) -> Self {
+        Self::Validation(format!("{field} must be between {lo} and {hi}"))
+    }
+
+    /// State the expected shape of a generated 32-hex identifier without echoing the input.
+    pub fn invalid_hex_id(field: &str) -> Self {
+        Self::Validation(format!(
+            "Invalid {field}: expected 32 lowercase hex characters (a-f, 0-9)"
+        ))
+    }
+
     pub fn retry_after(&self) -> Option<u64> {
         match self {
             Self::Provider { retry_after, .. } => *retry_after,
@@ -69,3 +81,32 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Shared message for a malformed `source_id:ordinal` evidence ID.
+pub const EVIDENCE_ID_ERROR: &str =
+    "Invalid evidence_id: expected source_id:ordinal (64 hex characters, a colon, then the passage number)";
+
+/// Deserialize a JSON argument, naming the nested field on failure
+/// (e.g. `request.operation: unknown variant ...`, `segments[3].end: ...`).
+/// Errors at the root (missing fields, whole-object checks) keep their own message.
+pub fn parse_json<T: serde::de::DeserializeOwned>(value: serde_json::Value, root: &str) -> Result<T> {
+    serde_path_to_error::deserialize(value).map_err(|e| {
+        let path = e.path().to_string();
+        let message = e.into_inner().to_string();
+        if path == "." {
+            Error::validation(message)
+        } else if path.starts_with('[') {
+            Error::validation(format!("{root}{path}: {message}"))
+        } else {
+            Error::validation(format!("{root}.{path}: {message}"))
+        }
+    })
+}
+
+/// Check an inclusive range and report the field name and bounds on failure.
+pub fn check_range<T: PartialOrd + std::fmt::Display>(field: &str, value: T, lo: T, hi: T) -> Result<()> {
+    if value < lo || value > hi {
+        return Err(Error::out_of_range(field, lo, hi));
+    }
+    Ok(())
+}

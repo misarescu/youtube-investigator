@@ -94,7 +94,7 @@ impl Default for Settings {
             job_cpu_seconds: 0,
             max_queued_jobs: 1000,
             mcp_profile: McpProfile::Complete,
-            mcp_text_content: TextContentMode::Pretty,
+            mcp_text_content: TextContentMode::Compact,
             reader_pool_size: 4,
             agent_name: "local".to_string(),
             max_active_runs: 16,

@@ -116,7 +116,7 @@ impl Jobs {
 
     fn get_job(db: &Connection, job_id: &str) -> Result<Job> {
         if !set_id_re().is_match(job_id) {
-            return Err(Error::validation("Invalid job_id"));
+            return Err(Error::invalid_hex_id("job_id"));
         }
         let sql = format!("{COLUMNS_SQL} WHERE job_id=?");
         db.query_row(&sql, [job_id], Self::row_to_job)

@@ -106,13 +106,43 @@ fn parse_hms(caps: &regex::Captures<'_>) -> (u32, u32, u32) {
     }
 }
 
-fn spoken_part_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(&format!(
-            r"^(?:(\d+)\s+({HOUR_PLURAL}|{HOUR_SINGULAR}))?(?:{LABEL_SEP})?(?:(\d+)\s+({MIN_PLURAL}|{MIN_SINGULAR}))?(?:{LABEL_SEP})?(?:(\d+)\s+({SEC_PLURAL}|{SEC_SINGULAR}))?"
-        ))
-        .unwrap()
+/// Build (once per shape) the anchored label pattern for an exact timestamp, mirroring
+/// Python's `_spoken_label_regex`: the unit set is chosen by the value, so a singular
+/// "1 second" never swallows a following "s" that belongs to the cue text.
+fn spoken_label_regex(h: u32, m: u32, s: u32, full: bool) -> &'static Regex {
+    static CACHE: [OnceLock<Regex>; 128] = [const { OnceLock::new() }; 128];
+    let has_s = s > 0 || (h == 0 && m == 0);
+    let key = usize::from(h > 0)
+        | usize::from(h == 1) << 1
+        | usize::from(m > 0) << 2
+        | usize::from(m == 1) << 3
+        | usize::from(has_s) << 4
+        | usize::from(s == 1) << 5
+        | usize::from(full) << 6;
+    CACHE[key].get_or_init(|| {
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if h > 0 {
+            let unit = if h == 1 { HOUR_SINGULAR } else { HOUR_PLURAL };
+            parts.push(format!(r"(?P<h>\d+)\s+{unit}"));
+        }
+        if m > 0 {
+            let unit = if m == 1 { MIN_SINGULAR } else { MIN_PLURAL };
+            parts.push(format!(r"(?P<m>\d+)\s+{unit}"));
+        }
+        if has_s {
+            let unit = if s == 1 { SEC_SINGULAR } else { SEC_PLURAL };
+            parts.push(format!(r"(?P<s>\d+)\s+{unit}"));
+        }
+        let mut pattern = parts.join(LABEL_SEP);
+        if (h > 0 || m > 0) && s == 0 {
+            pattern = format!(r"{pattern}(?:{LABEL_SEP}0\s+{SEC_PLURAL})?");
+        }
+        let anchored = if full {
+            format!("^{pattern}$")
+        } else {
+            format!("^{pattern}")
+        };
+        Regex::new(&anchored).expect("spoken label pattern")
     })
 }
 
@@ -121,56 +151,18 @@ fn match_spoken_label(rest: &str, h: u32, m: u32, s: u32, full: bool) -> Option<
     if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
-    let caps = spoken_part_re().captures(rest)?;
-    let full_m = caps.get(0)?;
-    if full_m.end() == 0 {
-        return None;
-    }
-    if full && full_m.end() != rest.len() {
-        return None;
-    }
-    let check_unit = |val: u32, unit: &str, sing: &str, plur: &str| -> bool {
-        let allowed = if val == 1 { sing } else { plur };
-        let inner = allowed
-            .strip_prefix("(?:")
-            .and_then(|x| x.strip_suffix(')'))
-            .unwrap_or(allowed);
-        inner.split('|').any(|u| u == unit)
-    };
-    let parsed_h = caps.get(1).and_then(|c| c.as_str().parse::<u32>().ok());
-    let parsed_m = caps.get(3).and_then(|c| c.as_str().parse::<u32>().ok());
-    let parsed_s = caps.get(5).and_then(|c| c.as_str().parse::<u32>().ok());
-
-    if h > 0 {
-        if parsed_h != Some(h)
-            || !check_unit(h, caps.get(2)?.as_str(), HOUR_SINGULAR, HOUR_PLURAL)
-        {
-            return None;
-        }
-    } else if parsed_h.is_some() {
-        return None;
-    }
-    if m > 0 {
-        if parsed_m != Some(m)
-            || !check_unit(m, caps.get(4)?.as_str(), MIN_SINGULAR, MIN_PLURAL)
-        {
-            return None;
-        }
-    } else if parsed_m.is_some() {
-        return None;
-    }
-    if s > 0 || (h == 0 && m == 0) {
-        if parsed_s != Some(s)
-            || !check_unit(s, caps.get(6)?.as_str(), SEC_SINGULAR, SEC_PLURAL)
-        {
-            return None;
-        }
-    } else if let Some(ps) = parsed_s {
-        if ps != 0 || !check_unit(0, caps.get(6)?.as_str(), SEC_SINGULAR, SEC_PLURAL) {
-            return None;
+    let caps = spoken_label_regex(h, m, s, full).captures(rest)?;
+    // The pattern captures digit runs; require the exact decimal value like Python's literal.
+    for (name, value) in [("h", h), ("m", m), ("s", s)] {
+        if let Some(found) = caps.name(name) {
+            let digits = found.as_str();
+            let canonical = digits == "0" || !digits.starts_with('0');
+            if !canonical || digits.parse::<u32>().ok() != Some(value) {
+                return None;
+            }
         }
     }
-    Some(full_m.end())
+    Some(caps.get(0)?.end())
 }
 
 fn match_glued_cue(line: &str) -> Option<(f64, (u32, u32, u32), String)> {

@@ -8,7 +8,7 @@ use rusqlite::{Connection, Row, params_from_iter};
 use crate::config::Settings;
 use crate::db::migrate::migrate;
 use crate::db::readers::{PoolGuard, Readers, readers};
-use crate::error::{Error, Result};
+use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{
     Acquisition, Chapter, Evidence, Provenance, Receipt, Segment, id_re, validate_chapters,
     validate_source_id, version_id, video_id,
@@ -524,17 +524,17 @@ impl Store {
     pub fn lookup(&self, evidence_id: &str) -> Result<Option<Evidence>> {
         let (sid, ordinal_str) = evidence_id
             .split_once(':')
-            .ok_or_else(|| Error::validation("Expected source_id:ordinal"))?;
+            .ok_or_else(|| Error::validation(EVIDENCE_ID_ERROR))?;
         if ordinal_str.is_empty()
             || ordinal_str.len() > 9
             || !ordinal_str.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(Error::validation("Expected source_id:ordinal"));
+            return Err(Error::validation(EVIDENCE_ID_ERROR));
         }
         let sid = validate_source_id(sid)?;
         let ord: i64 = ordinal_str
             .parse()
-            .map_err(|_| Error::validation("Expected source_id:ordinal"))?;
+            .map_err(|_| Error::validation(EVIDENCE_ID_ERROR))?;
         let params = vec![
             rusqlite::types::Value::Text(sid),
             rusqlite::types::Value::Integer(ord),
@@ -556,16 +556,16 @@ impl Store {
         for eid in evidence_ids {
             let (source, ordinal_str) = eid
                 .split_once(':')
-                .ok_or_else(|| Error::validation("Expected source_id:ordinal"))?;
+                .ok_or_else(|| Error::validation(EVIDENCE_ID_ERROR))?;
             if ordinal_str.is_empty()
                 || ordinal_str.len() > 9
                 || !ordinal_str.bytes().all(|b| b.is_ascii_digit())
             {
-                return Err(Error::validation("Expected source_id:ordinal"));
+                return Err(Error::validation(EVIDENCE_ID_ERROR));
             }
             let ord: i64 = ordinal_str
                 .parse()
-                .map_err(|_| Error::validation("Expected source_id:ordinal"))?;
+                .map_err(|_| Error::validation(EVIDENCE_ID_ERROR))?;
             let ev = stmt
                 .query_row(rusqlite::params![&stamp, source, ord], Self::row_to_evidence)
                 .map_err(|_| Error::source_unavailable("Citation unavailable or expired"))?;
