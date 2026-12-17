@@ -19,6 +19,8 @@ jobs:
         run: cargo test --locked --no-fail-fast
       - name: Build release binaries
         run: cargo build --release --locked --bins
+      - name: Check release CLI startup
+        run: ./target/release/yt-investigator --version
 
   rust-msrv:
     # Keep in step with rust-version in Cargo.toml.
