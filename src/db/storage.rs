@@ -183,7 +183,7 @@ impl Store {
         let res = (|| -> Result<Receipt> {
             let stamp = sources::now_utc();
             let stamp_iso = sources::iso_micros(stamp);
-            let (refreshed_at, refresh_after, expires_at) =
+            let (refreshed_at, mut refresh_after, mut expires_at) =
                 sources::deadlines(&provenance, stamp, enriched, no_expiry);
             if let Some(ref_id) = refreshing {
                 let sql = format!("SELECT 1 FROM sources s WHERE s.id=? AND {ACTIVE}");
@@ -241,11 +241,25 @@ impl Store {
                         &s.language,
                     ])?;
                 }
-            } else {
+            } else if expires_at.is_some() {
+                // A fresh caption download or metadata lookup can renew the
+                // same version without changing its original extraction time.
                 db.execute(
-                    "UPDATE sources SET refreshed_at=?,refresh_after=?,expires_at=? WHERE id=?",
-                    rusqlite::params![&refreshed_at, &refresh_after, &expires_at, &sid],
+                    "UPDATE sources SET refreshed_at=?,refresh_after=?,expires_at=?,\
+                     enriched=max(enriched,?) WHERE id=?",
+                    rusqlite::params![&refreshed_at, &refresh_after, &expires_at, enriched, &sid],
                 )?;
+            } else {
+                // A local duplicate (even with no_expiry) cannot erase an
+                // existing provider deadline or resurrect expired evidence.
+                (refresh_after, expires_at) = db.query_row(
+                    "SELECT refresh_after,expires_at FROM sources WHERE id=?",
+                    [&sid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if expires_at.as_ref().is_some_and(|end| end <= &stamp_iso) {
+                    return Err(Error::source_unavailable("Duplicate source has expired"));
+                }
             }
             if let Some(hook) = on_save {
                 hook(&db, &sid)?;

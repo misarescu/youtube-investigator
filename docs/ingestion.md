@@ -55,7 +55,9 @@ ffmpeg -hide_banner -protocols | grep -w fd
 
 Use a fresh virtual environment containing only inference dependencies. The worker resolves `python3` and `ffmpeg` using absolute directories on the operator's `PATH`. Keep writable import roots off that path. The optional [Docker image](deployment.md#docker) supplies both tools.
 
-Accepted extensions: WAV, MP3, FLAC, OGG, AAC, MP4, M4A, MOV, WebM, MKV. FFmpeg reads only the first audio stream via an open file descriptor. Inference runs locally on CPU (`int8`), never uploads media, and produces model-estimated timestamps. Omit `--language` for automatic detection or use a multilingual model for non-English audio.
+The worker accepts WAV, MP3, FLAC, OGG, AAC, MP4, M4A, MOV, WebM and MKV files. For both local jobs and owner archives, FFmpeg reads an open file descriptor and decodes only the first audio stream. That stream must use a supported codec. The decoder allowlist covers integer PCM (8, 16, 24 or 32 bits), floating-point PCM (32 or 64 bits), G.711 A-law and μ-law, MP3, FLAC, Vorbis, Opus, AAC, ALAC, AC-3 and E-AC-3. For example, an MP4 with AAC audio works even with video decoding disabled. A WAV with ADPCM audio fails the job.
+
+Inference runs locally on CPU (`int8`), never uploads media, and produces model-estimated timestamps. Omit `--language` for automatic detection or use a multilingual model for non-English audio.
 
 ## Background transcription queue
 

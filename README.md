@@ -26,7 +26,8 @@ Start `yt-investigator-mcp` (or `yt-investigator mcp`) for stdio MCP, `yt-invest
 
 The CLI, MCP servers, HTTP API and job supervisor run in Rust. Use the native binaries above in place of the retired Python package, scripts and wheel. If you have an older editable install, check `yt-investigator --version` and make sure your shell and MCP client point to the Rust executables.
 
-- Use a new database or an existing v1 schema-12 workspace. Older layouts are rejected without conversion. Existing source IDs and citations stay unchanged.
+- Back up your v1 database and stop all clients and workers before upgrading. v1.3 migrates schema 12 to 13 on first open, preserving source IDs and citations. Older layouts are rejected without conversion.
+- Set `LOCAL_API_TOKEN` for the [loopback API](docs/deployment.md#read-only-local-http-api) on shared machines. Check the [daily unit budget](docs/shared-provider.md#daily-ledger) and [per-actor limits](docs/remote.md) before deploying.
 - For MCP use `search_videos`, `get_video_metadata` and `find_evidence`. The old `discover`, `metadata` and `search_transcripts` tool aliases are gone. CLI `discover`, `metadata` and `search` are unchanged.
 - For authorized audio or video, queue a job and run `yt-investigator worker` on Linux or macOS. Only [optional local speech recognition](docs/ingestion.md#local-transcription-faster-whisper) needs FFmpeg, a local model and the Faster-Whisper Python binding.
 

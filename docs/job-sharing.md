@@ -35,6 +35,9 @@ other subscribers receive a source. Cancellation cannot undo committed evidence.
   `acquire_audio`. Matching requests share the same video ID, input kind, root,
   requested language (including automatic detection), and model configuration.
   Local requests also match the relative file name, descriptor identity and origin.
+  Windows uses the opened file's volume serial number and file index. Replacing a
+  recording or model file with a different file of the same size and timestamps
+  creates separate work.
   Archive requests match the entire validated catalog fingerprint.
 - Use identical settings, stable read-only inputs and the same immutable model on
   every process. Submission checks file metadata for configured model directories.

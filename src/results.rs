@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::db::Store;
+use crate::db::{Store, check_actor_limit};
 use crate::error::{Error, Result};
 use crate::evidence::{
     Evidence, citation_re, set_id_re, validate_language, validate_source_id, video_id,
@@ -192,39 +193,79 @@ fn now_unix() -> f64 {
         .as_secs_f64()
 }
 
+pub(crate) fn check_set_capacity(db: &Connection, store: &Store, now: f64) -> Result<()> {
+    db.execute("DELETE FROM result_sets WHERE expires<=?", [now])?;
+    check_actor_limit(
+        db,
+        "SELECT 1 FROM result_sets WHERE actor=?",
+        &store.settings.agent_name,
+        "MAX_RESULT_SETS_PER_ACTOR",
+        store.settings.max_result_sets_per_actor,
+    )?;
+    let count: i64 = db.query_row("SELECT count(*) FROM result_sets", [], |r| r.get(0))?;
+    if count >= 10_000 {
+        return Err(Error::validation("Workspace result set limit reached (10000)"));
+    }
+    Ok(())
+}
+
+/// A workflow may need multiple provider calls before it can save. Hold the
+/// checked slot until its lease ends, using an ID no client can supply.
+pub(crate) fn reserve_set(
+    db: &Connection,
+    store: &Store,
+    lease: &str,
+    now: f64,
+    until: f64,
+) -> Result<()> {
+    check_set_capacity(db, store, now)?;
+    db.execute(
+        "INSERT INTO result_sets(id,expires,citations,partial,actor) VALUES('pending:'||?,?,'[]',0,?)",
+        rusqlite::params![lease, until, &store.settings.agent_name],
+    )?;
+    Ok(())
+}
+
 pub fn save_set(store: &Store, ids: &[String], partial: bool) -> Result<String> {
+    save_set_with_lease(store, ids, partial, None)
+}
+
+fn save_set_with_lease(
+    store: &Store,
+    ids: &[String],
+    partial: bool,
+    lease: Option<&str>,
+) -> Result<String> {
     if ids.len() > 1000 {
         return Err(Error::validation(
             "Result set exceeds 1000 citations; narrow the filters",
         ));
     }
     let key = Uuid::new_v4().simple().to_string();
-    let db = store.connect()?;
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    let res = (|| -> Result<String> {
-        let now = now_unix();
-        db.execute("DELETE FROM result_sets WHERE expires<=?", [now])?;
-        let count: i64 = db.query_row("SELECT count(*) FROM result_sets", [], |r| r.get(0))?;
-        if count >= 10_000 {
-            return Err(Error::validation("Result set capacity reached"));
-        }
-        let ids_json = serde_json::to_string(ids).map_err(|e| Error::runtime(e.to_string()))?;
-        db.execute(
-            "INSERT INTO result_sets VALUES(?,?,?,?)",
-            rusqlite::params![&key, now + 86_400.0, ids_json, i64::from(partial)],
+    let ids_json = serde_json::to_string(ids).map_err(|e| Error::runtime(e.to_string()))?;
+    let mut db = store.connect()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_unix();
+    let actor = &store.settings.agent_name;
+    if let Some(lease) = lease {
+        let changed = tx.execute(
+            "UPDATE result_sets SET id=?,expires=?,citations=?,partial=? \
+             WHERE id='pending:'||?5 AND actor=?6 AND expires>?7 \
+             AND EXISTS (SELECT 1 FROM runs WHERE lease=?5 AND until>?7 AND actor=?6)",
+            rusqlite::params![&key, now + 86_400.0, ids_json, partial, lease, actor, now],
         )?;
-        Ok(key)
-    })();
-    match res {
-        Ok(k) => {
-            db.execute_batch("COMMIT")?;
-            Ok(k)
+        if changed != 1 {
+            return Err(Error::validation("Run cancelled or lease expired"));
         }
-        Err(e) => {
-            let _ = db.execute_batch("ROLLBACK");
-            Err(e)
-        }
+    } else {
+        check_set_capacity(&tx, store, now)?;
+        tx.execute(
+            "INSERT INTO result_sets(id,expires,citations,partial,actor) VALUES(?,?,?,?,?)",
+            rusqlite::params![&key, now + 86_400.0, ids_json, partial, actor],
+        )?;
     }
+    tx.commit()?;
+    Ok(key)
 }
 
 pub fn load_set(store: &Store, key: &str) -> Result<(Vec<String>, bool)> {
@@ -427,9 +468,19 @@ fn matches_language(row: &Evidence, language: &str) -> bool {
 
 pub fn research_results(
     store: &Store,
+    request: ResultRequest,
+    videos: Option<&[String]>,
+    reuse_set_id: Option<&str>,
+) -> Result<Value> {
+    research_results_with_lease(store, request, videos, reuse_set_id, None)
+}
+
+pub(crate) fn research_results_with_lease(
+    store: &Store,
     mut request: ResultRequest,
     videos: Option<&[String]>,
     reuse_set_id: Option<&str>,
+    lease: Option<&str>,
 ) -> Result<Value> {
     request.validate()?;
     let mut truncated = false;
@@ -616,7 +667,7 @@ pub fn research_results(
         }
         let sid = match reused {
             Some(r) => r,
-            None => save_set(store, &final_ids, truncated)?,
+            None => save_set_with_lease(store, &final_ids, truncated, lease)?,
         };
         out.insert("set_id".into(), Value::String(sid));
     }

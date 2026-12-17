@@ -8,6 +8,9 @@ pub enum Error {
     #[error("{0}")]
     SourceUnavailable(String),
 
+    #[error("Daily provider budget exhausted. Retry after midnight Pacific time")]
+    DailyBudget { retry_after: u64 },
+
     #[error("{message}")]
     Provider {
         message: String,
@@ -78,6 +81,7 @@ impl Error {
     pub fn retry_after(&self) -> Option<u64> {
         match self {
             Self::Provider { retry_after, .. } => *retry_after,
+            Self::DailyBudget { retry_after } => Some(*retry_after),
             _ => None,
         }
     }
@@ -85,6 +89,7 @@ impl Error {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Provider { status, .. } => *status,
+            Self::DailyBudget { .. } => 429,
             Self::SourceUnavailable(_) => 404,
             Self::Validation(_) | Self::Archive(_) => 422,
             Self::Database(_) => 503,

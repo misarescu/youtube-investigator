@@ -5,13 +5,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::DateTime;
+use jiff::civil::{Date, DateTime};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::{ProviderKind, Settings};
+use crate::datetime::parse_rfc3339;
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{
@@ -185,6 +186,13 @@ pub fn decode_ffmpeg_fd(media: File, settings: &Settings) -> Result<Vec<u8>> {
             proto,
             "-format_whitelist",
             "wav,mp3,flac,ogg,aac,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm",
+            // Restrict decoders during probing as well as when opening the audio stream.
+            "-codec_whitelist",
+            concat!(
+                "pcm_u8,pcm_s8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,",
+                "pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_alaw,pcm_mulaw,",
+                "mp3,mp3float,flac,vorbis,libvorbis,opus,libopus,aac,aac_fixed,alac,ac3,ac3_fixed,eac3",
+            ),
             "-threads",
             &settings.ffmpeg_threads.to_string(),
             "-i",
@@ -395,9 +403,7 @@ impl Investigator {
             .get("publishedAt")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::provider("Invalid publication metadata", 502, None))?;
-        if DateTime::parse_from_rfc3339(published).is_err()
-            && chrono::NaiveDate::parse_from_str(published, "%Y-%m-%d").is_err()
-        {
+        if parse_rfc3339(published).is_none() && Date::strptime("%F", published).is_err() {
             return Err(Error::provider("Invalid publication metadata", 502, None));
         }
         let channel = snippet
@@ -444,9 +450,9 @@ impl Investigator {
             ));
         }
         if let Some(ref pub_at) = args.published_at {
-            let valid = DateTime::parse_from_rfc3339(pub_at).is_ok()
-                || chrono::NaiveDateTime::parse_from_str(pub_at, "%Y-%m-%dT%H:%M:%S").is_ok()
-                || chrono::NaiveDate::parse_from_str(pub_at, "%Y-%m-%d").is_ok();
+            let valid = parse_rfc3339(pub_at).is_some()
+                || DateTime::strptime("%FT%T", pub_at).is_ok()
+                || Date::strptime("%F", pub_at).is_ok();
             if !valid {
                 return Err(Error::validation(
                     "published_at must be an ISO-8601 date or timestamp",

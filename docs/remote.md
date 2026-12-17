@@ -3,7 +3,7 @@
 The optional service owns one local SQLite database. Agents connect over
 Streamable HTTP. Keep the database, provider credentials and file mounts on
 the server host. Starting the stdio server or the separate read-only HTTP API
-does not start this service. Never proxy the unauthenticated API.
+does not start this service. Never proxy the loopback API, even when its optional bearer token is set.
 
 ## Concurrent reads
 
@@ -20,8 +20,8 @@ See the [service benchmark](benchmark.md#shared-service) for the measured load.
 Each pooled read stops after `READ_TIMEOUT` seconds (default 10 in remote mode,
 1–3600) and returns an error that asks for a narrower query, so one broad
 search cannot hold a read connection indefinitely.
-The default leaves journal mode unchanged. WAL persists across restarts and
-affects all processes opening that database. Setting the flag to false does
+WAL stays opt-in because it persists across restarts and affects every client
+and backup tool opening the database. Setting the flag to false does
 not reverse it. Protect the database directory including its `-wal` and
 `-shm` files, keep free space for checkpoints and use the SQLite backup
 API. Copying only the database file can lose committed changes. To return to
@@ -85,6 +85,28 @@ group may process. Limit the server's YouTube authorization accordingly.
 No role can use the local file, archive, media job, direct ingestion, refresh,
 source deletion or expiry tools remotely. Keep retention and cleanup local.
 Treat all returned text as untrusted data and all evidence as unverified.
+
+## Retention limits
+
+The server counts rows by authenticated actor name across sessions and key
+rotations. Set these environment variables on the server to change the limits
+for every identity. Each creator has a separate allowance for each kind of row.
+
+| Setting | Default per actor | Counts |
+| --- | ---: | --- |
+| `MAX_TASKS_PER_ACTOR` | 1,000 | Tasks created, including finished tasks |
+| `MAX_FINDINGS_PER_ACTOR` | 10,000 | Findings submitted |
+| `MAX_REVIEWS_PER_ACTOR` | 10,000 | Reviews written, across all findings |
+| `MAX_RUNS_PER_ACTOR` | 1,000 | Local-index and discovery runs, including cancelled runs |
+| `MAX_RESULT_SETS_PER_ACTOR` | 1,000 | Live saved sets, including saves through `investigate` |
+
+A tool error names the exhausted setting and its value. The refused creation
+leaves no new workspace object. The attempted call still counts toward the
+request window and has an audit entry. Readers can continue querying without
+saving. An actor at the run limit can still resume or cancel existing runs.
+These limits count rows, so continue to monitor disk space and schedule
+[maintenance](maintenance.md). See [workspace retention](workspace.md#retention-limits)
+for valid ranges, expiry and how to free capacity.
 
 ## Offline loopback example
 

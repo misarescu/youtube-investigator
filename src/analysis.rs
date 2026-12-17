@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -270,12 +270,31 @@ fn entity_is_case_sensitive(term: &str, explicit: Option<bool>) -> bool {
         && term.chars().all(char::is_uppercase)
 }
 
-struct CompiledDictionary {
-    patterns: Vec<(String, bool, Regex, Vec<usize>)>,
+struct EntityPattern {
+    needle: String,
+    sensitive: bool,
+    indices: Vec<usize>,
+    compiled: OnceLock<Regex>,
 }
 
-fn build_dictionary(entities: &[Entity]) -> CompiledDictionary {
-    let mut names: Vec<((String, bool), Vec<usize>)> = Vec::new();
+impl EntityPattern {
+    fn regex_if_present(&self, text: &str, text_lower: &str) -> Option<&Regex> {
+        let haystack = if self.sensitive { text } else { text_lower };
+        if !haystack.contains(&self.needle) {
+            return None;
+        }
+        // Compile the boundary check on the first literal hit and reuse it
+        // across the remaining passages in this request.
+        Some(self.compiled.get_or_init(|| {
+            let prefix = if self.sensitive { "" } else { "(?i)" };
+            let name = regex::escape(&self.needle);
+            Regex::new(&format!(r"{prefix}(?:^|[^\w])({name})(?:[^\w]|$)")).unwrap()
+        }))
+    }
+}
+
+fn build_dictionary(entities: &[Entity]) -> Vec<EntityPattern> {
+    let mut patterns: Vec<EntityPattern> = Vec::new();
     let mut index_map: HashMap<(String, bool), usize> = HashMap::new();
     for (idx, entity) in entities.iter().enumerate() {
         let mut seen = HashSet::new();
@@ -291,21 +310,20 @@ fn build_dictionary(entities: &[Entity]) -> CompiledDictionary {
             );
             if seen.insert(key.clone()) {
                 if let Some(&pos) = index_map.get(&key) {
-                    names[pos].1.push(idx);
+                    patterns[pos].indices.push(idx);
                 } else {
-                    index_map.insert(key.clone(), names.len());
-                    names.push((key, vec![idx]));
+                    index_map.insert(key.clone(), patterns.len());
+                    patterns.push(EntityPattern {
+                        needle: key.0,
+                        sensitive,
+                        indices: vec![idx],
+                        compiled: OnceLock::new(),
+                    });
                 }
             }
         }
     }
-    let mut patterns = Vec::with_capacity(names.len());
-    for ((name, sensitive), candidates) in names {
-        let prefix = if sensitive { "" } else { "(?i)" };
-        let pat = format!(r"{prefix}(?:^|[^\w])({})(?:[^\w]|$)", regex::escape(&name));
-        patterns.push((name, sensitive, Regex::new(&pat).unwrap(), candidates));
-    }
-    CompiledDictionary { patterns }
+    patterns
 }
 
 struct PassageAnalysis {
@@ -324,7 +342,7 @@ struct PassageAnalysis {
 fn extract_passage(
     row: &Evidence,
     entities: &[Entity],
-    dictionary: &CompiledDictionary,
+    dictionary: &[EntityPattern],
     non_place_names: &HashSet<String>,
     speakers: &HashMap<(String, Option<String>), String>,
 ) -> Result<PassageAnalysis> {
@@ -333,14 +351,11 @@ fn extract_passage(
     let mut non_place_spans: Vec<(usize, usize)> = Vec::new();
 
     let text_lower = text.to_lowercase();
-    for (needle, sensitive, re, indices) in &dictionary.patterns {
-        if *sensitive {
-            if !text.contains(needle.as_str()) {
-                continue;
-            }
-        } else if !text_lower.contains(needle.as_str()) {
+    for pattern in dictionary {
+        let Some(re) = pattern.regex_if_present(text, &text_lower) else {
             continue;
-        }
+        };
+        let indices = &pattern.indices;
         let mut offset = 0;
         while offset <= text.len() {
             let Some(caps) = re.captures(&text[offset..]) else {
@@ -379,6 +394,16 @@ fn extract_passage(
 
     // Extract facts & build masked string
     let mut facts: Vec<(usize, Value)> = Vec::new();
+    let mut add_fact = |kind: &str, value: &str, start: usize, end: usize| -> Result<()> {
+        if facts.len() >= 100 {
+            return Err(Error::validation("More than 100 facts in one passage"));
+        }
+        facts.push((
+            start,
+            json!({"kind": kind, "text": value, "start": start, "end": end}),
+        ));
+        Ok(())
+    };
     let mut masked = String::with_capacity(text.len());
     let mut last_end = 0usize;
     let mut dates = BTreeSet::new();
@@ -396,7 +421,7 @@ fn extract_passage(
         } else {
             "number"
         };
-        if kind == "date" && val.len() > 4 && NaiveDate::parse_from_str(val, "%Y-%m-%d").is_err() {
+        if kind == "date" && val.len() > 4 && Date::strptime("%F", val).is_err() {
             masked.push_str(val);
             last_end = full.end();
             continue;
@@ -404,15 +429,12 @@ fn extract_passage(
         let fkind = if kind == "number" { "amount" } else { kind };
         let ch_start = byte_to_char_offset(text, full.start());
         let ch_end = byte_to_char_offset(text, full.end());
+        add_fact(fkind, val, ch_start, ch_end)?;
         if fkind == "date" {
             dates.insert(val.to_string());
         } else if fkind == "amount" {
             amounts.insert(casefold(val));
         }
-        facts.push((
-            ch_start,
-            json!({"kind": fkind, "text": val, "start": ch_start, "end": ch_end}),
-        ));
         if kind == "legislation" {
             masked.push_str(val);
         } else {
@@ -438,14 +460,8 @@ fn extract_passage(
             non_place_names,
             &non_place_spans,
         ) {
-            facts.push((
-                ch_start,
-                json!({"kind": "place", "text": cand_m.as_str(), "start": ch_start, "end": ch_end}),
-            ));
+            add_fact("place", cand_m.as_str(), ch_start, ch_end)?;
         }
-    }
-    if facts.len() > 100 {
-        return Err(Error::validation("More than 100 facts in one passage"));
     }
     facts.sort_by_key(|(s, _)| *s);
     let facts_json: Vec<Value> = facts.into_iter().map(|(_, v)| v).collect();
@@ -820,4 +836,30 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
         ));
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_regexes_are_compiled_only_for_literal_hits() {
+        let dictionary = build_dictionary(&[Entity {
+            name: "AI".into(),
+            aliases: vec!["a+b".into()],
+            kind: "other".into(),
+            case_sensitive: None,
+        }]);
+        for pattern in &dictionary {
+            assert!(pattern.regex_if_present("ai", "ai").is_none());
+            assert!(pattern.compiled.get().is_none());
+        }
+        let alias = &dictionary[1];
+        let regex = alias.regex_if_present("A+B", "a+b").unwrap();
+        assert!(regex.is_match("A+B"));
+        assert!(!regex.is_match("aaab"));
+        let reused = alias.regex_if_present("a+b", "a+b").unwrap();
+        assert!(std::ptr::eq(regex, reused));
+        assert!(dictionary[0].compiled.get().is_none());
+    }
 }

@@ -21,9 +21,21 @@ yt-investigator ingest VIDEO_ID --track-id TRACK_ID --origin 'Authorized channel
 - Under `YOUTUBE_PROVIDER=fixture`, only synthetic channel `UC0000000000000000000000` (`@SyntheticResearchChannel`) exists; other channel lookups return an explicit 404.
 - `discover` also accepts `--published-before`, `--page-token`, and `--limit` (default `10`); `comments` accepts `--page-token` and `--limit` (default `10`).
 
+## Daily request budget
+
+Each workspace enforces `YOUTUBE_DAILY_BUDGET` (10,000 units by default) across
+all provider requests. Uncached metadata, channel handle resolution, comment
+pages and search pages each cost one unit. A track listing costs 50 units.
+Importing a track checks membership again and downloads the captions, for
+250 units total, plus one if you request fresh metadata. A separate preceding
+`tracks` call costs another 50. The [shared ledger](shared-provider.md#daily-ledger)
+reserves each call before dispatch, including attempts that fail. Check
+`yt-investigator diagnostics '{}'` for `youtube_units_spent` and
+`youtube_unit_budget`. Allowances reset at Pacific midnight.
+
 ## Resumable discovery investigations
 
-Save 1–20 queries and shared filters before any API call, then resume one page at a time across restarts (the Rust binary bundles IANA tzdata):
+Save 1–20 queries and shared filters, then resume one page at a time across restarts. A handle lookup can spend one unit when creating the plan.
 
 ```sh
 export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$PWD/discovery.sqlite3"
@@ -58,7 +70,8 @@ yt-investigator delete-source SOURCE_ID --confirm
 - `sources --view summary` (and MCP `list_sources(view="summary")`) returns a compact 7-field inventory (`source_id`, `video_id`, `title`, `channel`, `language`, `languages`, `segments`) instead of full provenance, chapters, and deadlines. `sources` also accepts `--source-id`, `--added-before`, `--limit` (default `20`), and `--offset` (default `0`). The corresponding MCP tools are `list_sources`, `get_source`, `list_languages`, `set_source_languages`, `refresh_source`, `expire_sources`, and `delete_source`.
 
 - Live `youtube_captions` and enriched local imports (unless `no_expiry=true`) receive a 25-day `refresh_after` reminder and 30-day `expires_at` deadline under [YouTube Developer Policies III.E](https://developers.google.com/youtube/terms/developer-policies).
-- `refresh_source` renews deadlines in place when content is unchanged (same `source_id` and citations), or creates a new immutable version if content changed.
+- An authorized caption re-download or a fresh expiring metadata lookup renews the deadlines for identical content, including through `refresh_source`. The source ID, original extraction time and citations stay unchanged. Changed content creates a new version and leaves the original deadline intact.
+- Repeating a local import without a provider lookup or with `no_expiry=true` preserves an existing deadline. It cannot revive an expired version. Clean up expired copies or reacquire the provider data.
 - Expired sources are hidden immediately on all reads. Schedule physical cleanup with `yt-investigator expire-sources --apply --limit 100` until `source_ids` is empty.
 - Local imports without `enrich` (including caller-supplied `channel`/`title`/`published_at`), `no_expiry=true` local imports, and fixture tracks have no automatic deadline — manage your own consent and retention obligations.
 

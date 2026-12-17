@@ -355,24 +355,35 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
     values.insert("calls_last_minute".into(), json!(calls_min));
     values.insert("calls_per_second".into(), json!(calls_min as f64 / 60.0));
 
+    let (day, _) = crate::providers::pacific_day_and_midnight(now as i64);
+    let search_cap = store.settings.discovery_daily_budget;
+    let unit_cap = store.settings.youtube_daily_budget;
     for prov in ["youtube", "fixture"] {
         values.insert(format!("{prov}_search_spent"), json!(0));
-        values.insert(format!("{prov}_search_budget"), json!(0));
+        values.insert(format!("{prov}_search_budget"), json!(search_cap));
+        values.insert(format!("{prov}_units_spent"), json!(0));
+        values.insert(format!("{prov}_unit_budget"), json!(unit_cap));
     }
     {
-        let mut stmt = db.prepare("SELECT provider,spent,budget FROM discovery_quota")?;
-        let rows = stmt.query_map([], |r| {
+        let mut stmt = db.prepare(
+            "SELECT provider,spent,budget,units_spent,unit_budget FROM discovery_quota WHERE day=?",
+        )?;
+        let rows = stmt.query_map([day], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
             ))
         })?;
         for row in rows {
-            let (prov, spent, budget) = row?;
+            let (prov, spent, budget, units, cap) = row?;
             if matches!(prov.as_str(), "youtube" | "fixture") {
                 values.insert(format!("{prov}_search_spent"), json!(spent));
-                values.insert(format!("{prov}_search_budget"), json!(budget));
+                values.insert(format!("{prov}_search_budget"), json!(budget.min(search_cap)));
+                values.insert(format!("{prov}_units_spent"), json!(units));
+                values.insert(format!("{prov}_unit_budget"), json!(cap.unwrap_or(unit_cap).min(unit_cap)));
             }
         }
     }
@@ -477,7 +488,7 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
             successes and errors. Dictionary response bytes and net savings vs full items use \
             compact UTF-8 JSON, estimated at four bytes per token. Discovery counts accumulate \
             audited investigate responses including resumes. Gaps count reported coverage only. \
-            YouTube reservations use the last stored Pacific day. Local usage counts retained \
+            Provider units and search calls use the current Pacific day. Local usage counts retained \
             completed media jobs and live worker slots, without pricing or CPU-time estimates.",
     }))
 }

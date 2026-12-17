@@ -1,6 +1,7 @@
 {
   "contract_version": 4,
   "provider": "fixture",
+  "note": "The optional find_evidence.channel filter accepts up to 256 Unicode code points. A longer value returns a tool error.",
   "calls": [
     {
       "name": "search_videos",
@@ -342,6 +343,26 @@
       "name": "get_evidence",
       "arguments": {
         "evidence_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10:4"
+      },
+      "isError": true,
+      "structuredContent": null
+    },
+    {
+      "name": "find_evidence",
+      "arguments": {
+        "query": "doubled",
+        "channel": "abçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefgh"
+      },
+      "isError": false,
+      "structuredContent": {
+        "result": []
+      }
+    },
+    {
+      "name": "find_evidence",
+      "arguments": {
+        "query": "doubled",
+        "channel": "abçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghabçdefghx"
       },
       "isError": true,
       "structuredContent": null

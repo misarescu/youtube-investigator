@@ -1,5 +1,4 @@
-//! Regression tests for the v1.2 security review: request origin checks, body
-//! and time limits, credential redaction, panic isolation and file modes.
+//! Security regressions for the v1.2 review and its v1.3 follow-ups.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -498,4 +497,915 @@ fn stdio_server_survives_oversized_and_undecodable_messages() {
     assert_eq!(replies[3]["result"]["isError"], json!(true));
     assert_eq!(replies[4]["id"], json!(5));
     assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+mod local_api_and_extraction_limits {
+    use super::*;
+
+    #[test]
+    fn invalid_local_api_token_fails_configuration_without_echoing_it() {
+        let dir = TempDir::new().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+            .env_clear()
+            .env("EVIDENCE_DB", dir.path().join("config.sqlite3"))
+            .env("YOUTUBE_PROVIDER", "fixture")
+            .env("LOCAL_API_TOKEN", format!("{TOKEN} invalid"))
+            .args(["search", "budget"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("LOCAL_API_TOKEN"));
+        assert!(!error.contains(TOKEN));
+        assert!(output.stdout.is_empty());
+    }
+
+    #[test]
+    fn local_api_checks_one_bearer_after_host_and_origin() {
+        let dir = TempDir::new().unwrap();
+        let mut settings = fixture_settings(dir.path().join("protected.sqlite3"));
+        settings.local_api_token = Some(Secret::new(TOKEN));
+        assert!(!format!("{settings:?}").contains(TOKEN));
+        let app = Investigator::new(settings).unwrap();
+        let port = serve(create_api_router(Arc::new(app)));
+        let host = "Host: localhost";
+        let auth = format!("Authorization: Bearer {TOKEN}");
+        let path = "/search?query=budget";
+
+        // Authenticate before parsing any route's arguments or contacting a provider.
+        let routes = [
+            "/videos",
+            "/metadata",
+            "/search",
+            "/context",
+            "/evidence/id",
+        ];
+        for route in routes {
+            let denied = get(port, route, &[host]);
+            assert_eq!(denied.status, 401, "{route}");
+            assert_eq!(denied.header("www-authenticate"), Some("Bearer"));
+            assert_protected(&denied);
+        }
+        for headers in [
+            vec![host, "Authorization: Bearer wrong"],
+            vec![host, "Authorization: Bearer"],
+            vec![host, &format!("Authorization: Basic {TOKEN}")],
+            vec![host, &format!("{auth}x")],
+            vec![host, &auth, &auth],
+        ] {
+            let denied = get(port, path, &headers);
+            assert_eq!(denied.status, 401);
+            assert!(!denied.body.contains(TOKEN));
+        }
+        assert_eq!(get(port, path, &["Host: evil.example", &auth]).status, 400);
+        for hostile in ["Origin: null", "Sec-Fetch-Site: cross-site"] {
+            assert_eq!(get(port, path, &[host, &auth, hostile]).status, 403);
+        }
+        let allowed = get(port, path, &[host, &auth]);
+        assert_eq!(allowed.status, 200);
+        assert_protected(&allowed);
+    }
+
+    fn invoke(app: &Investigator, name: &str, args: Value) -> Value {
+        call_tool(app, None, name, args.as_object().unwrap())
+    }
+
+    #[test]
+    fn analyze_limits_accepted_facts_across_both_extraction_loops() {
+        let dir = TempDir::new().unwrap();
+        let app = Investigator::new(fixture_settings(dir.path().join("analysis.sqlite3"))).unwrap();
+        let args = json!({
+            "video": "abcdefghijk", "origin": "Synthetic analysis limits",
+            "segments": [
+                {"start": 0, "end": 1, "text": format!("AI ai in Paris. {}2025-02-30 in May.", "7 ".repeat(99))},
+                {"start": 1, "end": 2, "text": "7 ".repeat(10_000)},
+                {"start": 2, "end": 3, "text": format!("{}in Paris.", "7 ".repeat(100))},
+                {"start": 3, "end": 4, "text": "in Paris. ".repeat(101)}
+            ]
+        });
+        let receipt = invoke(&app, "ingest_transcript", args);
+        let source = receipt["structuredContent"]["source_id"].as_str().unwrap();
+        let analyze = |ordinal| {
+            let request = json!({
+                "evidence_ids": [format!("{source}:{ordinal}")],
+                "entities": ["AI", {"name": "Absent", "aliases": ["AI", "Never"]}]
+            });
+            invoke(&app, "analyze", json!({"request": request}))
+        };
+        let report = analyze(1);
+        let claim = &report["structuredContent"]["claims"][0];
+        assert_eq!(claim["facts"].as_array().unwrap().len(), 100);
+        assert_eq!(claim["facts"][0]["kind"], "place");
+        assert_eq!(claim["mentions"].as_array().unwrap().len(), 1);
+        assert_eq!(claim["mentions"][0]["entity_indices"], json!([0, 1]));
+        for ordinal in 2..=4 {
+            let error = analyze(ordinal);
+            assert_eq!(error["isError"], true);
+            assert_eq!(
+                error["content"][0]["text"],
+                "More than 100 facts in one passage"
+            );
+        }
+    }
+
+    #[test]
+    fn find_evidence_limits_channel_by_unicode_character_without_truncating() {
+        let dir = TempDir::new().unwrap();
+        let app = Investigator::new(fixture_settings(dir.path().join("channel.sqlite3"))).unwrap();
+        let channel = "Ș".repeat(256);
+        let args = json!({
+            "video": "abcdefghijk", "origin": "Synthetic channel limit", "channel": channel,
+            "segments": [{"start": 0, "end": 1, "text": "budget"}]
+        });
+        assert_eq!(invoke(&app, "ingest_transcript", args)["isError"], false);
+        let search = |name: &str| {
+            let args = json!({"query": "budget", "channel": name});
+            invoke(&app, "find_evidence", args)
+        };
+        let hit = search(&channel);
+        assert_eq!(hit["structuredContent"]["result"][0]["channel"], channel);
+        let error = search(&format!("{channel}x"));
+        assert_eq!(error["isError"], true);
+        assert_eq!(
+            error["content"][0]["text"],
+            "Channel exceeds 256 characters"
+        );
+    }
+}
+
+#[cfg(any(unix, windows))]
+mod media_decoder_and_file_identity {
+    use std::fs::{self, File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use tempfile::TempDir;
+    use youtube_investigator::config::{ProviderKind, Settings};
+    use youtube_investigator::imports::{file_identity, metadata_stamp, open_import};
+    use youtube_investigator::ingestion::Investigator;
+
+    fn fixture(dir: &TempDir) -> Investigator {
+        Investigator::new(Settings {
+            evidence_db: dir.path().join("jobs.db"),
+            import_root: Some(dir.path().into()),
+            whisper_model: dir.path().to_str().unwrap().into(),
+            semantic_model: Some(dir.path().join("vectors.json")),
+            youtube_provider: ProviderKind::Fixture,
+            ..Settings::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn replacing_media_or_model_with_matching_size_and_times_separates_jobs() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let app = fixture(&dir);
+        let create = |name: &str| {
+            let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let times = FileTimes::new().set_modified(time);
+            #[cfg(windows)]
+            let times = std::os::windows::fs::FileTimesExt::set_created(times, time);
+            let file = File::create(root.join(name)).unwrap();
+            file.set_len(32).unwrap();
+            file.set_times(times).unwrap();
+        };
+        let submit = || {
+            app.jobs
+                .submit("abcdefghijk", "media.wav", "Synthetic", None, 0)
+                .unwrap()
+                .work_id
+        };
+        create("media.wav");
+        create("model.bin");
+        let original = open_import(Some(root), "media.wav", 32).unwrap();
+        let first = submit();
+        assert_eq!(submit(), first);
+        fs::rename(root.join("media.wav"), root.join("old.wav")).unwrap();
+        create("media.wav");
+        let replacement = open_import(Some(root), "media.wav", 32).unwrap();
+        let a = metadata_stamp(&original).unwrap();
+        let b = metadata_stamp(&replacement).unwrap();
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+        assert_eq!((a.2, a.3), (32, 1_700_000_000_000_000_000));
+        assert_eq!((a.2, a.3), (b.2, b.3));
+        #[cfg(windows)]
+        assert_eq!((a.4, b.4), (a.3, b.3));
+        assert_ne!(
+            file_identity(&original).unwrap(),
+            file_identity(&replacement).unwrap()
+        );
+        let second = submit();
+        assert_ne!(second, first);
+        fs::rename(root.join("model.bin"), root.join("old.bin")).unwrap();
+        create("model.bin");
+        assert_ne!(submit(), second);
+    }
+
+    #[test]
+    fn semantic_cache_reloads_same_size_replacement_with_matching_mtime() {
+        use serde_json::json;
+        use youtube_investigator::semantic::semantic_search;
+
+        let dir = TempDir::new().unwrap();
+        let app = fixture(&dir);
+        let path = dir.path().join("vectors.json");
+        for revision in ["1", "2"] {
+            let model = json!({
+                "name": "synthetic", "revision": revision, "vectors": {"budget": [1.0]}
+            });
+            fs::write(&path, model.to_string()).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+            let request = serde_json::from_value(json!({"query": "budget"})).unwrap();
+            let result = semantic_search(&app.store, request).unwrap();
+            assert_eq!(result["model"]["revision"], revision);
+            fs::rename(&path, dir.path().join(revision)).unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn worker_restricts_ffmpeg_decoders_before_opening_input() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for name in ["model.bin", "tokenizer.json", "media.mp4"] {
+            fs::write(root.join(name), b"synthetic").unwrap();
+        }
+        let ffmpeg = root.join("ffmpeg");
+        fs::write(
+            &ffmpeg,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o700)).unwrap();
+        let app = fixture(&dir);
+        let job = app
+            .jobs
+            .submit("abcdefghijk", "media.mp4", "Synthetic", None, 0)
+            .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+            .env_clear()
+            .env("PATH", root)
+            .env("IMPORT_ROOT", root)
+            .env("WHISPER_MODEL", root)
+            .env("EVIDENCE_DB", &app.settings.evidence_db)
+            .args(["worker", "--once"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(app.jobs.status(&job.job_id).unwrap().state, "failed");
+        let args = fs::read_to_string(root.join("ffmpeg.args")).unwrap();
+        let (before_input, _) = args.split_once("\n-i\nfd:\n").unwrap();
+        let input: Vec<_> = before_input.lines().collect();
+        let option = |flag: &str| {
+            let mut matching = input.windows(2).filter(|pair| pair[0] == flag);
+            let value = matching.next().unwrap()[1];
+            assert!(matching.next().is_none());
+            value
+        };
+        assert_eq!(option("-protocol_whitelist"), "fd");
+        assert!(
+            option("-format_whitelist")
+                .split(',')
+                .any(|name| name == "mov")
+        );
+        assert_eq!(
+            option("-codec_whitelist"),
+            concat!(
+                "pcm_u8,pcm_s8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,",
+                "pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_alaw,pcm_mulaw,",
+                "mp3,mp3float,flac,vorbis,libvorbis,opus,libopus,aac,aac_fixed,alac,ac3,ac3_fixed,eac3",
+            )
+        );
+    }
+}
+
+mod workspace_upgrade {
+    use super::*;
+    use youtube_investigator::db::migrate::migrate;
+    use youtube_investigator::evidence::{Provenance, Segment};
+    use youtube_investigator::operations::{DiagnosticsRequest, diagnostics};
+    use youtube_investigator::providers::SharedCoordinator;
+
+    fn schema12() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")
+            .unwrap();
+        db.execute_batch(include_str!("../src/db/schema.sql"))
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA user_version=12;
+             INSERT INTO discovery_quota VALUES('youtube','2026-12-17',45,7,1234);
+             INSERT INTO result_sets VALUES('set',1000,'[]',0);
+             INSERT INTO sources(id,video) VALUES('original','abcdefghijk');
+             INSERT INTO passages(source_id,ordinal,start,end,text)
+             VALUES('original',1,0,1,'fictional');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn schema12_upgrade_preserves_charges_citations_and_existing_sets() {
+        let db = schema12();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let upgraded: bool = db
+            .query_row(
+                "SELECT (SELECT user_version FROM pragma_user_version)=13
+             AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
+                 spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7 AND unit_budget IS NULL)
+             AND EXISTS (SELECT 1 FROM result_sets WHERE id='set' AND actor='local')
+             AND EXISTS (SELECT 1 FROM passages p JOIN transcript_fts f ON p.id=f.rowid
+                 WHERE p.source_id='original' AND ordinal=1 AND transcript_fts MATCH 'fictional')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(upgraded);
+    }
+
+    #[test]
+    fn failed_schema13_index_creation_rolls_back_the_whole_upgrade() {
+        let db = schema12();
+        db.execute("CREATE INDEX reviews_actor ON reviews(created)", [])
+            .unwrap();
+        assert!(migrate(&db).is_err());
+        assert!(db.is_autocommit());
+        assert!(
+            db.prepare("SELECT units_spent FROM discovery_quota")
+                .is_err()
+        );
+        assert!(db.prepare("SELECT actor FROM result_sets").is_err());
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 12);
+        db.execute("DROP INDEX reviews_actor", []).unwrap();
+        migrate(&db).unwrap();
+    }
+
+    #[test]
+    fn migrations_refuse_unknown_views_and_missing_changed_or_extra_triggers() {
+        for ddl in [
+            "CREATE VIEW extra AS SELECT * FROM sources",
+            "DROP TRIGGER index_passage",
+            "DROP TRIGGER index_passage;
+             CREATE TRIGGER index_passage AFTER INSERT ON passages BEGIN DELETE FROM sources; END",
+            "CREATE TRIGGER extra AFTER UPDATE ON discovery_quota BEGIN DELETE FROM result_sets; END",
+        ] {
+            for version in [12, 13] {
+                let db = schema12();
+                if version == 13 {
+                    migrate(&db).unwrap();
+                }
+                db.execute_batch(ddl).unwrap();
+                let error = migrate(&db).unwrap_err();
+                assert!(error.to_string().contains("triggers or views"));
+                let actual: i64 = db
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(actual, version);
+                let sets: i64 = db
+                    .query_row("SELECT count(*) FROM result_sets", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(sets, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn local_duplicates_cannot_lift_an_existing_provider_deadline() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(None, fixture_settings(dir.path().join("evidence.db"))).unwrap();
+        let save = |enrich, no_expiry| {
+            let segment: Segment =
+                serde_json::from_value(json!({"start":0,"end":1,"text":"fictional"})).unwrap();
+            store.save(
+                "abcdefghijk",
+                vec![segment],
+                Provenance::new("synthetic"),
+                &[],
+                enrich,
+                no_expiry,
+            )
+        };
+        let original = save(true, false).unwrap();
+        let db = store.connect().unwrap();
+        let duplicate = save(false, false).unwrap();
+        assert!(duplicate.duplicate);
+        assert!(original.expires_at.is_some());
+        assert_eq!(duplicate.expires_at, original.expires_at);
+        assert_eq!(save(true, true).unwrap().expires_at, original.expires_at);
+        db.execute(
+            "UPDATE sources SET expires_at='2001-01-01T00:00:00+00:00'",
+            [],
+        )
+        .unwrap();
+        assert!(save(false, false).is_err());
+        let citation = format!("{}:1", original.source_id);
+        assert!(store.lookup(&citation).unwrap().is_none());
+        let renewed = save(true, false).unwrap();
+        assert!(renewed.duplicate);
+        assert_eq!(original.source_id, renewed.source_id);
+        assert!(store.lookup(&citation).unwrap().is_some());
+    }
+
+    fn metrics(store: &Store) -> Value {
+        diagnostics(
+            store,
+            DiagnosticsRequest {
+                format: "json".into(),
+            },
+        )
+        .unwrap()["metrics"]
+            .clone()
+    }
+
+    #[test]
+    fn every_resource_shares_one_budget_and_failed_attempts_still_count() {
+        let dir = TempDir::new().unwrap();
+        let mut settings = fixture_settings(dir.path().join("quota.db"));
+        settings.youtube_daily_budget = 255;
+        let store = Store::open(None, settings.clone()).unwrap();
+        let a = SharedCoordinator::new(store.clone(), "youtube");
+        let b = SharedCoordinator::new(Store::open(None, settings).unwrap(), "youtube");
+        let params = Default::default();
+        for (resource, expected) in [
+            ("channels", 1),
+            ("search", 2),
+            ("videos", 3),
+            ("commentThreads", 4),
+            ("captions", 54),
+            ("captions/demo-en", 254),
+        ] {
+            let oauth = resource.starts_with("captions");
+            a.request(resource, &params, || Ok(vec![1]), oauth, false, None)
+                .unwrap();
+            assert_eq!(metrics(&store)["youtube_units_spent"], expected);
+        }
+        let refused = || {
+            b.request(
+                "captions",
+                &params,
+                || panic!("over budget"),
+                true,
+                false,
+                None,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(refused().http_status(), 429);
+        assert!(refused().retry_after().is_some());
+        let failure = b
+            .request(
+                "videos",
+                &params,
+                || Err(Error::provider("mock failure", 502, None)),
+                false,
+                true,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(failure.http_status(), 502);
+        a.request(
+            "search",
+            &params,
+            || panic!("cache hit"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let summary = metrics(&store);
+        assert_eq!(summary["youtube_units_spent"], 255);
+        assert_eq!(summary["youtube_unit_budget"], 255);
+        assert_eq!(summary["youtube_search_spent"], 1);
+        assert_eq!(summary["fixture_units_spent"], 0);
+        let db = store.connect().unwrap();
+        let attempts: i64 = db
+            .query_row("SELECT count(*) FROM provider_requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(attempts, 7);
+        db.execute("UPDATE discovery_quota SET day='2000-01-01'", [])
+            .unwrap();
+        assert_eq!(metrics(&store)["youtube_units_spent"], 0);
+        a.request("captions", &params, || Ok(vec![]), true, false, None)
+            .unwrap();
+        assert_eq!(metrics(&store)["youtube_units_spent"], 50);
+        assert_eq!(metrics(&store)["youtube_search_spent"], 0);
+    }
+
+    #[test]
+    fn simultaneous_dispatches_cannot_spend_the_same_final_unit() {
+        let dir = TempDir::new().unwrap();
+        let mut settings = fixture_settings(dir.path().join("concurrency.db"));
+        settings.youtube_daily_budget = 1;
+        let store = Store::open(None, settings.clone()).unwrap();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let workers = ["channels", "videos"].map(|resource| {
+            let start = Arc::clone(&start);
+            let client =
+                SharedCoordinator::new(Store::open(None, settings.clone()).unwrap(), "youtube");
+            std::thread::spawn(move || {
+                start.wait();
+                client.request(
+                    resource,
+                    &Default::default(),
+                    || Ok(vec![]),
+                    false,
+                    false,
+                    None,
+                )
+            })
+        });
+        let responses = workers.map(|thread| thread.join().unwrap());
+        assert_eq!(responses.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            responses
+                .into_iter()
+                .find_map(Result::err)
+                .unwrap()
+                .http_status(),
+            429
+        );
+        assert_eq!(metrics(&store)["youtube_units_spent"], 1);
+    }
+
+    #[test]
+    fn investigation_and_fixture_charges_are_atomic() {
+        let dir = TempDir::new().unwrap();
+        let mut settings = fixture_settings(dir.path().join("quota.db"));
+        settings.youtube_daily_budget = 252;
+        let app = Investigator::new(settings.clone()).unwrap();
+        let start = || {
+            app.investigations
+                .start(
+                    &["revenue".into(), "hearing".into()],
+                    1,
+                    10,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .investigation_id
+        };
+        let id = start();
+        app.provider.captions("abcdefghijk", "demo-en").unwrap();
+        assert_eq!(metrics(&app.store)["fixture_units_spent"], 250);
+        let page = app.investigations.resume(&id).unwrap();
+        assert_eq!((page.spent, page.shared_spent), (1, 1));
+        assert_eq!(
+            app.investigations.resume(&id).unwrap().state,
+            "budget_exhausted"
+        );
+        assert_eq!(metrics(&app.store)["fixture_units_spent"], 251);
+        app.provider.metadata("abcdefghijk", false).unwrap();
+        settings.youtube_daily_budget = 1_000;
+        let other = Investigator::new(settings).unwrap();
+        let page = other.investigations.resume(&start()).unwrap();
+        assert_eq!(page.state, "budget_exhausted");
+        assert_eq!((page.spent, page.shared_spent), (0, 1));
+        assert_eq!(metrics(&other.store)["fixture_unit_budget"], 252);
+        assert_eq!(metrics(&other.store)["fixture_units_spent"], 252);
+    }
+}
+
+mod actor_retention {
+    use super::*;
+    use youtube_investigator::ingestion::IngestArgs;
+    use youtube_investigator::workflow::investigate;
+
+    fn settings(dir: &TempDir, name: &str) -> Settings {
+        Settings {
+            agent_name: name.into(),
+            max_tasks_per_actor: 1,
+            max_findings_per_actor: 1,
+            max_reviews_per_actor: 1,
+            max_runs_per_actor: 1,
+            max_result_sets_per_actor: 1,
+            ..fixture_settings(dir.path().join("retention.sqlite3"))
+        }
+    }
+
+    fn call(app: &Investigator, tool: &str, request: &Value) -> Value {
+        let args = json!({"request":request});
+        call_tool(app, None, tool, args.as_object().unwrap())
+    }
+
+    fn ok(app: &Investigator, tool: &str, request: &Value) -> Value {
+        let reply = call(app, tool, request);
+        assert_eq!(reply["isError"], false, "{reply}");
+        reply["structuredContent"].clone()
+    }
+
+    fn refused(app: &Investigator, tool: &str, request: &Value, limit: &str) {
+        // With auditing off, even incidental cleanup must roll back on refusal.
+        let db = app.store.connect().unwrap();
+        let version = || {
+            db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = version();
+        let reply = call(app, tool, request);
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(limit),
+            "{reply}"
+        );
+        assert_eq!(version(), before, "{tool} committed a write");
+    }
+
+    #[test]
+    fn tasks_findings_and_reviews_count_their_own_creators() {
+        let dir = TempDir::new().unwrap();
+        let a = Investigator::new(settings(&dir, "a")).unwrap();
+        let b = Investigator::new(settings(&dir, "b")).unwrap();
+        let c = Investigator::new(settings(&dir, "c")).unwrap();
+        let task = json!({"action":"create","title":"Synthetic check"});
+        let created = ok(&a, "coordinate", &task);
+        ok(
+            &a,
+            "coordinate",
+            &json!({"action":"cancel","task_id":created["task_id"]}),
+        );
+        refused(&a, "coordinate", &task, "MAX_TASKS_PER_ACTOR=1");
+        ok(&b, "coordinate", &task);
+
+        let ingest = || {
+            a.ingest(
+                "abcdefghijk",
+                "Synthetic fixture",
+                IngestArgs {
+                    track_id: Some("demo-en"),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .source_id
+        };
+        let sid = ingest();
+        let finding = json!({"kind":"claim","statement":"Synthetic claim","model":"manual",
+            "method":"reading","version":"1","evidence_ids":[format!("{sid}:1")]});
+        let first = ok(&a, "submit_finding", &finding);
+        refused(&a, "submit_finding", &finding, "MAX_FINDINGS_PER_ACTOR=1");
+        let second = ok(&b, "submit_finding", &finding);
+        let review = |f: &Value| {
+            json!({"finding_id":f["finding_id"],"axis":"quotation",
+            "verdict":"uncertain","reason":"Synthetic review"})
+        };
+        ok(&c, "review_finding", &review(&first));
+        refused(
+            &c,
+            "review_finding",
+            &review(&second),
+            "MAX_REVIEWS_PER_ACTOR=1",
+        );
+        ok(&a, "review_finding", &review(&second));
+
+        // Citation deletion releases both the author's and the reviewer's capacity.
+        a.sources.delete(&sid, true).unwrap();
+        assert_eq!(ingest(), sid);
+        let fresh = ok(&a, "submit_finding", &finding);
+        ok(&c, "review_finding", &review(&fresh));
+    }
+
+    #[test]
+    fn retained_and_active_run_limits_precede_all_start_writes() {
+        let dir = TempDir::new().unwrap();
+        let a = Investigator::new(settings(&dir, "a")).unwrap();
+        let mut cfg = settings(&dir, "b");
+        cfg.max_active_runs = 1;
+        let b = Investigator::new(cfg).unwrap();
+        let local = json!({"search":{"query":"revenue","save":true}});
+        let discovery = json!({"discovery":["revenue"],"search":{"query":"revenue","save":true}});
+        let first = ok(&a, "investigate", &local);
+        let resume = json!({"run_id":first["run_id"]});
+        let again = ok(&a, "investigate", &resume);
+        assert_eq!(first["results"]["set_id"], again["results"]["set_id"]);
+        for request in [&local, &discovery] {
+            refused(&a, "investigate", request, "MAX_RUNS_PER_ACTOR=1");
+        }
+        let mut handle = discovery.clone();
+        handle["channel_id"] = json!("@missing");
+        refused(&a, "investigate", &handle, "MAX_RUNS_PER_ACTOR=1");
+        let db = a.store.connect().unwrap();
+        db.execute("UPDATE runs SET until=4102444800", []).unwrap();
+        for request in [&local, &discovery] {
+            refused(&b, "investigate", request, "MAX_ACTIVE_RUNS=1");
+        }
+        ok(
+            &a,
+            "investigate",
+            &json!({"run_id":first["run_id"],"cancel":true}),
+        );
+        refused(&a, "investigate", &local, "MAX_RUNS_PER_ACTOR=1");
+        let run = ok(&b, "investigate", &discovery);
+        assert!(run["results"]["set_id"].is_string(), "{run}");
+        refused(
+            &b,
+            "investigate",
+            &json!({"run_id":run["run_id"]}),
+            "MAX_RESULT_SETS_PER_ACTOR=1",
+        );
+        db.execute(
+            "UPDATE investigations SET created=0 WHERE provider='local'",
+            [],
+        )
+        .unwrap();
+        ok(&a, "investigate", &json!({"search":{"query":"revenue"}}));
+    }
+
+    #[test]
+    fn concurrent_saved_runs_cannot_both_claim_the_last_set() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = settings(&dir, "a");
+        cfg.max_runs_per_actor = 10;
+        let app = Arc::new(Investigator::new(cfg).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let workers = [false, true].map(|discovery| {
+            let app = Arc::clone(&app);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut request = json!({"search":{"query":"revenue","save":true}});
+                if discovery {
+                    request["discovery"] = json!(["revenue"]);
+                }
+                barrier.wait();
+                investigate(&app, &request)
+            })
+        });
+        let mut winners = 0;
+        for worker in workers {
+            match worker.join().unwrap() {
+                Ok(run) => {
+                    assert!(run["results"]["set_id"].is_string(), "{run}");
+                    winners += 1;
+                }
+                Err(Error::Validation(message)) => {
+                    assert!(message.contains("MAX_RESULT_SETS_PER_ACTOR=1"), "{message}")
+                }
+                other => panic!("unexpected run outcome {other:?}"),
+            }
+        }
+        assert_eq!(winners, 1);
+        let db = app.store.connect().unwrap();
+        for table in ["investigations", "runs", "result_sets"] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            assert_eq!(
+                db.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(),
+                1,
+                "{table}"
+            );
+        }
+        let save = json!({"query":"revenue","save":true});
+        refused(
+            &app,
+            "research_results",
+            &save,
+            "MAX_RESULT_SETS_PER_ACTOR=1",
+        );
+        refused(
+            &app,
+            "investigate",
+            &json!({"search":save}),
+            "MAX_RESULT_SETS_PER_ACTOR=1",
+        );
+        ok(&app, "research_results", &json!({"query":"revenue"}));
+        db.execute("UPDATE result_sets SET expires=0", []).unwrap();
+        ok(&app, "research_results", &save);
+    }
+
+    #[test]
+    fn paused_discovery_releases_its_set_slot_and_rechecks_on_resume() {
+        let dir = TempDir::new().unwrap();
+        let app = Investigator::new(settings(&dir, "a")).unwrap();
+        let save = json!({"query":"revenue","save":true});
+        let paused = ok(
+            &app,
+            "investigate",
+            &json!({
+                "discovery":["revenue","hearing"], "steps":1, "search":save
+            }),
+        );
+        assert_eq!(paused["state"], "ready");
+        let resume = json!({"run_id":paused["run_id"]});
+        let saved = ok(&app, "research_results", &save);
+        refused(&app, "investigate", &resume, "MAX_RESULT_SETS_PER_ACTOR=1");
+        let db = app.store.connect().unwrap();
+        db.execute("UPDATE result_sets SET expires=0", []).unwrap();
+        let finished = ok(&app, "investigate", &resume);
+        assert_eq!(finished["state"], "complete");
+        assert!(finished["results"]["set_id"].is_string());
+        assert_ne!(finished["results"]["set_id"], saved["set_id"]);
+    }
+
+    #[test]
+    fn remote_saves_use_authenticated_actor_and_audit_refusals() {
+        let dir = TempDir::new().unwrap();
+        let base = settings(&dir, "local");
+        let local = Investigator::new(base.clone()).unwrap();
+        let save = json!({"query":"revenue","save":true});
+        ok(&local, "research_results", &save);
+        let (state, _pool) = RemoteState::build(RemoteSettings {
+            base,
+            remote_wal: false,
+            remote_port: REMOTE_PORT,
+            remote_actors: vec![Actor {
+                name: "reader".into(),
+                role: Role::Reader,
+                requests_per_minute: 10,
+                sha256: hex::encode(Sha256::digest(TOKEN.as_bytes())),
+            }],
+        })
+        .unwrap();
+        let port = serve(create_router(state));
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"research_results","arguments":{"request":save}}})
+        .to_string();
+        let send_save = || {
+            let reply = rpc(port, &["X-Forwarded-User: impostor"], &body);
+            assert_eq!(reply.status, 200);
+            serde_json::from_str::<Value>(&reply.body).unwrap()["result"].clone()
+        };
+        let saved = send_save();
+        assert_eq!(saved["isError"], false, "{saved}");
+        assert!(
+            send_save()
+                .to_string()
+                .contains("MAX_RESULT_SETS_PER_ACTOR=1")
+        );
+        let db = local.store.connect().unwrap();
+        let actor: String = db
+            .query_row(
+                "SELECT actor FROM result_sets WHERE id=?",
+                [saved["structuredContent"]["set_id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, "reader");
+        let errors: i64 = db
+            .query_row(
+                "SELECT count(*) FROM audit_log WHERE actor='reader' AND outcome='error'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(errors, 1);
+    }
+
+    #[test]
+    fn stdio_honors_configured_limit_and_keeps_serving() {
+        let dir = TempDir::new().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_yt-investigator-mcp"))
+            .env_clear()
+            .env("EVIDENCE_DB", dir.path().join("stdio.sqlite3"))
+            .env("YOUTUBE_PROVIDER", "fixture")
+            .env("MAX_TASKS_PER_ACTOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for (i, request) in [
+            json!({"action":"create","title":"First"}),
+            json!({"action":"create","title":"Second"}),
+            json!({"action":"list"}),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let msg = json!({"jsonrpc":"2.0","id":i,"method":"tools/call",
+                "params":{"name":"coordinate","arguments":{"request":request}}});
+            writeln!(stdin, "{msg}").unwrap();
+        }
+        drop(stdin);
+        let replies: Vec<Value> = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["result"]["isError"], false);
+        assert!(replies[1].to_string().contains("MAX_TASKS_PER_ACTOR=1"));
+        assert_eq!(
+            replies[2]["result"]["structuredContent"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

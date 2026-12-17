@@ -1,4 +1,4 @@
--- Schema 12 for new v1 workspaces. Executed inside a single transaction.
+-- Schema 12 baseline for v1 workspaces. Executed inside a single transaction.
 
 CREATE TABLE sources (
     id TEXT PRIMARY KEY,

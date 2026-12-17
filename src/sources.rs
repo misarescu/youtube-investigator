@@ -1,10 +1,11 @@
 use std::collections::HashSet;
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp, fmt::temporal::DateTimePrinter, tz::Offset};
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::datetime::parse_rfc3339;
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{
@@ -15,12 +16,15 @@ use crate::search::language_condition;
 
 pub const ACTIVE: &str = "(s.expires_at IS NULL OR s.expires_at>?)";
 
-pub fn now_utc() -> DateTime<Utc> {
-    Utc::now()
+pub fn now_utc() -> Timestamp {
+    Timestamp::now()
 }
 
-pub fn iso_micros(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Micros, false)
+pub fn iso_micros(dt: Timestamp) -> String {
+    // Stored deadlines compare as text, so retain six digits and the numeric UTC offset.
+    DateTimePrinter::new()
+        .precision(Some(6))
+        .timestamp_with_offset_to_string(&dt, Offset::UTC)
 }
 
 pub fn read_snapshot(db: &Connection, source_id: Option<&str>) -> Result<String> {
@@ -42,7 +46,7 @@ pub fn read_snapshot(db: &Connection, source_id: Option<&str>) -> Result<String>
 
 pub fn deadlines(
     meta: &Provenance,
-    stamp: DateTime<Utc>,
+    stamp: Timestamp,
     enriched: bool,
     no_expiry: bool,
 ) -> (Option<String>, Option<String>, Option<String>) {
@@ -51,8 +55,8 @@ pub fn deadlines(
     {
         return (
             Some(iso_micros(stamp)),
-            Some(iso_micros(stamp + Duration::days(25))),
-            Some(iso_micros(stamp + Duration::days(30))),
+            Some(iso_micros(stamp + SignedDuration::from_hours(25 * 24))),
+            Some(iso_micros(stamp + SignedDuration::from_hours(30 * 24))),
         );
     }
     (None, None, None)
@@ -242,17 +246,15 @@ impl Sources {
         }
         let start_dt = match added_after {
             Some(s) => Some(
-                DateTime::parse_from_rfc3339(s)
-                    .map_err(|_| Error::validation("added_after must be an aware RFC3339 datetime"))?
-                    .with_timezone(&Utc),
+                parse_rfc3339(s)
+                    .ok_or_else(|| Error::validation("added_after must be an aware RFC3339 datetime"))?,
             ),
             None => None,
         };
         let end_dt = match added_before {
             Some(s) => Some(
-                DateTime::parse_from_rfc3339(s)
-                    .map_err(|_| Error::validation("added_before must be an aware RFC3339 datetime"))?
-                    .with_timezone(&Utc),
+                parse_rfc3339(s)
+                    .ok_or_else(|| Error::validation("added_before must be an aware RFC3339 datetime"))?,
             ),
             None => None,
         };
@@ -263,11 +265,11 @@ impl Sources {
         }
         if let Some(a) = start_dt {
             conditions.push("julianday(s.added)>=julianday(?)".into());
-            params.push(a.to_rfc3339());
+            params.push(a.format_utc("+00:00"));
         }
         if let Some(b) = end_dt {
             conditions.push("julianday(s.added)<julianday(?)".into());
-            params.push(b.to_rfc3339());
+            params.push(b.format_utc("+00:00"));
         }
         let sql = format!(
             "SELECT s.id,s.video,s.added,s.origin,s.language,s.languages,\

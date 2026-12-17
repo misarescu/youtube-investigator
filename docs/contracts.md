@@ -10,9 +10,9 @@ The server embeds [src/mcp_schemas.json](../src/mcp_schemas.json). Edit that fil
 | `metadata` | `get_video_metadata` | `metadata` |
 | `search_transcripts` | `find_evidence` | `search` |
 
-Refresh cached tool lists. The removed names now return an unknown-tool error. Read `structuredContent` directly. Lists appear under `result`, including empty lists. Successful calls have one matching JSON text block in `compact` (default) or `pretty` mode, and none in `omit` mode. Check `isError` first.
+The `find_evidence.channel` filter now accepts at most 256 characters, matching the stored channel limit. Refresh cached tool lists. The removed names now return an unknown-tool error. Read `structuredContent` directly. Lists appear under `result`, including empty lists. Successful calls have one matching JSON text block in `compact` (default) or `pretty` mode, and none in `omit` mode. Check `isError` first.
 
-The contract number is independent of the crate version and SQLite schema. A new workspace starts at schema 12. The CLI and servers accept current v1 workspaces and refuse earlier schemas without rewriting them. Back up the database before changing binaries.
+The contract number is independent of the crate version and SQLite schema. Back up the database before changing binaries. A new workspace starts at schema 13. The CLI and servers upgrade v1 schema 12 in one transaction and refuse earlier layouts.
 
 ## Reproduce the contract
 

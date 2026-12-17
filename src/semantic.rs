@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{validate_language, validate_source_id, video_id};
-use crate::imports::{metadata_stamp, read_import};
+use crate::imports::{metadata_stamp, open_import, read_open_import};
 use crate::search::{MatchMode, WordMode, fold_nfc, keywords, language_condition, words};
 use crate::sources;
 
@@ -108,8 +108,11 @@ fn load_model(path: Option<&Path>) -> Result<Arc<LoadedModel>> {
     let bad = || {
         Error::validation("Invalid or unreadable SEMANTIC_MODEL. Check format and bounds")
     };
-    let meta = std::fs::metadata(path).map_err(|_| bad())?;
-    let (dev, ino, size, mtime_ns, _) = metadata_stamp(&meta);
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let parent = path.parent().ok_or_else(bad)?;
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+    let file = open_import(Some(parent), name, LIMIT).map_err(|_| bad())?;
+    let (dev, ino, size, mtime_ns, _) = metadata_stamp(&file).map_err(|_| bad())?;
     let key = CacheKey {
         path: path.to_path_buf(),
         dev,
@@ -121,9 +124,7 @@ fn load_model(path: Option<&Path>) -> Result<Arc<LoadedModel>> {
         return Ok(Arc::clone(cached));
     }
 
-    let parent = path.parent().ok_or_else(bad)?;
-    let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
-    let data = read_import(Some(parent), name, 16 * 1024 * 1024).map_err(|_| bad())?;
+    let data = read_open_import(file, LIMIT).map_err(|_| bad())?;
     let raw: RawModel = serde_json::from_slice(&data).map_err(|_| bad())?;
     if raw.name.trim().is_empty()
         || raw.name.chars().count() > 256

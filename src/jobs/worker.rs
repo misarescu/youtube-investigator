@@ -163,7 +163,7 @@ impl Jobs {
             Ok(row)
         })?;
         let check_config = || {
-            if key.as_ref() != Some(&self.work_key(&job)) {
+            if key.as_ref() != Some(&self.work_key(&job)?) {
                 return Err(Error::runtime("Model or input configuration changed"));
             }
             Ok(())

@@ -1,6 +1,5 @@
 #!/bin/sh
-# Query OSV with names and versions only. These maintenance notices are tracked
-# in issue 19. Fail on any new advisory or a stale exception.
+# Query OSV with names and versions only. Fail on any advisory.
 set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -18,10 +17,9 @@ jq -er --slurpfile request "$tmp/query" '
     $request[0].queries as $q |
     if (.results | type) != "array" or (.results | length) != ($q | length)
       then error("Incomplete OSV response") else . end |
-    ["chrono RUSTSEC-2026-0543","chrono-tz RUSTSEC-2026-0555"] as $accepted |
     [.results | to_entries[] | .key as $i |
         .value.vulns[]? | "\($q[$i].package.name) \(.id)"] | unique as $hits |
     "\($q|length) locked packages checked",
     ($hits[] | "Advisory: " + .),
-    if $hits != $accepted then error("Review new advisories or stale exceptions") else "OK" end
+    if ($hits | length) > 0 then error("Review advisories") else "OK" end
 ' "$tmp/report"

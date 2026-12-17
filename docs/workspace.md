@@ -54,6 +54,37 @@ recordings.
 - For manual coordination use [leased tasks](coordination.md). Tasks describe
   work for an agent; titles and checkpoints never launch arbitrary operations.
 
+## Retention limits
+
+The CLI and stdio server count rows by `AGENT_NAME` (default `local`). The
+[remote server](remote.md#retention-limits) uses the authenticated actor's
+name. Configure the same limits on all processes sharing the database and
+give each creator a distinct name. Local names are self-assigned.
+
+| Environment variable | Default per creator | Allowed range |
+| --- | ---: | ---: |
+| `MAX_TASKS_PER_ACTOR` | 1,000 | 1–10,000 |
+| `MAX_FINDINGS_PER_ACTOR` | 10,000 | 1–1,000,000 |
+| `MAX_REVIEWS_PER_ACTOR` | 10,000 | 1–1,000,000 |
+| `MAX_RUNS_PER_ACTOR` | 1,000 | 1–1,000,000 |
+| `MAX_RESULT_SETS_PER_ACTOR` | 1,000 | 1–10,000 |
+
+Lowering a limit leaves existing rows intact. Creating another row at or
+above the limit returns a validation error naming the setting and value.
+The workspace-wide task, active run and saved set limits still apply.
+
+- Finished and cancelled tasks count until cleanup, normally 30 days after
+  completion. Runs count until their investigations are removed after 30 days,
+  even when cancelled. Resuming a run uses its existing row.
+- A finding counts against its author. Each review counts against its reviewer,
+  including a withdrawal. Removing a referenced source also removes dependent
+  findings and reviews. Expired sources can remain stored until cleanup.
+- A saved set counts for 24 hours. An investigation with `save: true` reserves
+  space during its five-minute run lease and releases unused space when the
+  attempt ends. Reusing an unchanged local set needs no extra slot. Sets
+  migrated from schema 12 count against `local` until expiry because the
+  previous layout recorded no creator.
+
 ## Result sets
 
 ```sh
@@ -152,12 +183,12 @@ is sent automatically. IDs can be sensitive; enable only with permission.
 
 Remote tool execution is instrumented. For local MCP and the new JSON CLI
 operations set `AUDIT_CALLS=true`; optionally set `ACTOR_REQUESTS_PER_MINUTE`
-(0 means no local actor cap). Local diagnostics and maintenance CLI calls are
+(0 disables the local request rate limit). Local diagnostics and maintenance CLI calls are
 exempt. A started record without completion can indicate interruption or a
 failed metric write. Counters are workspace-wide. Dictionary sizes are estimates
 of structured response bytes, not total traffic. Latencies exclude protocol
 serialization. Storage counts include not-yet-purged records. Quota gauges
-reflect the last stored Pacific day; refresh via investigation status.
+report units spent, the unit budget and search allowances for the current Pacific day.
 Discovery counters accumulate observations from audited responses, including
 resumes. They can count the same video more than once. Call rate uses starts in
 the last 60 seconds. Worker utilization uses live leases and configured slots.

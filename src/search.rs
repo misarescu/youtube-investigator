@@ -783,6 +783,9 @@ pub fn search_clause(query: &str, opts: &SearchOptions<'_>) -> Result<(String, V
         params.push(video_id(v)?);
     }
     if let Some(ch) = opts.channel {
+        if ch.chars().nth(256).is_some() {
+            return Err(Error::validation("Channel exceeds 256 characters"));
+        }
         conditions.push("s.channel=?".into());
         params.push(ch.to_string());
     }
