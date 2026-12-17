@@ -3,8 +3,8 @@
 import hashlib
 import json
 import math
-from contextlib import closing
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -61,12 +61,24 @@ def _unit(values: list[float]) -> list[float] | None:
     return [v / norm for v in values] if norm else None
 
 
+# The parsed model, kept until its file changes. Parsing up to 16 MiB of JSON for
+# every search would let a caller spend seconds of processor time per request.
+_loaded: dict[tuple, tuple] = {}
+_loaded_lock = Lock()
+
+
 def _load(path: Path | None):
     if path is None:
         raise ValueError(
             "Semantic search disabled. Configure SEMANTIC_MODEL with a local vector JSON file (see docs/semantic.md)."
         )
     try:
+        stat = path.stat()
+        stamp = (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        with _loaded_lock:
+            if stamp in _loaded:
+                vectors, translations, info = _loaded[stamp]
+                return vectors, translations, dict(info)
         data = read_import(path.parent, path.name, 16 * 1024**2)
         model = _Model.model_validate(json.loads(data.decode(), object_pairs_hook=_unique))
         dimension = len(next(iter(model.vectors.values())))
@@ -86,16 +98,16 @@ def _load(path: Path | None):
                 translations[pair] = text
     except (ValueError, OSError, RecursionError, OverflowError):
         raise ValueError("Invalid or unreadable SEMANTIC_MODEL. Check format and bounds") from None
-    return (
-        vectors,
-        translations,
-        {
-            "name": model.name,
-            "revision": model.revision,
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "dimensions": dimension,
-        },
-    )
+    info = {
+        "name": model.name,
+        "revision": model.revision,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "dimensions": dimension,
+    }
+    with _loaded_lock:
+        _loaded.clear()
+        _loaded[stamp] = (vectors, translations, info)
+    return vectors, translations, dict(info)
 
 
 def _embed(words: Tokens, vectors: dict[Tokens, Vector], width: int) -> list[float] | None:
@@ -128,7 +140,7 @@ def _candidates(store: Store, request: SemanticRequest, expression: str):
         lang_sql, lang_params = language_condition(request.language)
         filters.append(lang_sql)
         params.extend(lang_params)
-    with closing(store.connect()) as db:
+    with store.read() as db:
         stamp = sources.read_snapshot(db, request.source_id)
         if not db.in_transaction:
             db.execute("BEGIN")

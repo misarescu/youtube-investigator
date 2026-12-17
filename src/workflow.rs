@@ -317,6 +317,28 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
         }
     };
 
+    /// Frees the run when this attempt ends, including by a panic.
+    struct Release<'a> {
+        store: &'a Store,
+        key: &'a str,
+        lease: &'a str,
+    }
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            if let Ok(db) = self.store.connect() {
+                let _ = db.execute(
+                    "UPDATE runs SET lease=NULL,until=0 WHERE id=? AND lease=?",
+                    rusqlite::params![self.key, self.lease],
+                );
+            }
+        }
+    }
+    let _release = Release {
+        store,
+        key: &key,
+        lease: &lease,
+    };
+
     let run_res = (|| -> Result<Value> {
         let search_req = plan.search.clone().unwrap();
         if plan.discovery.is_none() {
@@ -530,12 +552,5 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
             "incomplete": incomplete,
         }))
     })();
-
-    if let Ok(db) = store.connect() {
-        let _ = db.execute(
-            "UPDATE runs SET lease=NULL,until=0 WHERE id=? AND lease=?",
-            rusqlite::params![&key, &lease],
-        );
-    }
     run_res
 }

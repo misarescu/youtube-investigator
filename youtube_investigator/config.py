@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     youtube_requests_per_minute: int = Field(30, ge=1, le=600)
     youtube_cache_seconds: int = Field(300, ge=0, le=3600)
     discovery_daily_budget: int = Field(100, ge=1, le=1_000_000)
+    read_timeout: int = Field(30, ge=1, le=3600)
 
     @field_validator("notification_url")
     @classmethod
@@ -55,8 +56,15 @@ class Settings(BaseSettings):
         return url
 
 
+def _not_from_sdk(record: logging.LogRecord) -> bool:
+    # The MCP SDK reports a rejected request through the root logger and quotes its arguments.
+    return "mcp" not in Path(record.pathname).parts
+
+
 def configure_logging() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     # Request URLs can contain sensitive investigation queries.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    # Request arguments can contain queries and transcript text.
+    logging.getLogger().addFilter(_not_from_sdk)

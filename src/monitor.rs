@@ -77,6 +77,16 @@ fn validate_monitor(raw: &Value) -> Result<MonitorRequest> {
             "Invalid monitor action: expected one of create, status, tick, stop",
         ));
     }
+    for (name, label) in [("topic", &req.topic), ("entity", &req.entity)] {
+        if label
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.chars().count() > 256)
+        {
+            return Err(Error::validation(format!(
+                "{name} must be 1–256 characters"
+            )));
+        }
+    }
     check_range("interval_seconds", req.interval_seconds, 60, 604_800)?;
     check_range("daily_budget", req.daily_budget, 1, 1000)?;
     check_range("max_runs", req.max_runs, 1, 1000)?;

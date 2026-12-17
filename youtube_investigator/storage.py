@@ -3,9 +3,10 @@ import itertools
 import json
 import logging
 import math
+import os
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +247,16 @@ def version_id(
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
 
 
+def _create_private(path: str | Path) -> None:
+    """Create a missing database file readable by its owner alone.
+
+    SQLite gives the journal and WAL files the same mode. An existing file keeps the mode it has.
+    """
+    # Any failure is reported by the connection that follows.
+    with suppress(OSError):
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+
+
 class Store:
     def __init__(self, path: str | Path | None = None, *, settings: Settings | None = None):
         self.settings = settings or Settings()
@@ -253,11 +264,19 @@ class Store:
         with closing(self.connect()) as db, db:
             migrate(db)
 
+    def read(self) -> AbstractContextManager[sqlite3.Connection]:
+        """Borrow a pooled read connection bounded by `READ_TIMEOUT`."""
+        return readers(self.path, size=self.settings.reader_pool_size).read(
+            self.settings.read_timeout
+        )
+
     def connect(self) -> sqlite3.Connection:
+        _create_private(self.path)
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA secure_delete=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
         return db
 
     def cache_epoch(self) -> int:
@@ -413,7 +432,7 @@ class Store:
     ) -> list[dict]:
         if not 1 <= limit <= 500 or not 0 <= offset <= 10_000_000:
             raise ValueError("Invalid page size or offset")
-        with readers(self.path, size=self.settings.reader_pool_size).read() as db:
+        with self.read() as db:
             stamp = sources.read_snapshot(db, source_id)
             if matcher is not None:
                 # Normalize each candidate once, before SQL pagination. No changes to the index.

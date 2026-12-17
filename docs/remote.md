@@ -17,6 +17,9 @@ stdio subprocess. The duplicate JSON text block alongside `structuredContent`
 is minified by default (`MCP_TEXT_CONTENT=compact`); set `MCP_TEXT_CONTENT=omit`
 to skip it.
 See the [service benchmark](benchmark.md#shared-service) for the measured load.
+Each pooled read stops after `READ_TIMEOUT` seconds (default 10 in remote mode,
+1–3600) and returns an error that asks for a narrower query, so one broad
+search cannot hold a read connection indefinitely.
 The default leaves journal mode unchanged. WAL persists across restarts and
 affects all processes opening that database. Setting the flag to false does
 not reverse it. Protect the database directory including its `-wal` and
@@ -46,7 +49,14 @@ them like workspace metadata. Rejected authentication and throttled attempts are
 never audited; in Python, invalid tool arguments rejected by FastMCP before
 dispatch are excluded, whereas in the standalone Rust server tool argument
 validation runs inside the audited handler so malformed arguments are recorded as
-error rows and consume a rate-limit slot. Bound traffic at the proxy.
+error rows and consume a rate-limit slot. A call to a tool outside the actor's
+role, or to a name that does not exist, is recorded as operation `refused`,
+never under the requested name.
+
+Besides the audited tool-call limit, the service counts every authenticated
+HTTP request: each actor may send `4 × requests_per_minute + 60` requests a
+minute and have `max(2, READER_POOL_SIZE / 2)` calls in flight. Beyond either
+limit the answer is 429 with `Retry-After`. Still bound traffic at the proxy.
 Reserve distinct names for local processes too. Use independent random keys
 from `secrets.token_urlsafe(32)`. The server accepts 43–128 base64url characters
 without padding. Protect the configuration against modification. Deliver each
@@ -100,7 +110,7 @@ PY
 export REMOTE_ACTORS
 yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic fixture'
 printf 'Private demo directory %s\n' "$demo"
-# Standalone Rust binary (v1.1, recommended):
+# Standalone Rust binary (recommended):
 yt-investigator remote
 # Or Python compatibility wrapper:
 # python -m youtube_investigator.remote
@@ -148,7 +158,9 @@ rates at the proxy. Allow time for bounded investigations. A disconnected
 client can leave work running. Check status before repeating charged work.
 
 The endpoint accepts stateless POSTs with JSON responses. It rejects query
-strings and any Origin header. GET streaming, browser clients and session
+strings, any Origin header and any `Sec-Fetch-Site` other than `same-origin`
+or `none` (403), a body without `Content-Length` (411) and a body over 2 MiB
+(413). These checks and authentication happen before the body is read. GET streaming, browser clients and session
 resumption are unsupported. It ignores forwarded identity and scheme headers.
 The offline tests do not validate your TLS proxy, live authorization or
 production capacity.

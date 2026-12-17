@@ -51,7 +51,12 @@ fn verify_backup(app: &Investigator) -> Result<Value> {
         }
     }
     let dir = tmp_root.join(format!("yi-backup-{}", Uuid::new_v4().simple()));
-    std::fs::create_dir(&dir)
+    // The snapshot is a full copy of the evidence database: keep it to this user.
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
         .map_err(|_| Error::validation("SQLite backup verification failed"))?;
     let target = dir.join("snapshot.sqlite3");
 

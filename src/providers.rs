@@ -239,16 +239,20 @@ pub fn parse_video_page(result: &Value) -> Result<VideoPage> {
     })
 }
 
-fn retry_seconds(value: &str) -> u64 {
+/// Longest wait a provider response may impose. The cooldown is shared by every
+/// actor on the workspace, so one response must not close the provider for longer.
+pub const MAX_RETRY_SECONDS: u64 = 86_400;
+
+pub fn retry_seconds(value: &str) -> u64 {
     if value.is_ascii() && !value.is_empty() && value.len() <= 9 && value.bytes().all(|b| b.is_ascii_digit())
     {
-        return value.parse::<u64>().unwrap_or(60).max(1);
+        return value.parse::<u64>().unwrap_or(60).clamp(1, MAX_RETRY_SECONDS);
     }
     if let Ok(when) = httpdate::parse_http_date(value) {
         let now = SystemTime::now();
         return when
             .duration_since(now)
-            .map(|d| d.as_secs().max(1))
+            .map(|d| d.as_secs().clamp(1, MAX_RETRY_SECONDS))
             .unwrap_or(1);
     }
     60
@@ -979,11 +983,11 @@ impl Provider {
             unreachable!()
         };
         let secret = if oauth {
-            settings.youtube_oauth_token.as_deref().ok_or_else(|| {
+            settings.youtube_oauth_token.as_ref().map(crate::config::Secret::expose).ok_or_else(|| {
                 Error::provider("Set YOUTUBE_OAUTH_TOKEN with caption edit rights", 503, None)
             })?
         } else {
-            settings.youtube_api_key.as_deref().ok_or_else(|| {
+            settings.youtube_api_key.as_ref().map(crate::config::Secret::expose).ok_or_else(|| {
                 Error::provider(
                     "Set YOUTUBE_API_KEY for discovery or select the fixture provider",
                     503,

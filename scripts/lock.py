@@ -6,7 +6,12 @@ import tomllib
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-image = (root / "Dockerfile").read_text().splitlines()[0].split()[1]
+# The digest-pinned Python stage, so the lock is resolved by the pip that installs it.
+image = next(
+    line.split()[1]
+    for line in (root / "Dockerfile").read_text().splitlines()
+    if line.startswith("FROM python:")
+)
 project = tomllib.loads((root / "pyproject.toml").read_text())
 
 

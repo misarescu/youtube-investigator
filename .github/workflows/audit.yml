@@ -1,0 +1,32 @@
+name: Dependency advisories
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  pull_request:
+    paths:
+      - Cargo.lock
+      - locks/**
+      - scripts/audit.py
+      - .github/workflows/audit.yml
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - locks/**
+      - scripts/audit.py
+      - .github/workflows/audit.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Sends locked package names and versions to api.osv.dev, nothing else.
+      - name: Check locked crates and wheels against OSV
+        run: python3 scripts/audit.py

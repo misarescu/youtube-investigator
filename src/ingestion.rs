@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
 use serde::Deserialize;
@@ -162,7 +162,11 @@ pub fn decode_ffmpeg_fd(media: File, settings: &Settings) -> Result<Vec<u8>> {
     let (proto, input) = ("fd", "fd:");
     #[cfg(not(unix))]
     let (proto, input) = ("pipe", "pipe:0");
-    let mut child = Command::new("ffmpeg")
+    let bad =
+        || Error::validation("Cannot decode authorized media. Check format and audio track");
+    let limit = (settings.max_media_seconds as usize) * 32_000;
+    let mut command = Command::new("ffmpeg");
+    command
         .args([
             "-nostdin",
             "-v",
@@ -192,28 +196,70 @@ pub fn decode_ffmpeg_fd(media: File, settings: &Settings) -> Result<Vec<u8>> {
         .stdin(Stdio::from(media))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::validation("Install FFmpeg to import local media")
-            } else {
-                Error::validation("Cannot decode authorized media. Check format and audio track")
-            }
-        })?;
-    let mut pcm = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let cap = (settings.max_media_seconds as usize) * 32_000 + 1;
-        let _ = stdout.take(cap as u64).read_to_end(&mut pcm);
+        // The decoder parses untrusted media. It gets no credential, lease or setting.
+        .env_clear();
+    for name in ["PATH", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
-    let status = child
-        .wait()
-        .map_err(|_| Error::validation("Cannot decode authorized media. Check format and audio track"))?;
-    if !status.success() {
+    let mut child = command.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::validation("Install FFmpeg to import local media")
+        } else {
+            bad()
+        }
+    })?;
+    let stop = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        stop(&mut child);
+        return Err(bad());
+    };
+    // `-t` follows packet timestamps, which a crafted file can freeze. Count the
+    // bytes here and stop one past the cap.
+    let reader = std::thread::spawn(move || {
+        let mut pcm = Vec::new();
+        let _ = stdout.take(limit as u64 + 1).read_to_end(&mut pcm);
+        pcm
+    });
+    let deadline = Instant::now() + Duration::from_secs(settings.decode_timeout);
+    let tick = Duration::from_millis(5);
+    while !reader.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(tick);
+    }
+    if !reader.is_finished() {
+        stop(&mut child);
+        let _ = reader.join();
+        return Err(Error::validation("Media decode timeout"));
+    }
+    let pcm = reader.join().unwrap_or_default();
+    if pcm.len() > limit {
+        stop(&mut child);
         return Err(Error::validation(
-            "Cannot decode authorized media. Check format and audio track",
+            "Audio empty or longer than MAX_MEDIA_SECONDS",
         ));
     }
-    if pcm.is_empty() || pcm.len() > (settings.max_media_seconds as usize) * 32_000 {
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(tick),
+            Ok(None) => {
+                stop(&mut child);
+                return Err(Error::validation("Media decode timeout"));
+            }
+            Err(_) => {
+                stop(&mut child);
+                return Err(bad());
+            }
+        }
+    };
+    if !status.success() {
+        return Err(bad());
+    }
+    if pcm.is_empty() {
         return Err(Error::validation(
             "Audio empty or longer than MAX_MEDIA_SECONDS",
         ));

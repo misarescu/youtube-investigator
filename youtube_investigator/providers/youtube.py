@@ -34,14 +34,21 @@ BASE = "https://www.googleapis.com/youtube/v3/"
 INVALID = "YouTube returned malformed data"
 
 
+# Seconds allowed for one provider response, start to finish.
+TIMEOUT = 15
+# Longest wait a provider response may impose. The cooldown is shared by every
+# actor on the workspace, so one response must not close the provider for longer.
+MAX_RETRY_SECONDS = 86_400
+
+
 def retry_seconds(value: str) -> int:
     if value.isascii() and value.isdigit() and len(value) <= 9:
-        return max(1, int(value))
+        return min(MAX_RETRY_SECONDS, max(1, int(value)))
     try:
         when = parsedate_to_datetime(value)
         if when.tzinfo is None:
             when = when.replace(tzinfo=UTC)
-        return max(1, math.ceil(when.timestamp() - time.time()))
+        return min(MAX_RETRY_SECONDS, max(1, math.ceil(when.timestamp() - time.time())))
     except (ValueError, OverflowError, TypeError, OSError):
         return 60
 
@@ -268,17 +275,26 @@ class YouTube:
 
     def _download(self, resource: str, params: dict, headers: dict, oauth: bool) -> bytes:
         cap = self.settings.max_transcript_bytes if oauth else 2 * 1024**2
+        # The client timeout restarts with every chunk. This one covers the whole response.
+        deadline = time.monotonic() + TIMEOUT
+        # Ask for an uncompressed body so the byte limit counts what the network delivered.
+        headers = {**headers, "Accept-Encoding": "identity"}
         try:
             with (
                 httpx.Client(
-                    timeout=15, follow_redirects=False, trust_env=False, transport=self.transport
+                    timeout=TIMEOUT,
+                    follow_redirects=False,
+                    trust_env=False,
+                    transport=self.transport,
                 ) as client,
                 client.stream("GET", BASE + resource, params=params, headers=headers) as response,
             ):
                 body = bytearray()
-                for chunk in response.iter_bytes():
+                for chunk in response.iter_bytes(65536):
                     if len(body) + len(chunk) > cap:
                         raise ProviderError("YouTube response exceeds byte limit")
+                    if time.monotonic() > deadline:
+                        raise ProviderError("YouTube network request failed")
                     body.extend(chunk)
                 data = bytes(body)
                 if response.status_code != 200:

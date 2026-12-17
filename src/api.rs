@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
@@ -10,16 +11,41 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::evidence::{validate_limit, validate_offset};
+use crate::http::{from_another_site, protect_response, single_host};
 use crate::ingestion::Investigator;
 use crate::providers::Discovery;
 use crate::search::{MatchMode, SearchOptions, WordMode};
 
+/// Accept only a loopback name. A rebound DNS name arrives with its own `Host`.
 fn check_trusted_host(headers: &HeaderMap) -> bool {
-    let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    let Some(host) = single_host(headers).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let host_only = host_val.split(':').next().unwrap_or("");
-    matches!(host_only, "localhost" | "127.0.0.1" | "testserver")
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
+/// Refuse requests a web page could cause. The API has no credentials, so a
+/// cross-site request would otherwise spend provider quota or probe the index.
+async fn guard(request: Request, next: Next) -> Response {
+    let mut response = if !check_trusted_host(request.headers()) {
+        StatusCode::BAD_REQUEST.into_response()
+    } else if from_another_site(request.headers()) {
+        StatusCode::FORBIDDEN.into_response()
+    } else {
+        next.run(request).await
+    };
+    protect_response(response.headers_mut());
+    response
+}
+
+/// A worker thread ended early. Report it without its message.
+fn worker_failed() -> Error {
+    Error::runtime("Internal server error")
 }
 
 fn error_response(err: Error) -> Response {
@@ -55,12 +81,8 @@ fn default_page() -> usize {
 
 async fn videos_handler(
     State(app): State<Arc<Investigator>>,
-    headers: HeaderMap,
     Query(q): Query<VideosQuery>,
 ) -> Response {
-    if !check_trusted_host(&headers) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
     let res = tokio::task::spawn_blocking(move || -> Result<Value> {
         let ch = match q.channel_id.as_deref() {
             Some(c) => Some(app.provider.resolve_channel(c)?),
@@ -80,7 +102,7 @@ async fn videos_handler(
         Ok(serde_json::to_value(page).unwrap())
     })
     .await
-    .unwrap_or_else(|e| Err(Error::runtime(e.to_string())));
+    .unwrap_or_else(|_| Err(worker_failed()));
     match res {
         Ok(v) => ok_json(v),
         Err(e) => error_response(e),
@@ -94,15 +116,11 @@ struct MetaQuery {
 
 async fn metadata_handler(
     State(app): State<Arc<Investigator>>,
-    headers: HeaderMap,
     Query(q): Query<MetaQuery>,
 ) -> Response {
-    if !check_trusted_host(&headers) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
     let res = tokio::task::spawn_blocking(move || app.provider.metadata(&q.video, false))
         .await
-        .unwrap_or_else(|e| Err(Error::runtime(e.to_string())));
+        .unwrap_or_else(|_| Err(worker_failed()));
     match res {
         Ok(v) => ok_json(v),
         Err(e) => error_response(e),
@@ -135,12 +153,8 @@ fn default_search_limit() -> i64 {
 
 async fn search_handler(
     State(app): State<Arc<Investigator>>,
-    headers: HeaderMap,
     Query(q): Query<SearchQuery>,
 ) -> Response {
-    if !check_trusted_host(&headers) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
     let res = tokio::task::spawn_blocking(move || -> Result<Value> {
         let limit = validate_limit(q.limit)?;
         let offset = validate_offset(q.offset)?;
@@ -160,7 +174,7 @@ async fn search_handler(
         Ok(serde_json::to_value(rows).unwrap())
     })
     .await
-    .unwrap_or_else(|e| Err(Error::runtime(e.to_string())));
+    .unwrap_or_else(|_| Err(worker_failed()));
     match res {
         Ok(v) => ok_json(v),
         Err(e) => error_response(e),
@@ -183,12 +197,8 @@ fn default_ctx_limit() -> i64 {
 
 async fn context_handler(
     State(app): State<Arc<Investigator>>,
-    headers: HeaderMap,
     Query(q): Query<ContextQuery>,
 ) -> Response {
-    if !check_trusted_host(&headers) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
     let res = tokio::task::spawn_blocking(move || -> Result<Value> {
         let limit = validate_limit(q.limit)?;
         let offset = validate_offset(q.offset)?;
@@ -196,7 +206,7 @@ async fn context_handler(
         Ok(serde_json::to_value(rows).unwrap())
     })
     .await
-    .unwrap_or_else(|e| Err(Error::runtime(e.to_string())));
+    .unwrap_or_else(|_| Err(worker_failed()));
     match res {
         Ok(v) => ok_json(v),
         Err(e) => error_response(e),
@@ -205,12 +215,8 @@ async fn context_handler(
 
 async fn evidence_handler(
     State(app): State<Arc<Investigator>>,
-    headers: HeaderMap,
     Path(evidence_id): Path<String>,
 ) -> Response {
-    if !check_trusted_host(&headers) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
     let res = tokio::task::spawn_blocking(move || -> Result<Value> {
         let row = app
             .store
@@ -219,7 +225,7 @@ async fn evidence_handler(
         Ok(serde_json::to_value(row).unwrap())
     })
     .await
-    .unwrap_or_else(|e| Err(Error::runtime(e.to_string())));
+    .unwrap_or_else(|_| Err(worker_failed()));
     match res {
         Ok(v) => ok_json(v),
         Err(e) => error_response(e),
@@ -233,6 +239,7 @@ pub fn create_api_router(app: Arc<Investigator>) -> Router {
         .route("/search", get(search_handler))
         .route("/context", get(context_handler))
         .route("/evidence/{evidence_id}", get(evidence_handler))
+        .layer(middleware::from_fn(guard))
         .with_state(app)
 }
 
@@ -242,7 +249,7 @@ pub async fn serve_api(app: Investigator, port: u16) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| Error::runtime(format!("Failed to bind 127.0.0.1:{port}: {e}")))?;
-    axum::serve(listener, router)
+    crate::http::serve(listener, router)
         .await
         .map_err(|e| Error::runtime(e.to_string()))
 }

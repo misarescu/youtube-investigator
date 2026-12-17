@@ -1,0 +1,42 @@
+# Security policy
+
+## Supported versions
+
+Security fixes go into the latest release (currently 1.2). Earlier releases, including the Python-only 0.x line, are not patched. Upgrade before reporting.
+
+## Reporting a vulnerability
+
+Report privately. Open the repository's **Security** tab and choose **Report a vulnerability** to reach the maintainers through GitHub's private advisory form. If that form is not offered, open an issue that asks for a private contact and gives no technical detail.
+
+Leave real API keys, OAuth tokens, bearer keys, private media and third-party transcript text out of a report. A synthetic input that reproduces the problem is enough, and the fixture provider (`YOUTUBE_PROVIDER=fixture`) needs no credentials. Please allow time for a fix before publishing details.
+
+## What the project defends against
+
+The operator is trusted: the person who sets the environment and chooses the database, the import and archive roots and the provider credentials. Everything else is treated as hostile:
+
+- tool arguments from any MCP or HTTP client, including an agent steered by text it read
+- a remote actor holding a low-privilege bearer key
+- a web page open in a browser on the same machine (cross-site requests, DNS rebinding)
+- transcript, caption, comment, metadata and media content, and provider responses
+
+Reports in scope include: reading or writing outside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, a remote role reaching a tool it was not granted, credentials appearing in output, logs or errors, one request or one file causing a crash or unbounded processor, memory or disk use, SQL injection, silent change or loss of stored evidence, hashes or citations, and weaknesses in the build and release pipeline.
+
+Out of scope:
+
+- An operator exposing the unauthenticated local API beyond loopback, running the remote service without a TLS proxy, or sharing one database between groups that must not see each other's data. [docs/remote.md](docs/remote.md) and [docs/deployment.md](docs/deployment.md) describe the supported setups.
+- Whether a transcript is authentic or a claim is true. Evidence is unverified by design.
+- Vulnerabilities in FFmpeg, speech models or other software the operator installs. Keep them patched and isolate untrusted media.
+- Load from an actor that stays within the request rate the operator granted it.
+
+The controls and their limits are listed in [ARCHITECTURE.md](ARCHITECTURE.md#security-review-v12).
+
+## Verifying a release
+
+Each release publishes `SHA256SUMS` and a signed build provenance attestation for every asset. After downloading:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+gh attestation verify youtube-investigator-1.2.0-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
+```
+
+The second command confirms the file was built by this repository's release workflow from the tagged commit.

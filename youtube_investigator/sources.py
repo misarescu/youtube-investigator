@@ -164,7 +164,8 @@ class Sources:
             f"WHERE {where} AND p.language IS NULL AND s.languages IS NULL"
             f") SELECT tag, count(*) AS total FROM tags GROUP BY tag ORDER BY total DESC,tag LIMIT ? OFFSET ?"
         )
-        with closing(self.store.connect()) as db:
+        # Counts every passage in scope, so it runs under the read time limit.
+        with self.store.read() as db:
             stamp = read_snapshot(db, source_id)
             branch_params = [stamp, *params]
             return [

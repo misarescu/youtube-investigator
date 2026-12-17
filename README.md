@@ -6,7 +6,7 @@ A local, timestamped evidence index for YouTube research. Discover videos, impor
 
 ## Quick start
 
-### Standalone Rust binaries (v1.1)
+### Standalone Rust binaries (v1.2)
 
 Prebuilt release packages are published on [GitHub Releases](https://github.com/misarescu/youtube-investigator/releases) for **Windows** (`.zip`), **macOS** (`arm64` / `x86_64` `.tar.gz`), and **Linux** (`.deb`, `.rpm`, `.flatpak`, and `.tar.gz`), or build from source with **Rust 1.89 or newer** (`rust-version` in `Cargo.toml`; bundled SQLite/FTS5, zero runtime dependencies):
 
@@ -72,7 +72,7 @@ Start `yt-investigator-mcp` over stdio using [examples/mcp.json](examples/mcp.js
 | **Live YouTube** | [Live API, discovery & retention](docs/youtube-live.md) · [Shared provider limits](docs/shared-provider.md) · [Monitors](docs/monitor.md) |
 | **Search & analysis** | [Workspace, result sets & ledger](docs/workspace.md) · [Offline analysis](docs/analysis.md) · [Local semantic search](docs/semantic.md) · [Exports & citation audits](docs/reports.md) |
 | **Multi-agent & ops** | [Remote HTTP MCP](docs/remote.md) · [Task coordination](docs/coordination.md) · [Deployment, HTTP API & Docker](docs/deployment.md) · [Maintenance](docs/maintenance.md) |
-| **Contracts & internals** | [Portable contracts](docs/contracts.md) · [Offline benchmarks](docs/benchmark.md) · [v1.0 evaluation](docs/v1-evaluation.md) · [Architecture & audit](ARCHITECTURE.md) · [Configuration (.env.example)](.env.example) |
+| **Contracts & internals** | [Portable contracts](docs/contracts.md) · [Offline benchmarks](docs/benchmark.md) · [v1.0 evaluation](docs/v1-evaluation.md) · [Architecture & audit](ARCHITECTURE.md) · [Security policy](SECURITY.md) · [Configuration (.env.example)](.env.example) |
 
 ## Verification and license
 

@@ -32,18 +32,39 @@ pub enum TextContentMode {
     Omit,
 }
 
+/// A credential. Its `Debug` output never shows the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The value, for the one request that must carry it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub evidence_db: PathBuf,
     pub youtube_provider: ProviderKind,
-    pub youtube_api_key: Option<String>,
-    pub youtube_oauth_token: Option<String>,
+    pub youtube_api_key: Option<Secret>,
+    pub youtube_oauth_token: Option<Secret>,
     pub import_root: Option<PathBuf>,
     pub audio_archive_root: Option<PathBuf>,
     pub whisper_model: String,
     pub semantic_model: Option<PathBuf>,
     pub notification_url: Option<String>,
-    pub notification_token: Option<String>,
+    pub notification_token: Option<Secret>,
 
     pub max_segments: usize,
     pub max_transcript_bytes: usize,
@@ -68,6 +89,8 @@ pub struct Settings {
     pub youtube_requests_per_minute: usize,
     pub youtube_cache_seconds: u64,
     pub discovery_daily_budget: i64,
+    /// Seconds one evidence read may run before it is stopped.
+    pub read_timeout: u64,
 }
 
 impl Default for Settings {
@@ -106,6 +129,7 @@ impl Default for Settings {
             youtube_requests_per_minute: 30,
             youtube_cache_seconds: 300,
             discovery_daily_budget: 100,
+            read_timeout: 30,
         }
     }
 }
@@ -202,8 +226,8 @@ impl Settings {
                 _ => return Err(Error::validation("YOUTUBE_PROVIDER must be youtube or fixture")),
             };
         }
-        s.youtube_api_key = env_nonempty("YOUTUBE_API_KEY");
-        s.youtube_oauth_token = env_nonempty("YOUTUBE_OAUTH_TOKEN");
+        s.youtube_api_key = env_nonempty("YOUTUBE_API_KEY").map(Secret::new);
+        s.youtube_oauth_token = env_nonempty("YOUTUBE_OAUTH_TOKEN").map(Secret::new);
         s.import_root = env_nonempty("IMPORT_ROOT").map(PathBuf::from);
         s.audio_archive_root = env_nonempty("AUDIO_ARCHIVE_ROOT").map(PathBuf::from);
         if let Some(m) = env_nonempty("WHISPER_MODEL") {
@@ -213,7 +237,7 @@ impl Settings {
         if let Some(u) = env_nonempty("NOTIFICATION_URL") {
             s.notification_url = Some(validate_notification_url(&u)?);
         }
-        s.notification_token = env_nonempty("NOTIFICATION_TOKEN");
+        s.notification_token = env_nonempty("NOTIFICATION_TOKEN").map(Secret::new);
 
         s.max_segments = parse_range_usize("MAX_SEGMENTS", s.max_segments, 1, 500_000)?;
         s.max_transcript_bytes =
@@ -283,6 +307,7 @@ impl Settings {
             1,
             1_000_000,
         )? as i64;
+        s.read_timeout = parse_range_u64("READ_TIMEOUT", s.read_timeout, 1, 3600)?;
         Ok(s)
     }
 
@@ -339,6 +364,10 @@ impl RemoteSettings {
         base.evidence_db = PathBuf::from(db);
         if env_nonempty("READER_POOL_SIZE").is_none() {
             base.reader_pool_size = 8;
+        }
+        if env_nonempty("READ_TIMEOUT").is_none() {
+            // Below the 15-second write wait, so one read cannot time out another caller's write.
+            base.read_timeout = 10;
         }
         let remote_wal = parse_bool("REMOTE_WAL", false)?;
         let remote_port = parse_range_u64("REMOTE_PORT", 8765, 1024, 65535)? as u16;

@@ -7,7 +7,15 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from weakref import WeakValueDictionary
+
+READ_LIMIT = (
+    "Query exceeded the read time limit; narrow it by source_id, video, language "
+    "or a more specific query"
+)
+# Virtual machine steps between checks of a read's deadline.
+_PROGRESS_OPS = 1000
 
 
 class Readers:
@@ -74,17 +82,31 @@ class Readers:
             db.close()
 
     @contextmanager
-    def read(self) -> Iterator[sqlite3.Connection]:
+    def read(self, limit: float = 30) -> Iterator[sqlite3.Connection]:
+        """Borrow a read connection whose statements stop once `limit` seconds have passed."""
         try:
             db = self._acquire()
         except TimeoutError:
             raise ValueError("Read queue timeout; retry later") from None
         try:
             if db is None:
-                db = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
+                # Read-write so a reader can recover a hot journal; never creates the file.
+                db = sqlite3.connect(
+                    f"{self.path.as_uri()}?mode=rw", uri=True, timeout=15, check_same_thread=False
+                )
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA query_only=ON")
-            yield db
+                db.execute("PRAGMA trusted_schema=OFF")
+            stop = monotonic() + limit
+            db.set_progress_handler(lambda: monotonic() >= stop, _PROGRESS_OPS)
+            try:
+                yield db
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+                    raise ValueError(READ_LIMIT) from None
+                raise
+            # Clear the deadline first so the rollback always completes.
+            db.set_progress_handler(None, 0)
             db.rollback()
         except BaseException:
             if db is not None:

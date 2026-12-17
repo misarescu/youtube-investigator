@@ -117,7 +117,7 @@ fn load_model(path: Option<&Path>) -> Result<Arc<LoadedModel>> {
         mtime_ns,
         size,
     };
-    if let Some(cached) = model_cache().lock().unwrap().get(&key) {
+    if let Some(cached) = crate::db::readers::lock(model_cache()).get(&key) {
         return Ok(Arc::clone(cached));
     }
 
@@ -182,7 +182,7 @@ fn load_model(path: Option<&Path>) -> Result<Arc<LoadedModel>> {
             "dimensions": dim,
         }),
     });
-    let mut cache = model_cache().lock().unwrap();
+    let mut cache = crate::db::readers::lock(model_cache());
     if cache.len() >= 8 {
         cache.clear();
     }
@@ -297,7 +297,7 @@ pub fn semantic_search(store: &Store, request: SemanticRequest) -> Result<Value>
     }
 
     let (rows, lexical, partial) = {
-        let conn = store.reader_pool().read()?;
+        let conn = store.read()?;
         let stamp = sources::read_snapshot(&conn, request.source_id.as_deref())?;
         if conn.is_autocommit() {
             conn.execute_batch("BEGIN")?;

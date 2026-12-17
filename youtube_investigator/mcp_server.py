@@ -1,6 +1,8 @@
 import asyncio
 import inspect
 import json
+import sqlite3
+from contextlib import suppress
 from functools import wraps
 from typing import Annotated
 
@@ -33,7 +35,7 @@ from .investigations import Budget, Investigation, InvestigationId, Queries
 from .jobs import Job, JobId, MediaFile, Priority, State
 from .monitor import MonitorRequest
 from .monitor import monitor as run_monitor
-from .operations import DiagnosticsRequest, measured
+from .operations import DiagnosticsRequest, measured, refused
 from .operations import diagnostics as inspect_workspace
 from .providers import (
     ChannelRef,
@@ -119,6 +121,10 @@ class ProfileServer(FastMCP):
         if name == "start_investigation" and len(arguments) == 1 and isinstance(request, dict):
             # Also accept the {"request": {...}} wrapper used by investigate and research_results.
             arguments = request
+        if self.store.settings.audit_calls and self._tool_manager.get_tool(name) is None:
+            # Count the attempt against the caller and leave a trace of it.
+            with suppress(sqlite3.Error):
+                await asyncio.to_thread(refused, self.store)
         result = await super().call_tool(name, arguments)
         if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
             content, structured = result

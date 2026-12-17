@@ -20,6 +20,11 @@
     <binary>yt-investigator-mcp</binary>
   </provides>
   <releases>
+    <release version="1.2.0" date="2026-12-17">
+      <description>
+        <p>Security release: the local API and the remote endpoint refuse cross-site and rebound requests, servers limit connections, request size and read time, one failing call no longer ends the server, new database files are private to their owner, and bundled SQLite is updated to 3.55.0.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-17">
       <description>
         <p>Fixes from the v1.0 retest: correct parsing of singular spoken labels in pasted transcript panels, v0.13 byte-identical exports, field-specific validation errors, a slim list_sources view, compact MCP text content by default, and a documented Rust 1.89 minimum.</p>

@@ -81,7 +81,7 @@ def test_api_failure_maps_status_without_redirect_or_secret_leak(status, content
         )
 
     yt = provider(handler)
-    with TestClient(create_app(Investigator(provider=yt))) as client:
+    with TestClient(create_app(Investigator(provider=yt)), base_url="http://127.0.0.1") as client:
         response = client.get("/metadata", params={"video": V})
         assert response.status_code == expected
         assert "test-key" not in response.text and "secret" not in response.text
@@ -156,7 +156,7 @@ def test_comments():
 
 def test_api_validation_and_read_only_evidence(app):
     receipt = app.ingest(V, "fixture", track_id="demo-en")
-    with TestClient(create_app(app)) as client:
+    with TestClient(create_app(app), base_url="http://127.0.0.1") as client:
         for path in (
             "/videos",
             "/videos?query=x&limit=0",

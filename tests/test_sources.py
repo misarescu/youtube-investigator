@@ -196,7 +196,7 @@ def test_backup_restore_excludes_expired_before_cleanup(live, clock, tmp_path):
     with pytest.raises(sources.SourceUnavailable):
         restored.store.search("sample", source_id=sid)
     assert not restored.store.search("sample")
-    with TestClient(create_app(restored)) as client:
+    with TestClient(create_app(restored), base_url="http://127.0.0.1") as client:
         assert client.get("/evidence/" + sid + ":1").status_code == 404
     assert restored.sources.expire().dry_run
     assert restored.sources.expire(False).source_ids == [sid]

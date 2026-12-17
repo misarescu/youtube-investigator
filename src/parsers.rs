@@ -446,7 +446,7 @@ fn parse_subtitles(text: &str, vtt: bool, max_segments: usize) -> Result<Vec<Seg
             ));
         }
     }
-    let mut rows = Vec::with_capacity(blocks.len());
+    let mut rows = Vec::with_capacity(blocks.len().min(max_segments));
     for (idx, block) in blocks.into_iter().enumerate() {
         let number = idx + 1;
         let mut lines: Vec<&str> = block.split('\n').collect();
