@@ -749,6 +749,43 @@
       }
     },
     {
+      "name": "get_evidence",
+      "arguments": {
+        "evidence_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10:3"
+      },
+      "isError": false,
+      "structuredContent": {
+        "origin": "Synthetic fixture only",
+        "channel": null,
+        "title": null,
+        "published_at": null,
+        "language": "ro",
+        "languages": null,
+        "extraction_method": "import",
+        "track_id": null,
+        "model": null,
+        "model_revision": null,
+        "acquisition": null,
+        "start": 18.0,
+        "end": 24.0,
+        "text": "Bugetul rămâne incert.",
+        "speaker": null,
+        "speaker_label": "Fictional chair",
+        "confidence": null,
+        "evidence_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10:3",
+        "source_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10",
+        "video": "abcdefghijk",
+        "video_id": "abcdefghijk",
+        "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
+        "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=18s",
+        "added": "2026-12-16T17:52:46.096925+00:00",
+        "extracted_at": "2026-12-16T17:52:46.096925+00:00",
+        "verification_status": "unverified",
+        "related_entities": [],
+        "related_claims": []
+      }
+    },
+    {
       "name": "label_speaker",
       "arguments": {
         "source_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10",

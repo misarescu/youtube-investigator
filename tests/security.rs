@@ -1690,7 +1690,7 @@ mod speaker_labels {
         assert_eq!(again.source_id, sid);
 
         // Control characters cannot reach a stored label.
-        for bad in ["line\nbreak", "nul\u{0}", "\u{1b}[31mred", "\u{85}"] {
+        for bad in ["line\nbreak", "nul\u{0}", "\u{1b}[31mred", "a\u{85}b"] {
             let reply = label(&app, None, json!({"source_id": sid, "start": 0, "end": 9, "speaker": bad}));
             assert_eq!(reply["isError"], json!(true), "{bad:?}");
         }

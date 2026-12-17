@@ -299,7 +299,16 @@ pub struct LabelRequest {
     pub start: f64,
     pub end: f64,
     /// A name to attribute the interval to, or null to remove its labels.
+    /// The key is required: a forgotten argument must never remove labels.
+    #[serde(deserialize_with = "explicit_speaker")]
     pub speaker: Option<String>,
+}
+
+fn explicit_speaker<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer)
 }
 
 /// Attribute every passage overlapping `[start, end)` to a speaker, or remove

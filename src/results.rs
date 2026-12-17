@@ -13,7 +13,7 @@ use crate::evidence::{
 };
 use crate::operations::record_savings;
 use crate::search::{
-    MatchMode, SearchAlternative, SearchOptions, WordMode, acronym_warnings, validate_speakers,
+    MatchMode, SearchAlternative, SearchOptions, WordMode, acronym_warnings, speaker_candidates,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -192,7 +192,7 @@ impl ResultRequest {
             validate_language(lang)?;
         }
         if let Some(names) = &self.speakers {
-            validate_speakers(names)?;
+            speaker_candidates(names)?;
         }
         if !(1..=100).contains(&self.limit) {
             return Err(Error::validation("Limit must be between 1 and 100"));
@@ -664,6 +664,7 @@ pub(crate) fn research_results_with_lease(
             rows.retain(|r| matches_language(r, lang));
         }
         if let Some(names) = &request.speakers {
+            let names = speaker_candidates(names)?;
             rows.retain(|r| {
                 let effective = r.speaker_label.as_ref().or(r.speaker.as_ref());
                 effective.is_some_and(|name| names.contains(name))

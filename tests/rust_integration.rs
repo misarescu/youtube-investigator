@@ -1550,6 +1550,30 @@ fn evidence_pages_report_total_truncated_and_next_offset() {
         assert_eq!(body["next_offset"], 2, "{args}");
     }
 
+    // The total applies the matcher, not only the index: capitals match the index alone.
+    let shouted = vec![
+        Segment { start: 0.0, end: 5.0, text: "A fictional BUDGET in capitals.".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 5.0, end: 9.0, text: "Another fictional BUDGET.".into(), speaker: None, confidence: None, language: None },
+    ];
+    app.store
+        .save("abcdefghijl", shouted, Provenance::new("Synthetic capitals"), &[], false, false)
+        .unwrap();
+    for (extra, total) in [
+        (json!({}), 9),
+        (json!({"case_sensitive": true}), 7),
+        (json!({"case_sensitive": true, "word_mode": "substring"}), 7),
+        (json!({"source_id": sid}), 7),
+        (json!({"video": "abcdefghijl"}), 2),
+    ] {
+        let mut args = json!({"query": "budget", "limit": 1});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let body = tool(&app, "find_evidence", args.clone())["structuredContent"].clone();
+        assert_eq!(body["total"], total, "{args}");
+        assert_eq!(body["truncated"], true, "{args}");
+    }
+
     // get_transcript and get_context carry the same fields.
     let transcript = tool(&app, "get_transcript", json!({"source_id": sid, "limit": 5}));
     let body = &transcript["structuredContent"];
@@ -1666,7 +1690,7 @@ fn tool_annotations_mark_reads_and_only_reads_as_read_only() {
         })
     );
 
-    // The annotations reach a client over the protocol, in every profile.
+    // The annotations reach a client over the protocol.
     let dir = TempDir::new().unwrap();
     let app = Investigator::new(fixture_settings(dir.path().join("hints.sqlite3"))).unwrap();
     let listed = youtube_investigator::mcp::handle_jsonrpc(
@@ -1757,6 +1781,54 @@ fn speaker_labels_are_returned_filtered_and_kept_out_of_the_source_record() {
     }
     let cited = tool(&app, "get_evidence", json!({"evidence_id": format!("{sid}:3")}));
     assert_eq!(cited["structuredContent"]["speaker_label"], "Fictional Chair");
+
+    // Closed output schemas declare every field a labeled result carries.
+    let schemas = list_tools(None);
+    for (name, reply) in [
+        ("get_evidence", &cited),
+        ("get_source", &tool(&app, "get_source", json!({"source_id": sid}))),
+    ] {
+        let schema = &schemas.iter().find(|t| t["name"] == name).unwrap()["outputSchema"];
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+        let body = reply["structuredContent"].as_object().unwrap();
+        assert!(body.keys().any(|key| key.starts_with("speaker_label")), "{name}");
+        for key in body.keys() {
+            assert!(schema["properties"].get(key).is_some(), "{name} schema lacks {key}");
+        }
+    }
+
+    // A filter value also matches in the trimmed, composed form labels are stored in.
+    for spelling in [" Fictional Chair ", "Fictional Chair"] {
+        let found = tool(&app, "find_evidence", json!({"query": "budget", "speakers": [spelling]}));
+        assert_eq!(found["structuredContent"]["total"], 2, "{spelling:?}");
+    }
+    let composed = tool(
+        &app,
+        "label_speaker",
+        json!({"source_id": sid, "start": 0, "end": 5, "speaker": "Fictional Cafe\u{301}"}),
+    );
+    assert_eq!(composed["structuredContent"]["speaker"], "Fictional Caf\u{e9}");
+    for spelling in ["Fictional Caf\u{e9}", "Fictional Cafe\u{301}"] {
+        let found = tool(&app, "find_evidence", json!({"query": "budget", "speakers": [spelling]}));
+        assert_eq!(found["structuredContent"]["total"], 1, "{spelling:?}");
+    }
+    let unaccented = tool(&app, "find_evidence", json!({"query": "budget", "speakers": ["Fictional Cafe"]}));
+    assert_eq!(unaccented["structuredContent"]["total"], 0);
+    tool(&app, "label_speaker", json!({"source_id": sid, "start": 0, "end": 5, "speaker": null}));
+
+    // Compact analysis keeps the labels of its evidence rows.
+    let analysis = tool(
+        &app,
+        "analyze",
+        json!({"request": {"evidence_ids": [format!("{sid}:2"), format!("{sid}:3")]}}),
+    );
+    assert_eq!(analysis["isError"], false, "{analysis}");
+    assert_eq!(
+        analysis["structuredContent"]["evidence_speaker_labels"],
+        json!([null, "Fictional Chair"])
+    );
+    let plain = tool(&app, "analyze", json!({"request": {"evidence_ids": [format!("{sid}:1")]}}));
+    assert!(plain["structuredContent"].get("evidence_speaker_labels").is_none());
 
     // speakers[] filters search, with totals, in both search tools.
     let chair = tool(
@@ -1851,13 +1923,32 @@ fn speaker_labels_are_returned_filtered_and_kept_out_of_the_source_record() {
     );
     let missing = tool(&app, "label_speaker", json!({"source_id": sid, "start": 0, "end": 70}));
     assert!(error_text(&missing).contains("pass a name, or null to remove labels"));
+    // The CLI takes the same request and refuses the same omission.
+    let cli = |request: serde_json::Value| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+            .env_clear()
+            .env("EVIDENCE_DB", dir.path().join("paging.sqlite3"))
+            .env("YOUTUBE_PROVIDER", "fixture")
+            .args(["label-speaker", &request.to_string()])
+            .output()
+            .unwrap()
+    };
+    let omitted = cli(json!({"source_id": sid, "start": 0, "end": 70}));
+    assert!(!omitted.status.success());
+    assert!(String::from_utf8_lossy(&omitted.stderr).contains("speaker"));
+    let kept = tool(&app, "get_source", json!({"source_id": sid}));
+    assert_eq!(kept["structuredContent"]["speaker_labels"].as_array().unwrap().len(), 2);
+    let named = cli(json!({"source_id": sid, "start": 0, "end": 5, "speaker": "Fictional Usher"}));
+    assert!(named.status.success(), "{}", String::from_utf8_lossy(&named.stderr));
+    let receipt: serde_json::Value = serde_json::from_slice(&named.stdout).unwrap();
+    assert_eq!((&receipt["passages"], &receipt["replaced"]), (&json!(1), &json!(0)));
     let cleared = tool(
         &app,
         "label_speaker",
         json!({"source_id": sid, "start": 0, "end": 70, "speaker": null}),
     );
     assert_eq!(cleared["structuredContent"]["passages"], 7);
-    assert_eq!(cleared["structuredContent"]["replaced"], 5);
+    assert_eq!(cleared["structuredContent"]["replaced"], 6);
     assert!(cleared["structuredContent"]["speaker"].is_null());
     let source = tool(&app, "get_source", json!({"source_id": sid}));
     assert!(source["structuredContent"].get("speaker_labels").is_none());
@@ -1901,6 +1992,12 @@ fn speaker_labels_are_returned_filtered_and_kept_out_of_the_source_record() {
 
 #[test]
 fn speaker_filter_falls_back_to_the_ingested_speaker_and_labels_leave_with_the_source() {
+    let segs_again = || {
+        vec![
+            Segment { start: 0.0, end: 5.0, text: "Fictional opening budget note.".into(), speaker: Some("Host".into()), confidence: None, language: None },
+            Segment { start: 5.0, end: 9.0, text: "Fictional budget clip.".into(), speaker: Some("Host".into()), confidence: None, language: None },
+        ]
+    };
     let dir = TempDir::new().unwrap();
     let app = Investigator::new(fixture_settings(dir.path().join("tags.sqlite3"))).unwrap();
     let segs = vec![
@@ -1950,8 +2047,25 @@ fn speaker_filter_falls_back_to_the_ingested_speaker_and_labels_leave_with_the_s
     assert!(checked.is_ok(), "{checked:?}");
     let removed = tool(&app, "delete_source", json!({"source_id": sid, "confirm": true}));
     assert_eq!(removed["isError"], false, "{removed}");
-    let labels: i64 = db
-        .query_row("SELECT count(*) FROM speaker_labels", [], |r| r.get(0))
+    let labels = |db: &Connection| -> i64 {
+        db.query_row("SELECT count(*) FROM speaker_labels", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(labels(&db), 0);
+
+    // Expiry removes labels the same way, and an expired source cannot be labeled.
+    let sid = app
+        .store
+        .save("abcdefghijk", segs_again(), Provenance::new("Synthetic tags"), &[], false, false)
+        .unwrap()
+        .source_id;
+    tool(&app, "label_speaker", json!({"source_id": sid, "start": 0, "end": 9, "speaker": "Fictional Guest"}));
+    assert_eq!(labels(&db), 2);
+    db.execute("UPDATE sources SET expires_at='2001-01-01T00:00:00.000000+00:00'", [])
         .unwrap();
-    assert_eq!(labels, 0);
+    let late = tool(&app, "label_speaker", json!({"source_id": sid, "start": 0, "end": 9, "speaker": "Late"}));
+    assert!(error_text(&late).contains("unavailable"));
+    let expired = tool(&app, "expire_sources", json!({"dry_run": false}));
+    assert_eq!(expired["structuredContent"]["source_ids"], json!([sid]));
+    assert_eq!(labels(&db), 0);
 }

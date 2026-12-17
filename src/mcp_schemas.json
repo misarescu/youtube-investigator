@@ -8372,6 +8372,12 @@
           },
           "title": "Related Claims",
           "type": "array"
+        },
+        "speaker_label": {
+          "description": "Manual, unverified attribution from label_speaker. Omitted while the passage has none.",
+          "maxLength": 256,
+          "title": "Speaker Label",
+          "type": "string"
         }
       },
       "required": [

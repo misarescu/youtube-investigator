@@ -33,7 +33,7 @@ complete profiles and, remotely, in the investigator role.
   finding. Labeling a passage again replaces its label. The receipt reports
   `passages` and `replaced`.
 - **Remove labels explicitly.** Pass `speaker: null` for the interval. Omitting
-  `speaker` is an error.
+  `speaker` is an error in both MCP and the CLI.
 - **Results show the label separately.** Standard and full items carry
   `speaker_label` next to the ingested `speaker`, and only on labeled passages.
   Compact output adds `speaker_labels`, one entry per item, when a page has any
@@ -43,7 +43,10 @@ complete profiles and, remotely, in the investigator role.
 - **Filter by name.** `speakers` (CLI `--speaker`, repeatable) on `find_evidence`,
   `research_results` and `investigate` keeps passages attributed to one of up to 20
   exact names. A passage matches by its label, or by its ingested speaker tag when it
-  has no label. Matching is case-sensitive and accent-sensitive.
+  has no label. Matching is case-sensitive and accent-sensitive. Labels are stored
+  trimmed and in composed (NFC) form, and a filter value is tried that way too.
+  `analyze` still compares accounts by the ingested speaker tag and its
+  `speaker_mappings`; its compact output lists labels under `evidence_speaker_labels`.
 
 A label is a manual, unverified attribution, and anyone who can call the tool can
 replace it. The workspace records the actor and time of the latest label. Record the
