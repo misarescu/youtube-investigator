@@ -10,7 +10,7 @@ The implementation retained the public entry points and upgraded storage first, 
 
 ## Runtime boundaries
 
-The primary v1.0+ runtime is standalone Rust (`src/`, see [Standalone Rust runtime](#standalone-rust-runtime-v10v11)), maintaining full cross-implementation parity with the Python modules described below:
+The primary v1.0+ runtime is standalone Rust (`src/`, see [Standalone Rust runtime](#standalone-rust-runtime-v10v12)), maintaining full cross-implementation parity with the Python modules described below:
 
 - **Adapters** in youtube_investigator/cli.py, mcp_server.py and api.py handle arguments, transport and presentation. Each process owns an Investigator, provider and Store. Only CLI and MCP expose writes. No global mutable investigation state is shared between processes.
 - **Configuration** in config.py reads environment variables using Pydantic Settings. Paths and credentials belong to the operator. Tool callers cannot change endpoints, roots, models or credentials.
@@ -92,10 +92,53 @@ The supervised child hashes the bounded file and decodes the first audio stream 
 ## Trust, failures and limits
 
 - Only HTTPS requests to the fixed Google API origin are built. No redirects, user endpoints or environment proxies. Public requests use a key header. Caption requests use OAuth only, check video membership and bypass cache. The operator must supply appropriate authorization.
-- Public successful API responses use a database-backed 64-entry TTL cache. The request limiter uses a rolling minute, a provider cooldown on quota/rate failures and numeric or HTTP-date Retry-After, defaulting to 60 seconds. No automatic charged retries. Public responses are capped at 2 MiB. HTTP operations use 15-second timeouts. Built-in clients share public cache, rolling limits and cooldown by database. One-off and saved searches use the shared daily search budget. Other databases require separate quota planning.
-- File imports in imports.py pin a configured directory and open every component relative to a descriptor with symlink following disabled. Only regular files are accepted. FFmpeg receives a seekable descriptor with a fixed protocol and demuxer allowlist. It decodes one extra second to detect over-limit audio and rejects the whole job. Resource limits do not sandbox a native decoder. Isolate untrusted media processing and keep FFmpeg patched.
+- Public successful API responses use a database-backed 64-entry TTL cache. The request limiter uses a rolling minute, a provider cooldown on quota/rate failures and numeric or HTTP-date Retry-After, defaulting to 60 seconds and capped at one day. No automatic charged retries. Public responses are capped at 2 MiB. HTTP operations use 15-second timeouts. Built-in clients share public cache, rolling limits and cooldown by database. One-off and saved searches use the shared daily search budget. Other databases require separate quota planning.
+- File imports in imports.py pin a configured directory and open every component relative to a descriptor with symlink following disabled. Only regular files are accepted. FFmpeg receives a seekable descriptor with a fixed protocol and demuxer allowlist. It decodes one extra second to detect over-limit audio and rejects the whole job. The decoder runs with only `PATH` in its environment, and its output is counted and timed by the caller. Resource limits do not sandbox a native decoder. Isolate untrusted media processing and keep FFmpeg patched.
 - Logs omit credentials and transcript bodies. Disable HTTP access logs for sensitive queries. Logs, database permissions, backups and model artifacts remain the operator's responsibility. The MCP client has the authority of the local process within its configured boundaries. Do not mount private or unrelated files under IMPORT_ROOT.
 - Treat external text as potentially adversarial. Preserve source text as data. Verification, authenticity, permissions, consent and independent corroboration require separate decisions. No upstream or model-derived score implies factual accuracy.
+
+## Security review (v1.2)
+
+v1.2 is the result of a security review of both runtimes, the packaging and the release pipeline. Schema 12, source hashes, citations and all 45 tool schemas are unchanged. [SECURITY.md](SECURITY.md) states the trust model and how to report a problem.
+
+**Who is trusted.** The operator alone: the environment, the database path, `IMPORT_ROOT`, `AUDIO_ARCHIVE_ROOT`, provider credentials and remote actor definitions. Tool arguments, remote actors, web pages in a local browser, provider responses and all transcript, caption, comment, metadata and media content are hostile input.
+
+| Surface | Control |
+| --- | --- |
+| Local HTTP API (`api`) | Loopback bind. Serves only the `Host` names `127.0.0.1` and `localhost` (400 otherwise), which stops DNS rebinding. Refuses any request that carries `Origin`, or `Sec-Fetch-Site` other than `same-origin` or `none` (403), which stops a web page from spending provider quota or probing the index. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Cross-Origin-Resource-Policy: same-origin`. The Python wrapper no longer serves `/docs` or `/redoc`. |
+| Remote MCP (`remote`) | Checked in this order, before any body is read: one exact `Host` (421); no `Origin`, cross-site `Sec-Fetch-Site` or query string (403); one valid bearer key, compared in constant time (401); `POST` (405); a declared `Content-Length` (411) of at most 2 MiB (413); the actor's window of `4 × requests_per_minute + 60` requests a minute (429); at most `max(2, READER_POOL_SIZE / 2)` calls in flight per actor (429). |
+| HTTP servers | Rust: at most 256 connections, 30 seconds to send a request head and 30 seconds to send a body. Python remote server: at most 256 connections. |
+| Stdio MCP (Rust) | One message is limited to six times `MAX_TRANSCRIPT_BYTES` plus 1 MiB. An oversized or undecodable message gets a parse error and the server keeps running. |
+| Tool calls | In Rust a panic inside one call becomes an error result. In both runtimes only known, permitted tool names reach the audit log. Any other attempt is recorded as operation `refused` inside the actor's request window, so a caller cannot write chosen text into `diagnostics`. |
+| Evidence reads | Pooled reads stop after `READ_TIMEOUT` seconds (default 30, 10 for the remote server, range 1–3600) with an error that asks for a narrower query. This bounds deep offsets and broad scans. Read connections are `query_only` and never create a database file. |
+| Database files | On POSIX a new database is created with mode `0600`, and SQLite gives its journal and WAL files the same mode. An existing file keeps its mode. Backup verification snapshots live in a `0700` directory. Every connection sets `trusted_schema=OFF`. |
+| Parsers | Linear time on all input. The v1.1 Python parser could be held for minutes by an unclosed WebVTT voice tag, by many cues sharing a start time or by many distinct timestamps. |
+| Media decoding | FFmpeg is resolved to an absolute path, started with only `PATH`, read up to one byte past `MAX_MEDIA_SECONDS` of audio and stopped at `DECODE_TIMEOUT`. A file with frozen timestamps can no longer fill memory. |
+| File imports | Rust opens every path component with `O_NOFOLLOW` and `O_CLOEXEC`. On Windows the opened handle is checked for reparse points and its final path must lie under the root, so a link swapped in after the path checks is refused. |
+| Provider | `Retry-After` is capped at 86,400 seconds, so one response cannot close the shared provider for longer. The Python client asks for an uncompressed body and applies one 15-second deadline to the whole response, as the Rust client already did. |
+| Credentials | Rust holds keys and tokens in a type whose debug output is `Secret(***)`. Panic reports print a source location only. The Python remote server drops log records emitted by the MCP SDK, which quote request arguments. |
+| Release pipeline | Workflows default to read-only permissions. Every action and build tool is pinned to a commit or exact version. No workflow value is expanded inside a shell script. The version and tag are validated. Each asset gets a signed build provenance attestation. `.github/workflows/audit.yml` checks every locked crate and wheel against OSV weekly and on lock changes (`python scripts/audit.py`), and Dependabot proposes updates for actions, crates and base images. |
+
+**Findings fixed.** The review found no way to read outside the configured roots, to bypass a remote role or to inject SQL. It found and fixed:
+
+- A panic on video references such as `http:a`, which ended the Rust stdio server and made the remote server acknowledge the call without running it.
+- Cross-site request forgery and DNS rebinding against the unauthenticated local API. The Rust API also accepted the test host name `testserver`.
+- No connection, header-time or body limits on the Rust servers, and body reads before authentication.
+- Caller-chosen operation names in the Rust audit log.
+- Unbounded read time for broad or deep-offset queries.
+- The three Python parser slowdowns and the Python decoder memory growth described above.
+- World-readable new databases and backup snapshots under a permissive umask.
+- Bundled SQLite 3.46.0, now 3.55.0, which clears RUSTSEC-2026-0459.
+- Script injection paths and broad token permissions in the release workflow.
+
+**Accepted limits.**
+
+- `chrono` and `chrono-tz` are flagged unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0555) with no known vulnerability. They are listed as accepted in `scripts/audit.py` until replaced.
+- In rollback-journal mode one long read can delay writers for up to the 15-second busy timeout. The 10-second remote read limit stays below it. `REMOTE_WAL=true` removes the contention.
+- An authenticated actor can still add rows (findings, tasks, runs, result sets) at its granted request rate. Size `requests_per_minute` and disk for that and run `maintenance` cleanup.
+- Only `search` requests count against `DISCOVERY_DAILY_BUDGET`. Other provider calls are bounded by the per-minute limiter.
+- The local API has no authentication. Any local process can read the index through it. Do not run it on a machine shared with users who must not see the index.
+- The decoder limits are not a sandbox. Process untrusted media in an isolated environment and keep FFmpeg patched.
 
 ## Dependency review
 
@@ -114,14 +157,14 @@ Checked upstream documentation, package metadata and releases on 2026-12-16. Ver
 
 Subtitle alternatives reviewed were [pysubs2](https://pysubs2.readthedocs.io/) 1.9.1, [webvtt-py](https://webvtt-py.readthedocs.io/) 0.9.0 and [srt](https://github.com/cdown/srt) 3.5.3, all MIT. The first two had 2026 releases, the last a 2023 release. Tolerant parsing and formatting transformations complicate evidence preservation. The narrow parser enforces per-block failures and keeps original cue markup. It is not a full subtitle rendering engine.
 
-## Standalone Rust runtime (v1.0–v1.1)
+## Standalone Rust runtime (v1.0–v1.2)
 
 In v1.0+, the primary production runtime is a compiled standalone Rust codebase ([Cargo.toml](Cargo.toml), locked by [Cargo.lock](Cargo.lock), edition 2024, `rust-version = "1.89"` verified by CI's `rust-msrv` job) producing two self-contained stripped binaries:
 
 - **`yt-investigator`** (`src/bin/yt_investigator.rs`): CLI (including `mcp` stdio), `remote` multi-core `axum` Streamable HTTP MCP server (`src/remote.rs`), and `api` read-only local HTTP server (`src/api.rs`).
 - **`yt-investigator-mcp`** (`src/bin/yt_investigator_mcp.rs`): stdio MCP `2025-11-25` JSON-RPC 2.0 server (`src/mcp.rs`) embedding the exact 45-tool schemas exported from Python FastMCP via `scripts/contracts.py --rust-schemas` (`src/mcp_schemas.json`; `contracts/v3.json` holds the golden call replay sequence).
 
-The Rust runtime uses bundled SQLite/FTS5 (`rusqlite 0.32` with `bundled`, `functions`, `backup`, `vtab`), native Rust SQLite `matches_query` UDFs with `unicode61` fast-path bypass (`src/search.rs`), confined file imports via POSIX `openat`/`O_NOFOLLOW` and Windows symlink/reparse-point and reserved-device-name checks (`src/imports.rs`), persistent mutex-serialized WAL `synchronous=NORMAL` audit writes (`src/operations.rs`), O(N) `yt_transcript` parsing (`src/parsers.rs`), cached semantic model loading with bounded FTS5 range scans (`src/semantic.rs`), and exact bit-for-bit v0.1–v0.13 SHA-256 hashing (`src/evidence.rs`) plus transactional schema 0–12 migrations (`src/db/migrate.rs`). The Python package (`youtube_investigator/`) and v0.1 entry points (`core.py`, `cli.py`, `server.py`) remain intact for compatibility, test/benchmark harnesses, and optional local Whisper media inference (`locks/media.txt`).
+The Rust runtime uses bundled SQLite/FTS5 (`rusqlite 0.44` with `bundled`, `functions`, `backup`, `hooks`, `vtab`; SQLite 3.55.0), native Rust SQLite `matches_query` UDFs with `unicode61` fast-path bypass (`src/search.rs`), confined file imports via POSIX `openat`/`O_NOFOLLOW` and Windows symlink/reparse-point and reserved-device-name checks (`src/imports.rs`), persistent mutex-serialized WAL `synchronous=NORMAL` audit writes (`src/operations.rs`), O(N) `yt_transcript` parsing (`src/parsers.rs`), cached semantic model loading with bounded FTS5 range scans (`src/semantic.rs`), and exact bit-for-bit v0.1–v0.13 SHA-256 hashing (`src/evidence.rs`) plus transactional schema 0–12 migrations (`src/db/migrate.rs`). The Python package (`youtube_investigator/`) and v0.1 entry points (`core.py`, `cli.py`, `server.py`) remain intact for compatibility, test/benchmark harnesses, and optional local Whisper media inference (`locks/media.txt`).
 
 v1.1 fixes v1.0 retest findings while keeping schema 12, source hashes, and citations unchanged:
 
@@ -129,28 +172,29 @@ v1.1 fixes v1.0 retest findings while keeping schema 12, source hashes, and cita
 - **Validation & ergonomics**: `serde_path_to_error` names failing JSON field paths (`src/error.rs`); numeric bounds, allowed choices, hex IDs, and `EVIDENCE_ID_ERROR` report descriptive errors; `start_investigation` accepts `{"request": {...}}`; `list_sources(view="summary")` (CLI `sources --view summary`) returns a slim 7-field inventory; `MCP_TEXT_CONTENT` defaults to `compact` (`pretty` keeps v0.13 per-item blocks); all CLI subcommands include `--help` descriptions.
 - **Export & audit parity**: all 7 export formats match v0.13 byte for byte, `audit_citations` preserves top-level and first-seen `counts` key order, and `examples/stdio_load.rs` measures sustained multi-client `stdio` throughput.
 
-### Rust crate dependency review (v1.0–v1.1)
+### Rust crate dependency review (v1.0–v1.2)
 
 Checked crate releases and licenses via [Cargo.lock](Cargo.lock) (`edition 2024`, MSRV `1.89`):
 
 | Crate | Version and license | Role |
 | --- | --- | --- |
-| `rusqlite` / `libsqlite3-sys` | 0.32.1 / 0.30.1, MIT (SQLite public domain) | Bundled SQLite/FTS5, custom UDFs, online backup API |
+| `rusqlite` / `libsqlite3-sys` | 0.44.0 / 0.41.0, MIT (SQLite 3.55.0, public domain) | Bundled SQLite/FTS5, custom UDFs, online backup API, progress handler for the read time limit |
 | `axum` / `tokio` | 0.8.9 / 1.54.2, MIT | Multi-core Streamable HTTP MCP (`remote`) and local read-only REST API (`api`) |
+| `hyper` / `hyper-util` | 1.13.1 / 0.1.22, MIT | Already required by `axum`. Used directly since v1.2 to serve with a connection cap and a request-head timeout (`src/http.rs`) |
 | `reqwest` / `rustls` | 0.12.28 / 0.23.49, MIT OR Apache-2.0 | HTTPS-only YouTube Data API v3 client (no OpenSSL dependency) |
 | `serde` / `serde_json` | 1.0.230 / 1.0.157, MIT OR Apache-2.0 | Strict boundary validation and key-order-preserving JSON |
 | `serde_path_to_error` | 0.1.20, MIT OR Apache-2.0 | Field-path reporting for JSON validation errors |
 | `clap` | 4.6.10, MIT OR Apache-2.0 | CLI argument parsing |
-| `chrono` / `chrono-tz` | 0.4.46 / 0.10.4, MIT OR Apache-2.0 | UTC timestamps and `America/Los_Angeles` quota day boundaries |
+| `chrono` / `chrono-tz` | 0.4.46 / 0.10.4, MIT OR Apache-2.0 | UTC timestamps and `America/Los_Angeles` quota day boundaries. Flagged unmaintained in December 2026 with no known vulnerability; see [Security review](#security-review-v12) |
 | `regex` / `unicode-normalization` | 1.13.2 / 0.1.26, MIT OR Apache-2.0 | Subtitle/transcript parsers, analysis cues, NFC/NFD normalization |
 | `sha2` / `hex` / `subtle` | 0.10.9 / 0.4.3 / 2.6.1, MIT OR Apache-2.0 / BSD-3-Clause | Immutable v0.1–v0.13 source SHA-256 digests and constant-time bearer comparison |
 | `libc` / `csv` / `httpdate` / `url` / `uuid` / `thiserror` | Locked in `Cargo.lock`, MIT OR Apache-2.0 | POSIX `openat`/`O_NOFOLLOW`, CSV export, `Retry-After`, URL parsing, job/run IDs |
 
 ## Release and rollback
 
-**Build inputs.** Development targets CPython 3.11 through 3.15 and Rust 1.89+. The multi-stage [Dockerfile](Dockerfile) uses a digest-pinned `rust:1-slim-trixie` builder; the default core image (`WITH_MEDIA=0`, `youtube-investigator:v1-0`) uses `debian:trixie-slim` with zero Python runtime and pins `ca-certificates`, `libc-bin`, and `libc6`, while the optional media image (`WITH_MEDIA=1`, `youtube-investigator:v1-1`) uses `python:3.12-slim-trixie` with pinned glibc, OpenSSL, FFmpeg, `libgomp1`, and `locks/build.txt` + `locks/media.txt`. Standalone Python environments use `locks/core.txt` and `locks/media.txt`. Linux arm64 and amd64 wheel hashes live under [locks](locks/). Build isolation is disabled only after installing the locked build backend. Debian transitive dependencies still resolve from the configured archive. Rebuilds can differ as the archive changes or fail when a pin is retired. Preserve tested image digests for exact rollback. In CI, `.github/workflows/release.yml` publishes releases only on tags; manual `workflow_dispatch` runs without a `tag` input build and upload artifacts as a dry run without creating a release.
+**Build inputs.** Development targets CPython 3.11 through 3.15 and Rust 1.89+. The multi-stage [Dockerfile](Dockerfile) uses a digest-pinned `rust:1-slim-trixie` builder; the default core image (`WITH_MEDIA=0`, `youtube-investigator:v1-0`) uses `debian:trixie-slim` with zero Python runtime and pins `ca-certificates`, `libc-bin`, and `libc6`, while the optional media image (`WITH_MEDIA=1`, `youtube-investigator:v1-1`) uses `python:3.12-slim-trixie` with pinned glibc, OpenSSL, FFmpeg, `libgomp1`, and `locks/build.txt` + `locks/media.txt`. Standalone Python environments use `locks/core.txt` and `locks/media.txt`. Linux arm64 and amd64 wheel hashes live under [locks](locks/). Build isolation is disabled only after installing the locked build backend. Debian transitive dependencies still resolve from the configured archive. Rebuilds can differ as the archive changes or fail when a pin is retired. Preserve tested image digests for exact rollback. In CI, `.github/workflows/release.yml` publishes releases only on tags; manual `workflow_dispatch` runs without a `tag` input build and upload artifacts as a dry run without creating a release. Since v1.2 the publish job attests the build provenance of every asset before it creates the release.
 
-**Dependency updates.** Review upstream release activity, supported interpreters, license files and security advisories. Update the base digest, package ranges and Debian pins deliberately. Regenerate the locks with `python scripts/lock.py` from the repository root using Docker and Python 3.11+. The script resolves wheels with the pinned image's pip and rejects differing architecture version sets. Inspect the diff, compare wheel SHA-256 values with PyPI and run the complete matrix and both image tests. Use `docker run --rm --network none youtube-investigator:v1-1 python -m pip inspect` for installed Python metadata in the media profile (the `v1-0` core image contains no Python interpreter) and review bundled licenses when metadata is missing. Review Debian copyright files, FFmpeg build flags, source distribution obligations and the model license before redistributing. Apache-2.0 applies to this project's own code. Setuptools 84.2.1 (MIT) supports the SPDX package metadata. The CI checkout and Python setup actions are MIT licensed and pinned by commit.
+**Dependency updates.** Review upstream release activity, supported interpreters, license files and security advisories. Run `python scripts/audit.py` to check every locked crate and wheel against OSV; it sends package names and versions only, and CI runs it weekly and on lock changes. Update the base digest, package ranges and Debian pins deliberately. Regenerate the locks with `python scripts/lock.py` from the repository root using Docker and Python 3.11+. The script resolves wheels with the pinned image's pip and rejects differing architecture version sets. Inspect the diff, compare wheel SHA-256 values with PyPI and run the complete matrix and both image tests. Use `docker run --rm --network none youtube-investigator:v1-1 python -m pip inspect` for installed Python metadata in the media profile (the `v1-0` core image contains no Python interpreter) and review bundled licenses when metadata is missing. Review Debian copyright files, FFmpeg build flags, source distribution obligations and the model license before redistributing. Apache-2.0 applies to this project's own code. Setuptools 84.2.1 (MIT) supports the SPDX package metadata. The CI checkout and Python setup actions are MIT licensed and pinned by commit.
 
 **SDK decision, 2026-12-16.** An isolated [MCP 2.3.0 migration trial](https://py.sdk.modelcontextprotocol.io/migration/) failed before initialization because the FastMCP import was removed. Substituting MCPServer allowed initialization and legacy tool discovery. The unchanged schema test then failed on outputSchema. Updating Python client access to input_schema, output_schema, structured_content and is_error in the temporary copy passed the real stdio workflow, including aliases and structured list results. Keep 1.30.0 in the deployment locks and the supported 1.x range in the package for this release. Move server, example clients and in-memory test helpers together in a separate migration with wire-schema comparisons.
 
@@ -319,3 +363,15 @@ On macOS arm64 (release binaries `yt-investigator` / `yt-investigator-mcp` `1.1.
 - `sh scripts/check.sh` passed **325 pytest cases** (with 2 expected skips in the sandbox: loopback TCP HTTP parity and opt-in `RAW_PANEL_DUMPS`), 3 compatibility unittests, Ruff check/format, `examples/offline_mcp.py`, and `examples/caption_smoke.py --fixture`. (In PR #16's host verification, pytest passed 327 cases including real `RAW_PANEL_DUMPS`, and CI verified `cargo test --offline --locked` on Rust stable and MSRV `1.89.0`, Python `3.11`–`3.15`, and both container images.)
 - Verified byte-for-byte Rust/Python parity across all 7 export formats, `audit_citations` key ordering, `list_sources(view="summary")`, `MCP_TEXT_CONTENT` (`compact`/`pretty`/`omit`), `start_investigation` `{"request": {...}}` envelope, Romanian default accent sensitivity, field-path/range validation errors (`EVIDENCE_ID_ERROR`), and `tests/fixtures/raw_panel/` synthetic fixtures.
 - **Explicitly unverified in this run**: live YouTube Data API / `@handle` calls, live OAuth caption downloads, and fresh local Whisper inference on speech audio.
+
+### v1.2 verification on 2026-12-17
+
+On macOS arm64 (release binaries `yt-investigator` / `yt-investigator-mcp` `1.2.0`, Rust `1.100.1`, Python `3.12.16`, SQLite `3.55.0` bundled in Rust and `3.54.1` in Python):
+
+- `cargo test --offline --locked` passed **29 tests** (7 unit, 10 in `tests/rust_integration.rs`, 12 in the new `tests/security.rs`) and `cargo build --release --offline --locked --bins` succeeded.
+- `sh scripts/check.sh` passed **346 pytest cases** (1 expected skip: opt-in `RAW_PANEL_DUMPS`), including 20 new cases in `tests/test_security.py` and the Rust/Python parity cases against the release binaries, plus 3 compatibility unittests, Ruff check/format, `examples/offline_mcp.py`, and `examples/caption_smoke.py --fixture`.
+- `sh scripts/images.sh` built both images and passed their checks with container networking disabled (UID 10001, discovery, ingestion, pooled `languages` read, `maintenance` backup verification, search).
+- `python scripts/audit.py` checked 260 locked crates and wheels against OSV: no open advisory, two accepted maintenance notices (`chrono`, `chrono-tz`).
+- Probes of the release binaries over loopback confirmed the statuses in the [security review](#security-review-v12): the API answered 200 to a plain request, 403 to `Origin` and to `Sec-Fetch-Site: cross-site`, 400 to a foreign `Host` and 422 to `video=http:a`; the remote endpoint answered 401 without a key, 403 to a cross-site request and recorded a forbidden tool as `refused`; the new database file had mode `0600`.
+- The Windows import code was type-checked for `x86_64-pc-windows-msvc`; CI builds and tests it on `windows-latest`.
+- **Explicitly unverified in this run**: live YouTube Data API and OAuth caption calls, local Whisper inference on speech audio, a real TLS proxy in front of the remote service, and the Windows link-swap refusal under an actual race.

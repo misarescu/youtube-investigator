@@ -31,6 +31,7 @@ behavioral tests.
 
 - `Provenance`, `Source` and `Evidence` include an optional `languages` list for mixed-language sources (`null` when unset). All v2 and legacy v0.1 SHA-256 source IDs remain byte-identical.
 - **v1.1 additive updates** (keeping `contract_version = 3` and all `v1`–`v3` replays compatible): `list_sources` adds `view: "full" | "summary"` (`SourceSummary` 7-field output), `start_investigation` also accepts the `{"request": {...}}` envelope, and `MCP_TEXT_CONTENT` defaults to `compact` (`pretty` preserves the v0.13 per-item text block layout).
+- **v1.2** changes no tool schema, output shape or stored hash. A read that exceeds `READ_TIMEOUT` now fails with a validation error instead of running on, and the Rust runtime enforces the advertised 256-character limit on `monitor` `topic` and `entity`.
 
 ## Replay version 2 (archived v0.11)
 
