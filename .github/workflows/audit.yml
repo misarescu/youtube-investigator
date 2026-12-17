@@ -6,14 +6,14 @@ on:
     paths:
       - Cargo.lock
       - locks/**
-      - scripts/audit.py
+      - scripts/audit.sh
       - .github/workflows/audit.yml
   push:
     branches: [main]
     paths:
       - Cargo.lock
       - locks/**
-      - scripts/audit.py
+      - scripts/audit.sh
       - .github/workflows/audit.yml
   workflow_dispatch:
 permissions:
@@ -28,5 +28,5 @@ jobs:
         with:
           persist-credentials: false
       # Sends locked package names and versions to api.osv.dev, nothing else.
-      - name: Check locked crates and wheels against OSV
-        run: python3 scripts/audit.py
+      - name: Check locked crates and optional inference dependencies against OSV
+        run: sh scripts/audit.sh

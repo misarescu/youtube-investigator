@@ -4,7 +4,7 @@ The operator can provide a small dictionary of aligned word and phrase vectors. 
 
 ## Reproduce a cross-language search
 
-Run from the repository root with the virtual environment active. This synthetic two-dimensional example places English and Romanian terms on the same axis. It demonstrates ranking only.
+Run from the repository root with the Rust CLI on PATH. This synthetic two-dimensional example places English and Romanian terms on the same axis. It demonstrates ranking only.
 
 ```sh
 demo=$(mktemp -d)
@@ -22,19 +22,15 @@ cat > "$SEMANTIC_MODEL" <<'JSON'
   "translations": {"revenue": {"ro": "venituri"}}
 }
 JSON
-python - <<'PY'
-from youtube_investigator.storage import Store
-from youtube_investigator.semantic import SemanticRequest, semantic_search
-store = Store()
-store.ingest("abcdefghijk", [
-    {"start": 2, "end": 4, "text": "Venituri fiscale", "language": "ro"},
-    {"start": 7, "end": 8, "text": "Revenue profits", "language": "en"}
-], "Fictional example")
-for options in ({"mode": "semantic"}, {"translate_to": "ro", "rerank": True}):
-    result = semantic_search(store, SemanticRequest(query="revenue", **options))
-    for item in result["items"]:
-        print(item["evidence"]["text"], item["cosine"], item["rrf"])
-PY
+export IMPORT_ROOT="$demo" YOUTUBE_PROVIDER=fixture
+cat > "$demo/cues.json" <<'JSON'
+[
+  {"start": 2, "end": 4, "text": "Venituri fiscale", "language": "ro"},
+  {"start": 7, "end": 8, "text": "Revenue profits", "language": "en"}
+]
+JSON
+yt-investigator ingest abcdefghijk cues.json --origin 'Fictional example'
+yt-investigator semantic-search '{"query":"revenue","mode":"semantic"}'
 yt-investigator semantic-search '{"query":"revenue","translate_to":"ro","rerank":true}'
 ```
 
@@ -44,38 +40,16 @@ The CLI prints the full second result. For MCP, call `semantic_search` with the 
 
 ## Provision a small multilingual model
 
-Because `semantic_search` loads a bounded local UTF-8 JSON vector file (up to 16 MiB and 50,000 entries) with zero runtime ML dependencies, build `SEMANTIC_MODEL` once offline using [scripts/build_semantic_model.py](../scripts/build_semantic_model.py).
-
-**Option 1 (recommended lightweight, no PyTorch): Facebook MUSE aligned word vectors (CC-BY-SA 3.0).** Download the aligned language files you need (for example English and Romanian) outside the repository and convert the top entries into a single `SEMANTIC_MODEL` JSON file:
+To convert aligned local word vectors, supply one or more UTF-8 `.vec` files to the Rust example. Each row has a word followed by coordinates separated by whitespace. A leading row count and dimension are optional. The converter splits the word budget across files. Choose licensed inputs that share one coordinate space.
 
 ```sh
-mkdir -p /tmp/muse
-curl -fsSL https://dl.fbaipublicfiles.com/arrival/vectors/wiki.multi.en.vec -o /tmp/muse/wiki.multi.en.vec
-curl -fsSL https://dl.fbaipublicfiles.com/arrival/vectors/wiki.multi.ro.vec -o /tmp/muse/wiki.multi.ro.vec
-python scripts/build_semantic_model.py \
-  --output /tmp/muse/en-ro.json \
-  --name "MUSE aligned EN+RO" \
-  --revision "2018-01" \
-  --vec /tmp/muse/wiki.multi.en.vec /tmp/muse/wiki.multi.ro.vec \
-  --max-words 4000
-export SEMANTIC_MODEL=/tmp/muse/en-ro.json
+cargo run --locked --offline --example build_semantic_model -- \
+  --output /tmp/en-ro.json --name "Aligned EN+RO" --revision "1" \
+  --vec /path/to/english.vec /path/to/romanian.vec --max-words 4000
+export SEMANTIC_MODEL=/tmp/en-ro.json
 ```
 
-**Option 2 (custom corpus vocabulary with a small multilingual encoder):** Install `sentence-transformers` in a separate build environment and encode your indexed vocabulary using **`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`** (Apache-2.0, ~118M parameters, 384 dimensions, 50+ languages including English and Romanian) or **`intfloat/multilingual-e5-small`** (MIT, ~118M parameters, 384 dimensions, 100 languages):
-
-```sh
-python -m pip install sentence-transformers
-python scripts/build_semantic_model.py \
-  --output /tmp/corpus-vectors.json \
-  --name "paraphrase-multilingual-MiniLM-L12-v2" \
-  --revision "1" \
-  --sentence-transformer sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
-  --db "$EVIDENCE_DB" \
-  --max-words 4000
-export SEMANTIC_MODEL=/tmp/corpus-vectors.json
-```
-
-Keep downloaded model files outside the repository and review each model's license terms before redistribution.
+For a custom encoder, generate the vectors separately with your local model tooling and write the JSON format above. The converter does not read your evidence database or download models.
 
 ## Model format and limits
 
@@ -92,4 +66,4 @@ Set `SEMANTIC_MODEL` in the serving process to a trusted local UTF-8 JSON file o
 3. Use `mode="semantic"` for cosine alone. The default `hybrid` also ranks pool members using SQLite FTS5 any-word BM25 with index-wide statistics. Each available one-based rank contributes `1 / (60 + rank)` to reciprocal rank fusion (`rrf`). A lexical match can qualify by itself. Equal scores retain passage order.
 4. With `rerank=true`, sort hits first by the fraction of distinct query words present, taking the better coverage across original and translated queries. The previous score breaks ties. This favors literal wording and can demote good cross-language matches. No ranking score measures truth or transcription confidence.
 
-Run `python -m pytest -q tests/test_semantic.py` for the offline fixtures.
+Run `cargo test --locked --offline --test rust_integration semantic` for the offline fixtures.

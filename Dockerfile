@@ -3,7 +3,6 @@ ARG WITH_MEDIA=0
 FROM rust:1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock README.md LICENSE ./
-COPY youtube_investigator/providers/fixture.json ./youtube_investigator/providers/fixture.json
 COPY src ./src
 RUN cargo build --release --locked --bins
 
@@ -23,13 +22,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
         openssl-provider-legacy=3.5.10-1~deb13u1 \
         ffmpeg=7:7.1.6-0+deb13u1 libgomp1=14.2.0-19 \
     && rm -rf /var/lib/apt/lists/*
-COPY locks/ ./locks/
-RUN python -m pip install --no-cache-dir --require-hashes --only-binary=:all: \
-        -r locks/build.txt -r locks/media.txt
-COPY pyproject.toml README.md LICENSE ./
-COPY youtube_investigator ./youtube_investigator
-RUN python -m pip install --no-index --no-build-isolation --no-deps . \
-    && python -m pip check
+COPY locks/media.txt ./locks/media.txt
+RUN python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r locks/media.txt \
+    && python3 -m pip check
 
 FROM runtime-${WITH_MEDIA} AS final
 ENV EVIDENCE_DB=/data/evidence.sqlite3 IMPORT_ROOT=/imports

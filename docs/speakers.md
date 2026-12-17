@@ -9,31 +9,16 @@ services. A client may retain requests and responses independently of source exp
 
 ## Try a fictional example
 
-Run from the repository root with the development environment active.
+Run from the repository root with the Rust CLI and `jq` on PATH.
 
 ```sh
-python - <<'PY'
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
-from youtube_investigator.config import Settings
-from youtube_investigator.ingestion import Investigator
-from youtube_investigator.speakers import SpeakerRequest, speaker_turns
-
-with TemporaryDirectory() as directory:
-    app = Investigator(Settings(youtube_provider="fixture", evidence_db=Path(directory) / "demo.db"))
-    source = app.ingest("abcdefghijk", "Synthetic fixture", track_id="demo-en")
-    request = SpeakerRequest(
-        source_id=source.source_id, model="Fictional diarizer", model_revision="1",
-        turns=[
-            {"start": 12, "end": 16, "label": "SPEAKER_00"},
-            {"start": 16, "end": 24, "label": "SPEAKER_01"},
-        ],
-        attributions=[{"label": "SPEAKER_00", "name": "Fictional chair",
-                       "basis": "Synthetic attendance record and manual review"}],
-    )
-    print(speaker_turns(app.store, request))
-PY
+export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$(mktemp -d)/demo.db"
+yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic fixture' |
+  jq -c '{source_id, model:"Fictional diarizer", model_revision:"1",
+          turns:[{start:12,end:16,label:"SPEAKER_00"},{start:16,end:24,label:"SPEAKER_01"}],
+          attributions:[{label:"SPEAKER_00",name:"Fictional chair",
+                         basis:"Synthetic attendance record and manual review"}]}' |
+  yt-investigator speaker-turns -
 ```
 
 Both turns intersect the first cue at 12–18 seconds. The second also intersects

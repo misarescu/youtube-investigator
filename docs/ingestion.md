@@ -14,14 +14,14 @@ yt-investigator ingest abcdefghijk example.json \
 
 - **JSON**: an array of segments or `{"chapters": [...], "segments": [...]}`. Each segment supports optional `speaker`, `language`, and `confidence` (0–1). Chapters require up to 100 entries with strictly increasing nonnegative `start` and nonblank `title` (≤256 chars), stored separately from speech and excluded from transcript search.
 - **SRT / WebVTT**: SRT uses `HH:MM:SS,mmm`; WebVTT uses a `WEBVTT` header, a blank line, and `MM:SS.mmm` or `HH:MM:SS.mmm`. Cue IDs, VTT settings, `NOTE`/`STYLE`/`REGION` blocks, multiline text, and leading `<v Speaker>` tags are supported. Original markup stays intact.
-- **YouTube "Show transcript" TXT**: `.txt` automatically detects YouTube panel copy-pastes — standalone timestamp lines (`0:00\nText`), inline lines (`0:00 Text`), standalone spoken-label lines (`0:10\n10 seconds\nText`), and raw browser clipboard dumps with UI headers (`Transcript`, `Search transcript`, plus Romanian, French, German, and Spanish variants), glued cues (`0:033 secondsText`, `1:091 minute, 9 secondsText`), singular spoken labels (`1 second`, `1 minute`, `1 hour`, and localized equivalents) preserving leading `s`/`S` cue text (e.g. `3:013 minutes, 1 secondson image` keeps `son image`), and `"Chapter N: Title"` headings (EN/RO/FR/DE/ES variants, parsed into `chapters`). Each cue ends at the next strictly greater start; the final cue ends at `--duration` if supplied or `last_start + 1s` otherwise. Optional `[lang:xx]` prefixes set per-segment language tags while preserving original text. Unrecognized timestamped text fails visibly instead of collapsing into one segment. See [raw panel parity fixtures](../tests/fixtures/raw_panel/README.md) for synthetic cases and opt-in `RAW_PANEL_DUMPS` checks.
+- **YouTube "Show transcript" TXT**: `.txt` automatically detects YouTube panel copy-pastes — standalone timestamp lines (`0:00\nText`), inline lines (`0:00 Text`), standalone spoken-label lines (`0:10\n10 seconds\nText`), and raw browser clipboard dumps with UI headers (`Transcript`, `Search transcript`, plus Romanian, French, German, and Spanish variants), glued cues (`0:033 secondsText`, `1:091 minute, 9 secondsText`), singular spoken labels (`1 second`, `1 minute`, `1 hour`, and localized equivalents) preserving leading `s`/`S` cue text (e.g. `3:013 minutes, 1 secondson image` keeps `son image`), and `"Chapter N: Title"` headings (EN/RO/FR/DE/ES variants, parsed into `chapters`). Each cue ends at the next strictly greater start; the final cue ends at `--duration` if supplied or `last_start + 1s` otherwise. Optional `[lang:xx]` prefixes set per-segment language tags while preserving original text. Unrecognized timestamped text fails visibly instead of collapsing into one segment. See [raw panel fixtures](../tests/fixtures/raw_panel/README.md) for synthetic cases.
 - **Plain untimed TXT**: requires `--duration SECONDS` and produces a single `[0, duration)` segment with no word-level timing.
 
 ### Metadata, mixed languages and expiry
 
 - Supply `--channel`, `--title`, and `--published-at` (or the matching MCP parameters) on local imports to store metadata with **no automatic expiry**.
 - Set `enrich=true` (`--enrich`) to fetch `channel`, `title`, and `published_at` from the configured provider. By default, enriched local imports carry a 25-day refresh reminder and 30-day expiry; pass `no_expiry=true` (`--no-expiry`) on local imports to opt out (live `youtube_captions` always enforce the 30-day API deadline).
-- For mixed-language recordings (for example French and Polish), pass `languages=["fr", "pl"]` (CLI `--languages fr,pl`) so searches filtered by either `language="fr"` or `language="pl"` match the source. For already-indexed sources (e.g. imported before v0.12 with `language="fr-pl"`), call `set_source_languages` (MCP) or `yt-investigator set-languages SOURCE_ID fr pl` to attach multi-language tags without changing `source_id` or citations.
+- For mixed-language recordings (for example French and Polish), pass `languages=["fr", "pl"]` (CLI `--languages fr,pl`) so searches filtered by either `language="fr"` or `language="pl"` match the source. For already-indexed sources, call `set_source_languages` (MCP) or `yt-investigator set-languages SOURCE_ID fr pl` to attach multi-language tags without changing `source_id` or citations.
 
 ### Bulk local intake
 
@@ -43,24 +43,27 @@ Each file is imported atomically; per-item successes, duplicates, and errors are
 
 ## Local transcription (Faster-Whisper)
 
-Synchronous local media transcription and the `worker` supervisor run through the **Python `media` runtime** (`python cli.py` or `.venv/bin/yt-investigator` after `pip install -e '.[media]'`). The standalone Rust `yt-investigator` binary handles job queueing and management (`submit-job`, `acquire-audio`, `jobs`, `job-status`, `cancel-job`, `retry-job`) and rejects synchronous media `ingest`. Install FFmpeg with the seekable `fd` protocol (`ffmpeg -protocols`), install the optional `media` extra, and explicitly provision a trusted local CTranslate2 model with its `tokenizer.json` (`WHISPER_MODEL` defaults to `tiny`; set it to the local directory for offline runs). Only the model download step uses the network.
+The Rust worker handles authorization, decoding, job limits, validation and storage. For inference only, it starts an isolated Python binding to Faster-Whisper. No inference packages are needed for transcript imports, caption tracks, search or MCP. Use Linux or macOS with FFmpeg supporting the seekable `fd` protocol and a trusted local CTranslate2 model directory containing `model.bin` and `tokenizer.json`. The worker never downloads models. Provision the directory separately and mount it read-only.
 
 ```sh
-python -m pip install -e '.[media]'
-python -c 'from faster_whisper.utils import download_model; download_model("tiny", output_dir="models/tiny")'
+python3.12 -m venv .venv
+.venv/bin/python3 -m pip install 'faster-whisper==1.2.1'
+export PATH="$PWD/.venv/bin:$PATH"
 export WHISPER_MODEL="$PWD/models/tiny" IMPORT_ROOT="$PWD/imports"
-python cli.py ingest VIDEO_ID recording.mp4 --origin 'Authorized original recording' --language en
+ffmpeg -hide_banner -protocols | grep -w fd
 ```
+
+Use a fresh virtual environment containing only inference dependencies. The worker resolves `python3` and `ffmpeg` using absolute directories on the operator's `PATH`. Keep writable import roots off that path. The optional [Docker image](deployment.md#docker) supplies both tools.
 
 Accepted extensions: WAV, MP3, FLAC, OGG, AAC, MP4, M4A, MOV, WebM, MKV. FFmpeg reads only the first audio stream via an open file descriptor. Inference runs locally on CPU (`int8`), never uploads media, and produces model-estimated timestamps. Omit `--language` for automatic detection or use a multilingual model for non-English audio.
 
 ## Background transcription queue
 
-Use Linux or macOS with shared `IMPORT_ROOT`, `EVIDENCE_DB`, and pre-provisioned `WHISPER_MODEL`. Queue and inspect jobs with `yt-investigator` (Rust or Python), and run the Python `worker` supervisor in a separate terminal (`python cli.py worker`, or `--once` for a single job):
+Set the same `IMPORT_ROOT`, `EVIDENCE_DB` and `WHISPER_MODEL` for submission and execution. Start `yt-investigator worker` separately to watch the queue, or use `--once` to process at most one waiting job. The worker reports how many attempts it started. Read the job status to check success.
 
 ```sh
 yt-investigator submit-job VIDEO_ID recording.mp4 --origin 'Authorized original recording' --language en
-python cli.py worker --once
+yt-investigator worker --once
 yt-investigator jobs --state completed --limit 10
 yt-investigator job-status JOB_ID
 ```
@@ -102,7 +105,7 @@ The worker verifies the exact video ID, file SHA-256, `authorized: true`, `align
 ```sh
 export AUDIO_ARCHIVE_ROOT=/mnt/owner-archive WHISPER_MODEL="$PWD/models/tiny" EVIDENCE_DB="$PWD/archive.sqlite3"
 yt-investigator acquire-audio VIDEO_ID --confirm --language en
-python cli.py worker --once
+yt-investigator worker --once
 ```
 
-For an offline redacted end-to-end check, run `python examples/audio_smoke.py --confirm` with `AUDIO_ARCHIVE_ROOT`, `WHISPER_MODEL`, `SMOKE_VIDEO_ID`, and `SMOKE_TERM` set in the environment.
+For an offline check, use a temporary workspace and a synthetic recording with an authorized archive entry. Confirm that `job-status` returns a completed source, then use `yt-investigator search TERM` and `yt-investigator evidence SOURCE_ID:1` to check the original text, model revision, archive digest and timestamps. Keep all media and output private.

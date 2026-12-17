@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::evidence::{source_url, validate_language, video_id};
 use crate::operations::count;
 
-const FIXTURE_JSON: &str = include_str!("../youtube_investigator/providers/fixture.json");
+const FIXTURE_JSON: &str = include_str!("fixture.json");
 const BASE_URL: &str = "https://www.googleapis.com/youtube/v3/";
 const INVALID: &str = "YouTube returned malformed data";
 pub const SEARCH_COST: i64 = 1;

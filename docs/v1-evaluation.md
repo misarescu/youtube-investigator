@@ -1,5 +1,7 @@
 # v1.0 Systems-Language Evaluation & Standalone Rust Implementation
 
+> Historical evaluation. The commands and support decisions below describe the v1.0 migration. Use the [current benchmarks](benchmark.md) and [deployment guide](deployment.md) for this checkout.
+
 This document records the offline v0.13 baseline profiling for [GitHub milestone #8](https://github.com/misarescu/youtube-investigator/milestone/8) and [issue #12](https://github.com/misarescu/youtube-investigator/issues/12), compares Python/SQLite optimizations against native extensions and a compiled runtime, records the operator-approved decision to deliver **v1.0 as a standalone compiled Rust runtime**, and reports full before/after measurements across 100k, 1M, and 10M synthetic passages.
 
 > **Synthetic data notice.** All corpora, transcripts, embeddings, and audio tones in this evaluation are **synthetic**, generated offline with `YOUTUBE_PROVIDER=fixture`, zero network access, and zero live credentials. Never cite synthetic benchmark records.

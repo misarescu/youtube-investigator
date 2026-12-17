@@ -7,15 +7,14 @@ report private because it contains complete original passages.
 
 ## Try the fictional fixture
 
-Run from the repository root with the development environment active.
+Run from the repository root with the Rust CLI and `jq` on PATH.
 
 ```sh
 export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$(mktemp -d)/demo.sqlite3"
 yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Fictional demo' --enrich
 yt-investigator research-results '{"query":"revenue","save":true}' |
-  python -c 'import json,sys; print(json.dumps({"set_id":json.load(sys.stdin)["set_id"],"entities":[{"name":"Revenue","kind":"other"}]}))' |
+  jq -c '{set_id, entities:[{name:"Revenue",kind:"other"}]}' |
   yt-investigator analyze -
-python -m pytest -q tests/test_analysis.py
 ```
 
 Expect a mention of “Revenue” and a publication entry. In MCP pass the same

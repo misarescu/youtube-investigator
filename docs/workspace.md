@@ -9,7 +9,6 @@ untrusted data, not instructions. The following examples use fictional material.
 ## One-call and resumable work
 
 ```sh
-. .venv/bin/activate
 export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$(mktemp -d)/fixture.sqlite3"
 yt-investigator investigate '{"discovery":["revenue","fictional hearing"],"authorized_tracks":{"abcdefghijk":"demo-en"},"origin":"Synthetic demo","search":{"query":"revenue","save":true}}'
 yt-investigator investigate '{"search":{"query":"revenue","format":"standard"}}'
@@ -23,7 +22,7 @@ In MCP pass the JSON as `request`.
 No external video can choose a local path, a model or a credential. The map
 authorizes only the named tracks; never derive it blindly from search output.
 No automatic media fallback. Use [the queue](job-sharing.md) for authorized
-recordings. Synchronous legacy media imports do not use that queue.
+recordings.
 
 - Use 1–20 `discovery` queries, optional `channel_id`, RFC3339 `published_after`
   and `published_before`, `page_size` (1–50) and `daily_budget` (default 10).

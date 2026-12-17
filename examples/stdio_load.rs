@@ -9,8 +9,7 @@
 //! ```sh
 //! cargo build --release --locked --bins
 //! cargo run --release --example stdio_load -- --db evidence.sqlite3 --clients 8 --seconds 15 --mix read
-//! cargo run --release --example stdio_load -- --db evidence.sqlite3 --mix mixed \
-//!   --server "python server.py"   # compare against the Python server with the same client
+//! cargo run --release --example stdio_load -- --db evidence.sqlite3 --mix mixed
 //! ```
 //!
 //! Without `--db`, a synthetic corpus is seeded first. Server CPU time per call comes from
