@@ -11,7 +11,7 @@ use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{validate_language, validate_source_id, video_id};
 use crate::imports::{metadata_stamp, open_import, read_open_import};
-use crate::search::{MatchMode, WordMode, fold_nfc, keywords, language_condition, words};
+use crate::search::{MatchMode, SearchAlternative, WordMode, fold_nfc, keywords, language_condition, words};
 use crate::sources;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -245,7 +245,7 @@ pub fn semantic_search(store: &Store, request: SemanticRequest) -> Result<Value>
     let model = load_model(store.settings.semantic_model.as_deref())?;
     let mut queries = vec![tokens(&request.query)];
     let mut translation: Option<Value> = None;
-    let mut alt_vec: Option<Vec<String>> = None;
+    let mut alt_vec: Option<Vec<SearchAlternative>> = None;
     if let Some(ref target_lang) = request.translate_to {
         let key = (queries[0].clone(), target_lang.to_ascii_lowercase());
         let Some(text) = model.translations.get(&key) else {
@@ -259,7 +259,7 @@ pub fn semantic_search(store: &Store, request: SemanticRequest) -> Result<Value>
             "method": "query_dictionary",
         }));
         queries.push(tokens(text));
-        alt_vec = Some(vec![text.clone()]);
+        alt_vec = Some(vec![SearchAlternative::Text(text.clone())]);
     }
     let expression = keywords(
         &request.query,

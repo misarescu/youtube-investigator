@@ -350,6 +350,15 @@ fn refused_tool_calls_are_audited_without_storing_the_requested_name() {
         let reply = call_tool(&app, Some(&allowed), name, &Map::new());
         assert_eq!(reply["isError"], json!(true), "{name}");
     }
+    for (alias, want) in [
+        ("search_transcripts", "Renamed in contract 4: use find_evidence"),
+        ("discover", "Renamed in contract 4: use search_videos"),
+        ("metadata", "Renamed in contract 4: use get_video_metadata"),
+    ] {
+        let reply = call_tool(&app, Some(&allowed), alias, &Map::new());
+        assert_eq!(reply["isError"], json!(true), "{alias}");
+        assert_eq!(reply["content"][0]["text"], json!(want));
+    }
     let db = Connection::open(dir.path().join("audit.sqlite3")).unwrap();
     let rows: Vec<(String, String)> = db
         .prepare("SELECT operation,outcome FROM audit_log ORDER BY seq")
@@ -358,7 +367,7 @@ fn refused_tool_calls_are_audited_without_storing_the_requested_name() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(rows, vec![("refused".to_string(), "error".to_string()); 3]);
+    assert_eq!(rows, vec![("refused".to_string(), "error".to_string()); 6]);
 }
 
 #[test]
@@ -618,18 +627,82 @@ mod local_api_and_extraction_limits {
             "segments": [{"start": 0, "end": 1, "text": "budget"}]
         });
         assert_eq!(invoke(&app, "ingest_transcript", args)["isError"], false);
-        let search = |name: &str| {
-            let args = json!({"query": "budget", "channel": name});
+        let search = |name: &str, format: &str| {
+            let args = json!({"query": "budget", "channel": name, "format": format});
             invoke(&app, "find_evidence", args)
         };
-        let hit = search(&channel);
-        assert_eq!(hit["structuredContent"]["result"][0]["channel"], channel);
-        let error = search(&format!("{channel}x"));
+        let hit_compact = search(&channel, "compact");
+        assert_eq!(hit_compact["structuredContent"]["items"].as_array().unwrap().len(), 1);
+        let hit = search(&channel, "full");
+        assert_eq!(hit["structuredContent"]["items"][0]["channel"], channel);
+        let error = search(&format!("{channel}x"), "full");
         assert_eq!(error["isError"], true);
         assert_eq!(
             error["content"][0]["text"],
             "Channel exceeds 256 characters"
         );
+    }
+
+    #[test]
+    fn raw_text_respects_byte_limit_source_ids_enforces_expiry_and_markdown_stays_indented() {
+        let dir = TempDir::new().unwrap();
+        let mut settings = fixture_settings(dir.path().join("sec_new.sqlite3"));
+        settings.import_root = None;
+        settings.max_transcript_bytes = 256;
+        let app = Investigator::new(settings).unwrap();
+
+        let huge = format!("0:00\n{}\n", "a".repeat(300));
+        let over = invoke(
+            &app,
+            "ingest_transcript",
+            json!({"video": "abcdefghijk", "origin": "x", "raw_text": huge}),
+        );
+        assert_eq!(over["isError"], true);
+        assert!(over["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("byte limit"));
+
+        let s1 = invoke(
+            &app,
+            "ingest_transcript",
+            json!({"video": "abcdefghijk", "origin": "o1", "raw_text": "0:00\n# [evil](https://evil.test)\n"}),
+        )["structuredContent"]["source_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let s2 = invoke(
+            &app,
+            "ingest_transcript",
+            json!({"video": "abcdefghij2", "origin": "o2", "raw_text": "0:00\nSecond\n"}),
+        )["structuredContent"]["source_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let db = app.store.connect().unwrap();
+        db.execute(
+            "UPDATE sources SET expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+            [&s2],
+        )
+        .unwrap();
+        let expired = invoke(
+            &app,
+            "find_evidence",
+            json!({"query": "Second", "source_ids": [s1, s2]}),
+        );
+        assert_eq!(expired["isError"], true);
+        assert!(expired["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Source unavailable or expired"));
+
+        let md = invoke(
+            &app,
+            "export_evidence",
+            json!({"request": {"confirm": true, "evidence_ids": [format!("{s1}:1")], "format": "markdown"}}),
+        );
+        let text = md["structuredContent"]["content"].as_str().unwrap();
+        assert!(text.contains("\n    # [evil](https://evil.test)\n"), "{text}");
     }
 }
 

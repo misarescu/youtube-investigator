@@ -22,7 +22,7 @@ use crate::evidence::{
 use crate::imports::{file_identity, is_media_ext, open_import, read_import};
 use crate::investigations::Investigations;
 use crate::jobs::Jobs;
-use crate::parsers::{Format, is_youtube_transcript, parse_document};
+use crate::parsers::{Format, detect_raw_format, is_youtube_transcript, parse_document, parse_document_with_warnings};
 use crate::providers::Provider;
 use crate::sources::Sources;
 
@@ -350,6 +350,7 @@ pub struct IngestArgs<'a> {
     pub file: Option<&'a str>,
     pub track_id: Option<&'a str>,
     pub segments: Option<Vec<Segment>>,
+    pub raw_text: Option<&'a str>,
     pub language: Option<String>,
     pub languages: Option<Vec<String>>,
     pub duration: Option<f64>,
@@ -424,18 +425,22 @@ impl Investigator {
         let v = video_id(video)?;
         let inputs = usize::from(args.file.is_some())
             + usize::from(args.track_id.is_some())
-            + usize::from(args.segments.is_some());
+            + usize::from(args.segments.is_some())
+            + usize::from(args.raw_text.is_some());
         if inputs != 1 {
             return Err(Error::validation(
-                "Supply exactly one of file, track_id or segments",
+                "Supply exactly one of file, track_id, segments or raw_text",
             ));
         }
         if args.duration.is_some()
             && !args
                 .file
                 .is_some_and(|f| f.to_ascii_lowercase().ends_with(".txt"))
+            && args.raw_text.is_none()
         {
-            return Err(Error::validation("Duration applies only to .txt imports"));
+            return Err(Error::validation(
+                "Duration applies only to .txt or raw_text imports",
+            ));
         }
         if args.no_expiry && args.track_id.is_some() {
             return Err(Error::validation(
@@ -589,6 +594,7 @@ impl Investigator {
             self.enrich_meta(&v, &mut meta)?;
         }
 
+        let mut warnings: Vec<String> = Vec::new();
         let (segments, final_chapters) = if let Some(file) = args.file {
             let ext = Path::new(file)
                 .extension()
@@ -616,15 +622,16 @@ impl Investigator {
                 file,
                 self.settings.max_transcript_bytes,
             )?;
-            let (segs, headings) =
-                parse_document(&data, fmt, self.settings.max_segments, args.duration)?;
-            let merged_chapters = if !headings.is_empty() {
+            let parsed =
+                parse_document_with_warnings(&data, fmt, self.settings.max_segments, args.duration)?;
+            warnings = parsed.warnings;
+            let merged_chapters = if !parsed.chapters.is_empty() {
                 if !chapters.is_empty() {
                     return Err(Error::validation(
                         "Supply chapters in the file or as an argument, not both",
                     ));
                 }
-                headings
+                parsed.chapters
             } else {
                 chapters
             };
@@ -641,12 +648,51 @@ impl Investigator {
             } else {
                 meta.extraction_method = ext;
             }
-            (segs, merged_chapters)
+            (parsed.segments, merged_chapters)
+        } else if let Some(raw) = args.raw_text {
+            if raw.len() > self.settings.max_transcript_bytes {
+                return Err(Error::validation(
+                    "Transcript exceeds configured byte limit",
+                ));
+            }
+            let fmt = detect_raw_format(raw);
+            let parsed = parse_document_with_warnings(
+                raw.as_bytes(),
+                fmt,
+                self.settings.max_segments,
+                args.duration,
+            )?;
+            warnings = parsed.warnings;
+            let merged_chapters = if !parsed.chapters.is_empty() {
+                if !chapters.is_empty() {
+                    return Err(Error::validation(
+                        "Supply chapters in the transcript or as an argument, not both",
+                    ));
+                }
+                parsed.chapters
+            } else {
+                chapters
+            };
+            meta.extraction_method = match fmt {
+                Format::Vtt => "vtt".into(),
+                Format::Srt => "srt".into(),
+                Format::Txt => {
+                    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+                    if is_youtube_transcript(clean) {
+                        "youtube_transcript".into()
+                    } else {
+                        "txt".into()
+                    }
+                }
+                Format::YtTranscript => "youtube_transcript".into(),
+                Format::Json => "import".into(),
+            };
+            (parsed.segments, merged_chapters)
         } else {
             (args.segments.unwrap_or_default(), chapters)
         };
 
-        self.store.save_with_hook(
+        let mut receipt = self.store.save_with_hook(
             &v,
             segments,
             meta,
@@ -655,7 +701,9 @@ impl Investigator {
             args.no_expiry,
             args.refreshing.as_deref(),
             None::<fn(&rusqlite::Connection, &str) -> Result<()>>,
-        )
+        )?;
+        receipt.warnings = warnings;
+        Ok(receipt)
     }
 
     pub fn ingest_batch(&self, request: BatchIngestRequest) -> Result<Value> {

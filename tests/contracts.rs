@@ -54,17 +54,22 @@ fn stdio_contract() {
         }
     }
     assert_eq!(names.len(), 42);
-    for alias in ["discover", "metadata", "search_transcripts"] {
+    for (alias, replacement) in [
+        ("discover", "search_videos"),
+        ("metadata", "get_video_metadata"),
+        ("search_transcripts", "find_evidence"),
+    ] {
         assert!(!names.contains(alias));
         let result = request("tools/call", json!({"name":alias,"arguments":{}}));
         assert_eq!(result["isError"], true);
-        assert!(
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("Unknown tool")
+        assert_eq!(
+            result["content"][0]["text"].as_str().unwrap(),
+            format!("Renamed in contract 4: use {replacement}")
         );
     }
+    let unknown = request("tools/call", json!({"name":"no_such_tool","arguments":{}}));
+    assert_eq!(unknown["isError"], true);
+    assert_eq!(unknown["content"][0]["text"], "Unknown tool: no_such_tool");
 
     let replay: Value = serde_json::from_str(include_str!("../contracts/v4.json")).unwrap();
     assert_eq!(replay["contract_version"], 4);
@@ -95,6 +100,12 @@ fn stdio_contract() {
         }
         let rows = if actual["result"].is_array() {
             actual["result"].as_array_mut().unwrap().as_mut_slice()
+        } else if actual["items"].is_array()
+            && actual["items"]
+                .as_array()
+                .is_some_and(|arr| arr.first().is_some_and(Value::is_object))
+        {
+            actual["items"].as_array_mut().unwrap().as_mut_slice()
         } else {
             std::slice::from_mut(&mut actual)
         };

@@ -16,8 +16,8 @@ use crate::monitor::monitor;
 use crate::operations::{DiagnosticsRequest, diagnostics, measured, refused};
 use crate::providers::Discovery;
 use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_evidence};
-use crate::results::{ResultRequest, research_results};
-use crate::search::{MatchMode, SearchOptions, WordMode};
+use crate::results::{ResultFormat, ResultRequest, render, research_results};
+use crate::search::{MatchMode, SearchAlternative, SearchOptions, WordMode, acronym_warnings};
 use crate::semantic::{SemanticRequest, semantic_search};
 use crate::speakers::{SpeakerRequest, speaker_turns};
 use crate::workflow::investigate;
@@ -205,12 +205,26 @@ fn opt_str_vec(args: &Map<String, Value>, key: &str) -> Result<Option<Vec<String
     }
 }
 
+fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
+    for key in args.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(Error::validation(format!(
+                "Unknown parameter '{key}'; expected one of: {}",
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn req_object<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a Value> {
-    args.get(key).filter(|v| v.is_object()).ok_or_else(|| {
+    let obj = args.get(key).filter(|v| v.is_object()).ok_or_else(|| {
         Error::validation(format!(
             "Missing required object parameter '{key}': pass fields inside {{\"{key}\": {{...}}}}"
         ))
-    })
+    })?;
+    reject_unknown_keys(args, &[key])?;
+    Ok(obj)
 }
 
 /// `start_investigation` takes top-level fields; also accept the `{"request": {...}}` wrapper
@@ -241,6 +255,45 @@ fn parse_word_mode(args: &Map<String, Value>) -> Result<WordMode> {
             "Expected word_mode exact, prefix, romanian or substring",
         )),
     }
+}
+
+fn parse_result_format(args: &Map<String, Value>) -> Result<ResultFormat> {
+    match opt_str(args, "format")? {
+        None | Some("compact") => Ok(ResultFormat::Compact),
+        Some("standard") => Ok(ResultFormat::Standard),
+        Some("full") => Ok(ResultFormat::Full),
+        _ => Err(Error::validation("Expected format compact, standard or full")),
+    }
+}
+
+fn render_evidence_response(
+    rows: &[crate::evidence::Evidence],
+    format: ResultFormat,
+    warnings: Vec<String>,
+) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        "format".into(),
+        Value::String(
+            match format {
+                ResultFormat::Compact => "compact",
+                ResultFormat::Standard => "standard",
+                ResultFormat::Full => "full",
+            }
+            .to_string(),
+        ),
+    );
+    map.insert(
+        "verification_status".into(),
+        Value::String("unverified".into()),
+    );
+    for (k, v) in render(rows, format) {
+        map.insert(k, v);
+    }
+    if !warnings.is_empty() {
+        map.insert("warnings".into(), json!(warnings));
+    }
+    Value::Object(map)
 }
 
 fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>) -> Result<Value> {
@@ -294,6 +347,17 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
         }
         "start_investigation" => {
             let args = top_level_fields(args);
+            reject_unknown_keys(
+                args,
+                &[
+                    "queries",
+                    "daily_budget",
+                    "page_size",
+                    "channel_id",
+                    "published_after",
+                    "published_before",
+                ],
+            )?;
             let queries = opt_str_vec(args, "queries")?.ok_or_else(|| {
                 Error::validation("Missing required parameter 'queries' (a list of 1–20 strings)")
             })?;
@@ -310,10 +374,12 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(inv).unwrap())
         }
         "resume_investigation" => {
+            reject_unknown_keys(args, &["investigation_id"])?;
             let inv = app.investigations.resume(req_str(args, "investigation_id")?)?;
             Ok(serde_json::to_value(inv).unwrap())
         }
         "investigation_status" => {
+            reject_unknown_keys(args, &["investigation_id", "limit", "offset"])?;
             let inv = app.investigations.status(
                 req_str(args, "investigation_id")?,
                 opt_i64(args, "limit", 20)?,
@@ -322,6 +388,17 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(inv).unwrap())
         }
         "search_videos" => {
+            reject_unknown_keys(
+                args,
+                &[
+                    "query",
+                    "channel_id",
+                    "published_after",
+                    "published_before",
+                    "limit",
+                    "page_token",
+                ],
+            )?;
             let query = req_str(args, "query")?;
             let ch = match opt_str(args, "channel_id")? {
                 Some(c) => Some(app.provider.resolve_channel(c)?),
@@ -341,6 +418,16 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(page).unwrap())
         }
         "get_channel_videos" => {
+            reject_unknown_keys(
+                args,
+                &[
+                    "channel_id",
+                    "published_after",
+                    "published_before",
+                    "limit",
+                    "page_token",
+                ],
+            )?;
             let ch = app.provider.resolve_channel(req_str(args, "channel_id")?)?;
             let page = app.provider.search(
                 Discovery {
@@ -355,8 +442,12 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             )?;
             Ok(serde_json::to_value(page).unwrap())
         }
-        "get_video_metadata" => app.provider.metadata(req_str(args, "video")?, false),
+        "get_video_metadata" => {
+            reject_unknown_keys(args, &["video"])?;
+            app.provider.metadata(req_str(args, "video")?, false)
+        }
         "get_comments" => {
+            reject_unknown_keys(args, &["video", "limit", "page_token"])?;
             let page = app.provider.comments(
                 req_str(args, "video")?,
                 opt_i64(args, "limit", 10)? as usize,
@@ -365,15 +456,32 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(page).unwrap())
         }
         "list_caption_tracks" => {
+            reject_unknown_keys(args, &["video"])?;
             let tracks = app.provider.tracks(req_str(args, "video")?)?;
             Ok(json!({"result": tracks}))
         }
         "ingest_video" => {
+            reject_unknown_keys(
+                args,
+                &[
+                    "video",
+                    "origin",
+                    "file",
+                    "track_id",
+                    "language",
+                    "languages",
+                    "duration",
+                    "enrich",
+                    "no_expiry",
+                    "chapters",
+                    "channel",
+                    "title",
+                    "published_at",
+                ],
+            )?;
             let chapters: Option<Vec<Chapter>> = match args.get("chapters") {
                 None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    parse_json(v.clone(), "chapters")?,
-                ),
+                Some(v) => Some(parse_json(v.clone(), "chapters")?),
             };
             let receipt = app.ingest(
                 req_str(args, "video")?,
@@ -401,21 +509,46 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             app.ingest_batch(req)
         }
         "ingest_transcript" => {
-            let segs_val = args
-                .get("segments")
-                .ok_or_else(|| Error::validation("Missing segments"))?;
-            let segments: Vec<Segment> = parse_json(segs_val.clone(), "segments")?;
+            reject_unknown_keys(
+                args,
+                &[
+                    "video",
+                    "origin",
+                    "segments",
+                    "raw_text",
+                    "duration",
+                    "language",
+                    "languages",
+                    "enrich",
+                    "no_expiry",
+                    "chapters",
+                    "channel",
+                    "title",
+                    "published_at",
+                ],
+            )?;
+            let raw_text = opt_str(args, "raw_text")?;
+            let segs_val = args.get("segments").filter(|v| !v.is_null());
+            if raw_text.is_some() == segs_val.is_some() {
+                return Err(Error::validation(
+                    "Supply exactly one of raw_text or segments",
+                ));
+            }
+            let segments: Option<Vec<Segment>> = match segs_val {
+                Some(v) => Some(parse_json(v.clone(), "segments")?),
+                None => None,
+            };
             let chapters: Option<Vec<Chapter>> = match args.get("chapters") {
                 None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    parse_json(v.clone(), "chapters")?,
-                ),
+                Some(v) => Some(parse_json(v.clone(), "chapters")?),
             };
             let receipt = app.ingest(
                 req_str(args, "video")?,
                 req_str(args, "origin")?,
                 IngestArgs {
-                    segments: Some(segments),
+                    segments,
+                    raw_text,
+                    duration: opt_f64(args, "duration")?,
                     language: opt_str(args, "language")?.map(ToString::to_string),
                     languages: opt_str_vec(args, "languages")?,
                     enrich: opt_bool(args, "enrich", false)?,
@@ -430,6 +563,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(receipt).unwrap())
         }
         "list_languages" => {
+            reject_unknown_keys(args, &["video", "source_id", "limit", "offset"])?;
             let rows = app.sources.list_languages(
                 opt_str(args, "video")?,
                 opt_str(args, "source_id")?,
@@ -439,31 +573,53 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(json!({"result": rows}))
         }
         "list_sources" => {
+            reject_unknown_keys(
+                args,
+                &[
+                    "video",
+                    "source_id",
+                    "extraction_method",
+                    "added_after",
+                    "added_before",
+                    "limit",
+                    "offset",
+                    "view",
+                ],
+            )?;
             let summary = match opt_str(args, "view")? {
                 None | Some("full") => false,
                 Some("summary") => true,
                 Some(_) => return Err(Error::validation("Expected view full or summary")),
             };
-            let rows = app.sources.list_sources(
+            let limit = opt_i64(args, "limit", 20)?;
+            let offset = opt_i64(args, "offset", 0)?;
+            let (rows, total) = app.sources.list_sources_page(
                 opt_str(args, "video")?,
                 opt_str(args, "source_id")?,
                 opt_str(args, "extraction_method")?,
                 opt_str(args, "added_after")?,
                 opt_str(args, "added_before")?,
-                opt_i64(args, "limit", 20)?,
-                opt_i64(args, "offset", 0)?,
+                limit,
+                offset,
             )?;
+            let next_offset = if offset + (rows.len() as i64) < total {
+                Some(offset + (rows.len() as i64))
+            } else {
+                None
+            };
             if summary {
                 let slim: Vec<Value> = rows.iter().map(crate::sources::Source::summary).collect();
-                return Ok(json!({"result": slim}));
+                return Ok(json!({"result": slim, "total": total, "next_offset": next_offset}));
             }
-            Ok(json!({"result": rows}))
+            Ok(json!({"result": rows, "total": total, "next_offset": next_offset}))
         }
         "get_source" => {
+            reject_unknown_keys(args, &["source_id"])?;
             let src = app.sources.inspect(req_str(args, "source_id")?)?;
             Ok(serde_json::to_value(src).unwrap())
         }
         "set_source_languages" => {
+            reject_unknown_keys(args, &["source_id", "languages"])?;
             let langs = opt_str_vec(args, "languages")?
                 .ok_or_else(|| Error::validation("Missing languages"))?;
             let src = app
@@ -472,22 +628,26 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(src).unwrap())
         }
         "refresh_source" => {
+            reject_unknown_keys(args, &["source_id"])?;
             let receipt = app.refresh_source(req_str(args, "source_id")?)?;
             Ok(serde_json::to_value(receipt).unwrap())
         }
         "delete_source" => {
+            reject_unknown_keys(args, &["source_id", "confirm"])?;
             let rem = app
                 .sources
                 .delete(req_str(args, "source_id")?, opt_bool(args, "confirm", false)?)?;
             Ok(serde_json::to_value(rem).unwrap())
         }
         "expire_sources" => {
+            reject_unknown_keys(args, &["dry_run", "limit"])?;
             let rem = app
                 .sources
                 .expire(opt_bool(args, "dry_run", true)?, opt_i64(args, "limit", 100)?)?;
             Ok(serde_json::to_value(rem).unwrap())
         }
         "submit_job" => {
+            reject_unknown_keys(args, &["video", "file", "origin", "language", "priority"])?;
             let job = app.jobs.submit(
                 req_str(args, "video")?,
                 req_str(args, "file")?,
@@ -498,6 +658,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(job).unwrap())
         }
         "acquire_audio" => {
+            reject_unknown_keys(args, &["video", "confirm", "language", "priority"])?;
             let job = app.jobs.acquire_audio(
                 req_str(args, "video")?,
                 opt_bool(args, "confirm", false)?,
@@ -507,10 +668,12 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(job).unwrap())
         }
         "job_status" => {
+            reject_unknown_keys(args, &["job_id"])?;
             let job = app.jobs.status(req_str(args, "job_id")?)?;
             Ok(serde_json::to_value(job).unwrap())
         }
         "list_jobs" => {
+            reject_unknown_keys(args, &["state", "limit", "offset"])?;
             let jobs = app.jobs.list_jobs(
                 opt_str(args, "state")?,
                 opt_i64(args, "limit", 20)?,
@@ -519,41 +682,92 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(json!({"result": jobs}))
         }
         "cancel_job" => {
+            reject_unknown_keys(args, &["job_id"])?;
             let job = app.jobs.cancel(req_str(args, "job_id")?)?;
             Ok(serde_json::to_value(job).unwrap())
         }
         "retry_job" => {
+            reject_unknown_keys(args, &["job_id"])?;
             let job = app.jobs.retry(req_str(args, "job_id")?)?;
             Ok(serde_json::to_value(job).unwrap())
         }
         "get_transcript" => {
+            reject_unknown_keys(args, &["source_id", "limit", "offset", "format"])?;
+            let format = parse_result_format(args)?;
             let limit = crate::evidence::validate_limit(opt_i64(args, "limit", 100)?)?;
             let offset = crate::evidence::validate_offset(opt_i64(args, "offset", 0)?)?;
             let rows = app
                 .store
                 .transcript(req_str(args, "source_id")?, limit, offset)?;
-            Ok(json!({"result": rows}))
+            Ok(render_evidence_response(&rows, format, Vec::new()))
         }
         "find_evidence" => {
+            reject_unknown_keys(
+                args,
+                &[
+                    "query",
+                    "video",
+                    "videos",
+                    "source_id",
+                    "source_ids",
+                    "channel",
+                    "language",
+                    "match",
+                    "word_mode",
+                    "alternatives",
+                    "accent_insensitive",
+                    "case_sensitive",
+                    "fuzzy",
+                    "format",
+                    "limit",
+                    "offset",
+                ],
+            )?;
+            let format = parse_result_format(args)?;
             let limit = crate::evidence::validate_limit(opt_i64(args, "limit", 20)?)?;
             let offset = crate::evidence::validate_offset(opt_i64(args, "offset", 0)?)?;
-            let alts = opt_str_vec(args, "alternatives")?;
+            let videos = opt_str_vec(args, "videos")?;
+            if let Some(ref vs) = videos {
+                if vs.is_empty() || vs.len() > 100 {
+                    return Err(Error::validation("Expected 1–100 videos"));
+                }
+            }
+            let source_ids = opt_str_vec(args, "source_ids")?;
+            if let Some(ref sids) = source_ids {
+                if sids.is_empty() || sids.len() > 100 {
+                    return Err(Error::validation("Expected 1–100 source_ids"));
+                }
+            }
+            let alts: Option<Vec<SearchAlternative>> = match args.get("alternatives") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_json(v.clone(), "alternatives")?),
+            };
+            let query = req_str(args, "query")?;
+            let case_sensitive = opt_bool(args, "case_sensitive", false)?;
             let opts = SearchOptions {
                 video: opt_str(args, "video")?,
                 channel: opt_str(args, "channel")?,
                 language: opt_str(args, "language")?,
                 source_id: opt_str(args, "source_id")?,
+                source_ids: source_ids.as_deref(),
                 match_mode: parse_match_mode(args)?,
                 word_mode: parse_word_mode(args)?,
                 alternatives: alts.as_deref(),
-                videos: None,
+                videos: videos.as_deref(),
                 accent_insensitive: opt_bool(args, "accent_insensitive", false)?,
-                case_sensitive: opt_bool(args, "case_sensitive", false)?,
+                case_sensitive,
+                fuzzy: opt_bool(args, "fuzzy", false)?,
             };
-            let rows = app.store.search(req_str(args, "query")?, &opts, limit, offset)?;
-            Ok(json!({"result": rows}))
+            let rows = app.store.search(query, &opts, limit, offset)?;
+            let warnings = acronym_warnings(query, alts.as_deref(), case_sensitive);
+            Ok(render_evidence_response(&rows, format, warnings))
         }
         "get_context" => {
+            reject_unknown_keys(
+                args,
+                &["source_id", "start", "end", "limit", "offset", "format"],
+            )?;
+            let format = parse_result_format(args)?;
             let limit = crate::evidence::validate_limit(opt_i64(args, "limit", 100)?)?;
             let offset = crate::evidence::validate_offset(opt_i64(args, "offset", 0)?)?;
             let rows = app.store.context(
@@ -563,9 +777,10 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                 limit,
                 offset,
             )?;
-            Ok(json!({"result": rows}))
+            Ok(render_evidence_response(&rows, format, Vec::new()))
         }
         "get_evidence" => {
+            reject_unknown_keys(args, &["evidence_id"])?;
             let row = app.store.lookup(req_str(args, "evidence_id")?)?;
             let Some(ev) = row else {
                 return Err(Error::validation("Evidence not found"));
@@ -592,8 +807,14 @@ pub fn call_tool(
             // Count the attempt against the caller and leave a trace of it.
             let _ = refused(&app.store);
         }
+        let text = match name {
+            "search_transcripts" => "Renamed in contract 4: use find_evidence".to_string(),
+            "discover" => "Renamed in contract 4: use search_videos".to_string(),
+            "metadata" => "Renamed in contract 4: use get_video_metadata".to_string(),
+            _ => format!("Unknown tool: {name}"),
+        };
         return json!({
-            "content": [{"type": "text", "text": format!("Unknown tool: {name}")}],
+            "content": [{"type": "text", "text": text}],
             "isError": true,
         });
     }

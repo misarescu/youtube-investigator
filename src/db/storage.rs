@@ -13,7 +13,7 @@ use crate::evidence::{
     Acquisition, Chapter, Evidence, Provenance, Receipt, Segment, id_re, validate_chapters,
     validate_source_id, version_id, video_id,
 };
-use crate::search::{Matcher, SearchOptions, search_clause};
+use crate::search::{Matcher, SearchOptions, search_clause, search_clause_parts};
 use crate::sources::{self, ACTIVE};
 
 const SELECT_SQL: &str = "SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,\
@@ -278,6 +278,7 @@ impl Store {
                 published_at: provenance.published_at,
                 refresh_after,
                 expires_at,
+                warnings: Vec::new(),
             })
         })();
         match res {
@@ -386,6 +387,7 @@ impl Store {
         limit: usize,
         offset: usize,
         source_id: Option<&str>,
+        source_ids: Option<&[String]>,
         matcher: Option<Matcher>,
     ) -> Result<Vec<Evidence>> {
         if !(1..=500).contains(&limit) || offset > 10_000_000 {
@@ -393,7 +395,7 @@ impl Store {
         }
         let conn = self.read()?;
         let res = (|| -> Result<Vec<Evidence>> {
-            let stamp = sources::read_snapshot(&conn, source_id)?;
+            let stamp = sources::read_snapshot_sources(&conn, source_id, source_ids)?;
             let has_matcher = matcher.is_some();
             if let Some(m) = matcher {
                 let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
@@ -440,7 +442,15 @@ impl Store {
             .into_iter()
             .map(rusqlite::types::Value::Text)
             .collect();
-        self.read_rows(&clause, &vals, limit, offset, opts.source_id, matcher)
+        self.read_rows(
+            &clause,
+            &vals,
+            limit,
+            offset,
+            opts.source_id,
+            opts.source_ids,
+            matcher,
+        )
     }
 
     pub fn search_window(&self, query: &str, opts: &SearchOptions<'_>) -> Result<Vec<Evidence>> {
@@ -449,27 +459,107 @@ impl Store {
             .into_iter()
             .map(rusqlite::types::Value::Text)
             .collect();
-        self.read_rows(&clause, &vals, 101, 0, opts.source_id, matcher)
+        self.read_rows(
+            &clause,
+            &vals,
+            101,
+            0,
+            opts.source_id,
+            opts.source_ids,
+            matcher,
+        )
     }
 
-    /// Count hits up to 101 without materializing all 101 full rows when only a small page is needed.
+    /// Fetch up to 100 matching rows alongside the true total count in one read snapshot.
+    pub fn search_window_with_total(
+        &self,
+        query: &str,
+        opts: &SearchOptions<'_>,
+        count_total: bool,
+    ) -> Result<(Vec<Evidence>, usize, bool)> {
+        let parts = search_clause_parts(query, opts)?;
+        let vals: Vec<rusqlite::types::Value> = parts
+            .params
+            .into_iter()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        let conn = self.read()?;
+        let res = (|| -> Result<(Vec<Evidence>, usize, bool)> {
+            if conn.is_autocommit() {
+                conn.execute_batch("BEGIN")?;
+            }
+            let stamp = sources::read_snapshot_sources(&conn, opts.source_id, opts.source_ids)?;
+            let has_matcher = parts.matcher.is_some();
+            if let Some(m) = parts.matcher {
+                let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+                conn.create_scalar_function("matches_query", 1, flags, move |ctx| {
+                    let s = ctx.get_raw(0).as_str()?;
+                    Ok(m(s))
+                })?;
+            }
+            let clause = format!(
+                "{}WHERE {} ORDER BY {}",
+                parts.join, parts.where_sql, parts.order_sql
+            );
+            let sql = format!("{SELECT_SQL}{clause} LIMIT 101 OFFSET 0");
+            let mut all_params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(vals.len() + 1);
+            all_params.push(rusqlite::types::Value::Text(stamp.clone()));
+            all_params.extend_from_slice(&vals);
+            let mut rows: Vec<Evidence> = {
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mapped =
+                    stmt.query_map(params_from_iter(all_params.iter()), Self::row_to_evidence)?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let truncated = rows.len() > 100;
+            rows.truncate(100);
+            let total = if truncated && count_total {
+                let count_sql = format!(
+                    "SELECT count(*) FROM passages p JOIN sources s ON s.id=p.source_id \
+                     AND (s.expires_at IS NULL OR s.expires_at>?) {}WHERE {}",
+                    parts.join, parts.where_sql
+                );
+                let cnt: i64 =
+                    conn.query_row(&count_sql, params_from_iter(all_params.iter()), |r| r.get(0))?;
+                cnt.max(rows.len() as i64) as usize
+            } else {
+                rows.len()
+            };
+            if has_matcher {
+                let _ = conn.remove_function("matches_query", 1);
+            }
+            Ok((rows, total, truncated))
+        })();
+        if res.is_err() {
+            let _ = conn.remove_function("matches_query", 1);
+        }
+        res
+    }
+
+    /// Count hits and return a single page without materializing all 100 full rows.
+    /// Returns `(page_rows, window_len, true_total, truncated)`.
     pub fn search_window_fast(
         &self,
         query: &str,
         opts: &SearchOptions<'_>,
         limit: usize,
         offset: usize,
-    ) -> Result<(Vec<Evidence>, usize, bool)> {
-        let (clause, params, matcher) = search_clause(query, opts)?;
-        let vals: Vec<rusqlite::types::Value> = params
+    ) -> Result<(Vec<Evidence>, usize, usize, bool)> {
+        let parts = search_clause_parts(query, opts)?;
+        let vals: Vec<rusqlite::types::Value> = parts
+            .params
             .into_iter()
             .map(rusqlite::types::Value::Text)
             .collect();
         let conn = self.read()?;
-        let res = (|| -> Result<(Vec<Evidence>, usize, bool)> {
-            let stamp = sources::read_snapshot(&conn, opts.source_id)?;
-            let has_matcher = matcher.is_some();
-            if let Some(m) = matcher {
+        let res = (|| -> Result<(Vec<Evidence>, usize, usize, bool)> {
+            if conn.is_autocommit() {
+                conn.execute_batch("BEGIN")?;
+            }
+            let stamp = sources::read_snapshot_sources(&conn, opts.source_id, opts.source_ids)?;
+            let has_matcher = parts.matcher.is_some();
+            if let Some(m) = parts.matcher {
                 let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
                 conn.create_scalar_function("matches_query", 1, flags, move |ctx| {
                     let s = ctx.get_raw(0).as_str()?;
@@ -479,7 +569,8 @@ impl Store {
             // Fetch up to 101 matching passage IDs (tiny integer scan)
             let id_sql = format!(
                 "SELECT p.id FROM passages p JOIN sources s ON s.id=p.source_id \
-                 AND (s.expires_at IS NULL OR s.expires_at>?) {clause} LIMIT 101"
+                 AND (s.expires_at IS NULL OR s.expires_at>?) {}WHERE {} ORDER BY {} LIMIT 101",
+                parts.join, parts.where_sql, parts.order_sql
             );
             let mut id_params: Vec<rusqlite::types::Value> = Vec::with_capacity(vals.len() + 1);
             id_params.push(rusqlite::types::Value::Text(stamp.clone()));
@@ -489,14 +580,26 @@ impl Store {
                 let mapped = stmt.query_map(params_from_iter(id_params.iter()), |r| r.get(0))?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>()?
             };
+            let truncated = ids.len() > 100;
+            let window_len = ids.len().min(100);
+            let true_total = if truncated {
+                let count_sql = format!(
+                    "SELECT count(*) FROM passages p JOIN sources s ON s.id=p.source_id \
+                     AND (s.expires_at IS NULL OR s.expires_at>?) {}WHERE {}",
+                    parts.join, parts.where_sql
+                );
+                let cnt: i64 =
+                    conn.query_row(&count_sql, params_from_iter(id_params.iter()), |r| r.get(0))?;
+                cnt.max(window_len as i64) as usize
+            } else {
+                window_len
+            };
             if has_matcher {
                 let _ = conn.remove_function("matches_query", 1);
             }
-            let truncated = ids.len() > 100;
-            let total = ids.len().min(100);
-            let slice_end = (offset + limit).min(total);
-            if offset >= total || offset >= slice_end {
-                return Ok((Vec::new(), total, truncated));
+            let slice_end = (offset + limit).min(window_len);
+            if offset >= window_len || offset >= slice_end {
+                return Ok((Vec::new(), window_len, true_total, truncated));
             }
             let page_ids = &ids[offset..slice_end];
             let mut rows = Vec::with_capacity(page_ids.len());
@@ -508,7 +611,7 @@ impl Store {
                     rows.push(ev);
                 }
             }
-            Ok((rows, total, truncated))
+            Ok((rows, window_len, true_total, truncated))
         })();
         if res.is_err() {
             let _ = conn.remove_function("matches_query", 1);
@@ -540,6 +643,7 @@ impl Store {
             offset,
             Some(&sid),
             None,
+            None,
         )
     }
 
@@ -557,6 +661,7 @@ impl Store {
             limit,
             offset,
             Some(&sid),
+            None,
             None,
         )
     }
@@ -579,7 +684,8 @@ impl Store {
             rusqlite::types::Value::Text(sid),
             rusqlite::types::Value::Integer(ord),
         ];
-        let mut rows = self.read_rows("WHERE s.id=? AND p.ordinal=?", &params, 1, 0, None, None)?;
+        let mut rows =
+            self.read_rows("WHERE s.id=? AND p.ordinal=?", &params, 1, 0, None, None, None)?;
         Ok(rows.pop())
     }
 

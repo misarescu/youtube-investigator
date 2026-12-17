@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the latest release (currently 1.3). Earlier releases, including the Python-only 0.x line, are not patched. Upgrade before reporting.
+Security fixes go into the latest release (currently 1.4). Earlier releases, including the Python-only 0.x line, are not patched. Upgrade before reporting.
 
 ## Reporting a vulnerability
 
@@ -36,7 +36,7 @@ Each release publishes `SHA256SUMS` and a signed build provenance attestation fo
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify youtube-investigator-1.3.0-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
+gh attestation verify youtube-investigator-1.4.0-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
 ```
 
 The second command confirms the file was built by this repository's release workflow from the tagged commit.

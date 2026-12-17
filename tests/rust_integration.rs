@@ -93,12 +93,15 @@ fn all_42_tools_advertised_and_end_to_end_workspace_flow() {
             match_mode: MatchMode::All,
             accent_insensitive: false,
             case_sensitive: false,
+            fuzzy: false,
             evidence_ids: None,
             set_id: None,
             operation: None,
             other_id: None,
             video: None,
+            videos: None,
             source_id: None,
+            source_ids: None,
             channel: None,
             language: None,
             sort: Default::default(),
@@ -209,6 +212,7 @@ fn all_42_tools_advertised_and_end_to_end_workspace_flow() {
                 limit: 10,
                 offset: 0,
                 max_bytes: 2_097_152,
+                include_provenance: false,
             },
         )
         .unwrap();
@@ -228,8 +232,10 @@ fn all_42_tools_advertised_and_end_to_end_workspace_flow() {
                     timestamp_url: None,
                     context_before: None,
                     context_after: None,
+                    accent_insensitive: None,
                 }],
             }],
+            accent_insensitive: false,
         },
     )
     .unwrap();
@@ -536,7 +542,10 @@ fn romanian_is_accent_sensitive_by_default_and_list_sources_summary() {
     let dir = TempDir::new().unwrap();
     let app = retest_app(&dir, TextContentMode::Compact);
     let count = |args: serde_json::Value| {
-        tool(&app, "find_evidence", args)["structuredContent"]["result"].as_array().unwrap().len()
+        tool(&app, "find_evidence", args)["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .len()
     };
     assert_eq!(count(json!({"query": "primărie", "word_mode": "romanian"})), 1);
     assert_eq!(count(json!({"query": "primarie", "word_mode": "romanian"})), 1);
@@ -544,10 +553,26 @@ fn romanian_is_accent_sensitive_by_default_and_list_sources_summary() {
     assert_eq!(count(json!({"query": "primărie", "word_mode": "romanian", "accent_insensitive": true})), 3);
 
     let slim = tool(&app, "list_sources", json!({"view": "summary"}));
+    assert_eq!(slim["structuredContent"]["total"], 1);
+    assert_eq!(slim["structuredContent"]["next_offset"], serde_json::Value::Null);
     let row = slim["structuredContent"]["result"][0].as_object().unwrap();
     let keys: Vec<&str> = row.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["source_id", "video_id", "title", "channel", "language", "languages", "segments"]);
+    assert_eq!(
+        keys,
+        [
+            "source_id",
+            "video_id",
+            "title",
+            "channel",
+            "language",
+            "languages",
+            "segments",
+            "added_at",
+            "last_end"
+        ]
+    );
     assert_eq!(row["segments"], 3);
+    assert_eq!(row["last_end"], 9.0);
     assert!(error_text(&tool(&app, "list_sources", json!({"view": "slim"}))).contains("full or summary"));
 }
 
@@ -616,4 +641,815 @@ fn exports_audit_and_diagnostics_have_stable_formatting() {
     let content = diag["structuredContent"]["content"].as_str().unwrap();
     assert!(content.contains("youtube_investigator_latency_max_ms 0\n"), "{content}");
     assert!(content.contains("youtube_investigator_latency_mean_ms 0.0\n"), "{content}");
+}
+
+#[test]
+fn unknown_arguments_are_rejected_across_all_tools_and_raw_text_ingests() {
+    use youtube_investigator::config::TextContentMode;
+    let dir = TempDir::new().unwrap();
+    let mut settings = fixture_settings(dir.path().join("p0.sqlite3"));
+    settings.import_root = None;
+    settings.mcp_text_content = TextContentMode::Compact;
+    let app = Investigator::new(settings).unwrap();
+
+    // P0.1: Reject unknown top-level arguments on all non-wrapped tools and schema-sync check.
+    let tools = list_tools(None);
+    for t in &tools {
+        let name = t["name"].as_str().unwrap();
+        let reply = tool(&app, name, json!({"unexpected_param_xyz": 1}));
+        let err = error_text(&reply);
+        if t["inputSchema"]["properties"].get("request").is_some() {
+            assert!(
+                err.contains("Missing required object parameter") || err.contains("Unknown parameter"),
+                "{name}: {err}"
+            );
+            let with_extra = tool(&app, name, json!({"request": {}, "unexpected_param_xyz": 1}));
+            assert!(
+                error_text(&with_extra).contains("Unknown parameter 'unexpected_param_xyz'"),
+                "{name}: {with_extra}"
+            );
+        } else {
+            assert!(
+                err.contains("Unknown parameter 'unexpected_param_xyz'"),
+                "{name}: {err}"
+            );
+        }
+    }
+    assert!(error_text(&tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nvidia", "bogus": true})
+    ))
+    .contains("Unknown parameter 'bogus'"));
+
+    // P0.2: ingest_transcript raw_text works without IMPORT_ROOT and matches file ingestion hash.
+    let panel = "In this video\n\n\nChapters\n\n0:00\nNvidia chips arrived.\n0:05\nEnd cue.\n";
+    let res = tool(
+        &app,
+        "ingest_transcript",
+        json!({"video": "abcdefghijk", "origin": "Panel paste", "raw_text": panel}),
+    );
+    assert_eq!(res["isError"], false, "{res}");
+    let sid_raw = res["structuredContent"]["source_id"].as_str().unwrap().to_string();
+    assert_eq!(res["structuredContent"]["segments"], 2);
+
+    // Mutually exclusive raw_text | segments checks
+    assert!(error_text(&tool(
+        &app,
+        "ingest_transcript",
+        json!({"video": "abcdefghijk", "origin": "x"})
+    ))
+    .contains("Supply exactly one of raw_text or segments"));
+    assert!(error_text(&tool(
+        &app,
+        "ingest_transcript",
+        json!({
+            "video": "abcdefghijk",
+            "origin": "x",
+            "raw_text": panel,
+            "segments": [{"start": 0, "end": 1, "text": "hi"}]
+        })
+    ))
+    .contains("Supply exactly one of raw_text or segments"));
+
+    // SRT and VTT through raw_text
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\nSRT raw cue\n";
+    let srt_res = tool(
+        &app,
+        "ingest_transcript",
+        json!({"video": "abcdefghijk", "origin": "SRT paste", "raw_text": srt}),
+    );
+    assert_eq!(srt_res["isError"], false, "{srt_res}");
+    let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nVTT raw cue\n";
+    let vtt_res = tool(
+        &app,
+        "ingest_transcript",
+        json!({"video": "abcdefghijk", "origin": "VTT paste", "raw_text": vtt}),
+    );
+    assert_eq!(vtt_res["isError"], false, "{vtt_res}");
+
+    // Verify identical file import yields byte-identical source_id.
+    let dir2 = TempDir::new().unwrap();
+    let mut s2 = fixture_settings(dir2.path().join("file.sqlite3"));
+    s2.import_root = Some(dir2.path().to_path_buf());
+    std::fs::write(dir2.path().join("panel.txt"), panel).unwrap();
+    let app2 = Investigator::new(s2).unwrap();
+    let file_receipt = app2
+        .ingest(
+            "abcdefghijk",
+            "Panel paste",
+            IngestArgs {
+                file: Some("panel.txt"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(file_receipt.source_id, sid_raw);
+}
+
+#[test]
+fn parser_chapters_headers_warnings_and_line_numbered_errors() {
+    // P1.3: Standalone "Chapters" panel heading is skipped.
+    let panel = "In this video\n\n\nChapters\n\n0:00\nFirst cue\n0:05\nSecond cue\n";
+    let (segs, chs) = parse_document(panel.as_bytes(), Format::Txt, 100, None).unwrap();
+    assert_eq!(segs.len(), 2);
+    assert!(chs.is_empty());
+
+    // P1.4: Consecutive chapter headings with no cues drop empty chapter with warning.
+    let dir = TempDir::new().unwrap();
+    let app = Investigator::new(fixture_settings(dir.path().join("ch.sqlite3"))).unwrap();
+    let consec = "Chapter 1: Intro\nChapter 2: Clean test\n0:23\nHello world\n0:30\nDone\nChapter 3: Trailing empty\n";
+    let receipt = app
+        .ingest(
+            "abcdefghijk",
+            "Consecutive chapters",
+            IngestArgs {
+                raw_text: Some(consec),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt.segments, 2);
+    assert_eq!(receipt.warnings.len(), 2, "{:?}", receipt.warnings);
+    assert!(receipt.warnings[0].contains("Intro"));
+    assert!(receipt.warnings[1].contains("Trailing empty"));
+    let src = app.sources.inspect(&receipt.source_id).unwrap();
+    assert_eq!(
+        src.chapters,
+        vec![Chapter {
+            start: 23.0,
+            title: "Clean test".into()
+        }]
+    );
+
+    // P1.5: Parse errors include 1-based line number and snippet <= 120 chars.
+    let long_bad = format!("0:00\nFirst\n0:05\n{}\n0:02\nBackwards", "x".repeat(200));
+    let err = parse_document(long_bad.as_bytes(), Format::Txt, 100, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("line 5:"), "{err}");
+    let unparsed = format!("Unknown header {}\n0:00 bad\n0:05 bad\n0:10 {}\n", "q".repeat(180), "z".repeat(180));
+    let err_unparsed = parse_document(unparsed.as_bytes(), Format::Txt, 100, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err_unparsed.contains("line 1:"), "{err_unparsed}");
+    let u_start = err_unparsed.find("line 1: \"").unwrap() + "line 1: \"".len();
+    let u_snip = err_unparsed[u_start..].strip_suffix("\")").unwrap();
+    assert!(u_snip.chars().count() <= 120, "len={}", u_snip.chars().count());
+    let bad_srt = format!("1\n00:00:01,000 --> bad {}\nHi\n", "y".repeat(200));
+    let err_srt = parse_document(bad_srt.as_bytes(), Format::Srt, 100, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err_srt.contains("line 2:"), "{err_srt}");
+    let snippet_start = err_srt.find("line 2: \"").unwrap() + "line 2: \"".len();
+    let snippet = err_srt[snippet_start..].strip_suffix("\")").unwrap();
+    assert!(snippet.chars().count() <= 120, "len={}", snippet.chars().count());
+
+    let bad_json = "{\n  \"segments\": [\n    {\"start\": }\n  ]\n}";
+    let err_json = parse_document(bad_json.as_bytes(), Format::Json, 100, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err_json.contains("line 3:"), "{err_json}");
+}
+
+#[test]
+fn compact_find_evidence_get_context_get_transcript_and_multi_source_filters() {
+    use youtube_investigator::config::TextContentMode;
+    let dir = TempDir::new().unwrap();
+    let mut settings = fixture_settings(dir.path().join("compact.sqlite3"));
+    settings.mcp_text_content = TextContentMode::Compact;
+    let app = Investigator::new(settings).unwrap();
+
+    // Ingest 9 videos; put 40 matching segments across them.
+    let mut sids = Vec::new();
+    let mut vids = Vec::new();
+    for i in 0..9 {
+        let vid = format!("vid0000000{i}");
+        let mut segs = Vec::new();
+        for j in 0..5 {
+            let start = (j * 5) as f64;
+            segs.push(Segment {
+                start,
+                end: start + 4.0,
+                text: format!("Nvidia chip announcement segment {i}-{j} in briefing."),
+                speaker: None,
+                confidence: None,
+                language: Some("en".into()),
+            });
+        }
+        let r = app
+            .ingest(
+                &vid,
+                "Multi-video corpus",
+                IngestArgs {
+                    segments: Some(segs),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        vids.push(vid);
+        sids.push(r.source_id);
+    }
+
+    // P1.6: 40-hit find_evidence compact < 10 KB, standard/full supported
+    let compact = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nvidia", "limit": 40}),
+    );
+    assert_eq!(compact["isError"], false, "{compact}");
+    assert_eq!(compact["structuredContent"]["format"], "compact");
+    assert_eq!(compact["structuredContent"]["items"].as_array().unwrap().len(), 40);
+    let compact_bytes = serde_json::to_vec(&compact["structuredContent"]).unwrap().len();
+    assert!(compact_bytes < 10_240, "compact_bytes={compact_bytes}");
+
+    let standard = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nvidia", "limit": 5, "format": "standard"}),
+    );
+    assert_eq!(standard["structuredContent"]["format"], "standard");
+    assert!(standard["structuredContent"]["items"][0]["timestamp_url"].is_string());
+
+    let full = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nvidia", "limit": 5, "format": "full"}),
+    );
+    assert_eq!(full["structuredContent"]["format"], "full");
+    assert!(full["structuredContent"]["items"][0]["origin"].is_string());
+
+    let ctx = tool(
+        &app,
+        "get_context",
+        json!({"source_id": sids[0], "start": 0.0, "end": 12.0}),
+    );
+    assert_eq!(ctx["structuredContent"]["format"], "compact");
+    assert_eq!(ctx["structuredContent"]["items"].as_array().unwrap().len(), 3);
+
+    let tr = tool(
+        &app,
+        "get_transcript",
+        json!({"source_id": sids[0]}),
+    );
+    assert_eq!(tr["structuredContent"]["format"], "compact");
+    assert_eq!(tr["structuredContent"]["items"].as_array().unwrap().len(), 5);
+
+    // P1.7: multi-source filters source_ids[] and videos[] on find_evidence and research_results
+    let by_sids = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nvidia", "source_ids": [sids[0], sids[1]], "limit": 50}),
+    );
+    assert_eq!(by_sids["structuredContent"]["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(by_sids["structuredContent"]["items"].as_array().unwrap().len(), 10);
+
+    let by_vids = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nvidia", "videos": [vids[2], vids[3], vids[4]], "limit": 50}),
+    );
+    assert_eq!(by_vids["structuredContent"]["videos"].as_array().unwrap().len(), 3);
+    assert_eq!(by_vids["structuredContent"]["items"].as_array().unwrap().len(), 15);
+
+    let rr_sids = tool(
+        &app,
+        "research_results",
+        json!({"request": {"query": "Nvidia", "source_ids": [sids[0], sids[2]], "limit": 50}}),
+    );
+    assert_eq!(rr_sids["structuredContent"]["total"], 10);
+
+    let rr_vids = tool(
+        &app,
+        "research_results",
+        json!({"request": {"query": "Nvidia", "videos": [vids[5], vids[6]], "sort": "time", "limit": 50}}),
+    );
+    assert_eq!(rr_vids["structuredContent"]["total"], 10);
+}
+
+#[test]
+fn search_totals_case_sensitive_alternatives_and_fuzzy_matching() {
+    use youtube_investigator::config::TextContentMode;
+    let dir = TempDir::new().unwrap();
+    let mut settings = fixture_settings(dir.path().join("search_plus.sqlite3"));
+    settings.mcp_text_content = TextContentMode::Compact;
+    let app = Investigator::new(settings).unwrap();
+
+    // P2.10: >100 matching segments reports true total (135) instead of capped 100.
+    let mut many = Vec::new();
+    for i in 0..135 {
+        let st = i as f64;
+        many.push(Segment {
+            start: st,
+            end: st + 0.5,
+            text: format!("Budget item number {i}"),
+            speaker: None,
+            confidence: None,
+            language: None,
+        });
+    }
+    app.ingest(
+        "many0000001",
+        "Many cues",
+        IngestArgs {
+            segments: Some(many),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rr_fast = tool(
+        &app,
+        "research_results",
+        json!({"request": {"query": "Budget", "limit": 20}}),
+    );
+    assert_eq!(rr_fast["structuredContent"]["total"], 135);
+    assert_eq!(rr_fast["structuredContent"]["truncated"], true);
+    assert_eq!(rr_fast["structuredContent"]["next_offset"], 20);
+
+    let rr_end = tool(
+        &app,
+        "research_results",
+        json!({"request": {"query": "Budget", "limit": 20, "offset": 80}}),
+    );
+    assert_eq!(rr_end["structuredContent"]["total"], 135);
+    assert_eq!(rr_end["structuredContent"]["truncated"], true);
+    assert_eq!(rr_end["structuredContent"]["partial"], true);
+    assert_eq!(rr_end["structuredContent"]["next_offset"], serde_json::Value::Null);
+
+    let rr_slow = tool(
+        &app,
+        "research_results",
+        json!({"request": {"query": "Budget", "sort": "time", "limit": 20}}),
+    );
+    assert_eq!(rr_slow["structuredContent"]["total"], 135);
+    assert_eq!(rr_slow["structuredContent"]["truncated"], true);
+
+    // P2.15 + P3.18: Per-term case sensitivity & Fuzzy ASR variants
+    let segs = vec![
+        Segment { start: 0.0, end: 2.0, text: "Serviciul Român de Informații".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 2.0, end: 4.0, text: "Raport SRI despre buget".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 4.0, end: 6.0, text: "El a sri ceva gresit".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 6.0, end: 8.0, text: "Modelul Deep Seek rulează local".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 8.0, end: 10.0, text: "ASR a scris DeepC aici".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 10.0, end: 12.0, text: "Nicușordan a comentat bugetul".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 12.0, end: 14.0, text: "Nicusordan fara diacritice".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 14.0, end: 16.0, text: "Unrelated debate deeply".into(), speaker: None, confidence: None, language: None },
+    ];
+    let r2 = app
+        .ingest(
+            "fuzzy000001",
+            "ASR variants",
+            IngestArgs {
+                segments: Some(segs),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let per_term = tool(
+        &app,
+        "find_evidence",
+        json!({
+            "query": "Serviciul Român",
+            "source_id": r2.source_id,
+            "match": "any",
+            "alternatives": [{"term": "SRI", "case_sensitive": true}]
+        }),
+    );
+    assert_eq!(per_term["isError"], false, "{per_term}");
+    assert_eq!(per_term["structuredContent"]["items"].as_array().unwrap().len(), 2);
+    assert!(per_term["structuredContent"].get("warnings").is_none());
+
+    // Also test per-term case_sensitive alternative via research_results across word modes.
+    for wm in ["exact", "prefix", "romanian", "substring"] {
+        let rr_alt = tool(
+            &app,
+            "research_results",
+            json!({
+                "request": {
+                    "query": "Serviciul Român",
+                    "source_id": r2.source_id,
+                    "match": "any",
+                    "word_mode": wm,
+                    "alternatives": [{"term": "SRI", "case_sensitive": true}]
+                }
+            }),
+        );
+        assert_eq!(rr_alt["isError"], false, "{wm}: {rr_alt}");
+        assert_eq!(rr_alt["structuredContent"]["total"], 2, "{wm}: {rr_alt}");
+        assert!(rr_alt["structuredContent"].get("warnings").is_none(), "{wm}");
+    }
+
+    let fuzzy_ds_off = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Deepseek", "source_id": r2.source_id, "fuzzy": false}),
+    );
+    assert_eq!(fuzzy_ds_off["structuredContent"]["items"].as_array().unwrap().len(), 0);
+
+    let fuzzy_nd_off = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nicușor Dan", "source_id": r2.source_id, "fuzzy": false}),
+    );
+    assert_eq!(fuzzy_nd_off["structuredContent"]["items"].as_array().unwrap().len(), 0);
+
+    let fuzzy_ds = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Deepseek", "source_id": r2.source_id, "fuzzy": true}),
+    );
+    assert_eq!(fuzzy_ds["isError"], false, "{fuzzy_ds}");
+    let ds_items = fuzzy_ds["structuredContent"]["items"].as_array().unwrap();
+    assert_eq!(ds_items.len(), 2, "{fuzzy_ds}");
+
+    let fuzzy_deep_seek = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Deep Seek", "source_id": r2.source_id, "fuzzy": true}),
+    );
+    assert_eq!(fuzzy_deep_seek["structuredContent"]["items"].as_array().unwrap().len(), 2);
+
+    let fuzzy_nd = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nicușor Dan", "source_id": r2.source_id, "fuzzy": true}),
+    );
+    assert_eq!(fuzzy_nd["isError"], false, "{fuzzy_nd}");
+    assert_eq!(fuzzy_nd["structuredContent"]["items"].as_array().unwrap().len(), 2);
+
+    let rr_fuzzy = tool(
+        &app,
+        "research_results",
+        json!({"request": {"query": "Nicușor Dan", "source_id": r2.source_id, "fuzzy": true}}),
+    );
+    assert_eq!(rr_fuzzy["structuredContent"]["total"], 2);
+
+    let r3 = app
+        .ingest(
+            "fuzzy000003",
+            "ASR reverse variants",
+            IngestArgs {
+                segments: Some(vec![
+                    Segment { start: 0.0, end: 2.0, text: "Forma Deep C apare aici.".into(), speaker: None, confidence: None, language: None },
+                    Segment { start: 2.0, end: 4.0, text: "Intervenția lui Nicușor Dan despre proiect.".into(), speaker: None, confidence: None, language: None },
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let fuzzy_deep_c = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Deepseek", "source_id": r3.source_id, "fuzzy": true}),
+    );
+    assert_eq!(fuzzy_deep_c["structuredContent"]["items"].as_array().unwrap().len(), 1);
+    let fuzzy_nd_rev = tool(
+        &app,
+        "find_evidence",
+        json!({"query": "Nicușordan", "source_id": r3.source_id, "fuzzy": true}),
+    );
+    assert_eq!(fuzzy_nd_rev["structuredContent"]["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn analyze_compact_dedup_exact_casefold_audit_findings_sources_investigations_exports() {
+    use youtube_investigator::config::TextContentMode;
+    let dir = TempDir::new().unwrap();
+    let mut settings = fixture_settings(dir.path().join("p2_p3.sqlite3"));
+    settings.mcp_text_content = TextContentMode::Compact;
+    let app = Investigator::new(settings).unwrap();
+
+    // P2.9 + P3.17: analyze compact + repeated_quotes exact_casefold
+    let mut segs = Vec::new();
+    segs.push(Segment {
+        start: 0.0,
+        end: 3.0,
+        text: "Declarația lui Nicușor Dan despre buget.".into(),
+        speaker: None,
+        confidence: None,
+        language: None,
+    });
+    segs.push(Segment {
+        start: 3.0,
+        end: 6.0,
+        text: "declarația lui nicușor dan despre buget.".into(),
+        speaker: None,
+        confidence: None,
+        language: None,
+    });
+    for i in 2..10 {
+        let st = (i * 3) as f64;
+        segs.push(Segment {
+            start: st,
+            end: st + 2.0,
+            text: format!("Pasaj fără entități {i}."),
+            speaker: None,
+            confidence: None,
+            language: None,
+        });
+    }
+    let rec = app
+        .ingest(
+            "abcdefghijk",
+            "Analyze test",
+            IngestArgs {
+                segments: Some(segs),
+                published_at: Some("2025-05-01T10:00:00Z".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let eids: Vec<String> = (1..=10).map(|i| format!("{}:{i}", rec.source_id)).collect();
+    let an = tool(
+        &app,
+        "analyze",
+        json!({
+            "request": {
+                "evidence_ids": eids,
+                "entities": [{"name": "Nicușor Dan", "kind": "person", "aliases": ["Nicușor"]}],
+                "format": "compact"
+            }
+        }),
+    );
+    assert_eq!(an["isError"], false, "{an}");
+    let sc = &an["structuredContent"];
+    assert!(sc.get("timeline").is_none(), "publication-only timeline should be omitted: {sc}");
+    let claims = sc["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 2, "claims without mentions should be omitted");
+    assert_eq!(claims[0]["evidence_id"], "0:1");
+    assert_eq!(claims[0]["mentions"].as_array().unwrap().len(), 1, "same-offset alias should be deduped");
+    assert_eq!(claims[0]["mentions"][0]["text"], "Nicușor Dan");
+    let repeats = sc["repeated_quotes"].as_array().unwrap();
+    assert_eq!(repeats[0]["kind"], "exact_casefold");
+
+    // 96-citation set in analyze compact stays well under 16 KB when passages don't duplicate/conflict.
+    let subjects = [
+        "ministerul energiei electrice",
+        "consiliul județean local",
+        "administrația drumurilor publice",
+        "direcția apelor minerale",
+        "autoritatea portuară maritimă",
+        "agenția spațială civilă",
+        "inspectoratul școlar regional",
+        "comisia pieței interne",
+        "institutul cercetării fundamentale",
+        "compania transportului feroviar",
+        "fondul dezvoltării rurale",
+        "camera comerțului exterior",
+    ];
+    let actions = [
+        "extinde capacitatea",
+        "reduce costurile",
+        "revizuiește planul",
+        "modifică regulamentul",
+        "optimizează fluxul",
+        "actualizează normele",
+        "clarifică procedura",
+        "reorganizează structura",
+    ];
+    let segs96: Vec<Segment> = (0..96)
+        .map(|i| {
+            let g = i / actions.len();
+            let t = i % actions.len();
+            let subj = subjects[g];
+            let act = actions[t];
+            Segment {
+                start: (i * 5) as f64,
+                end: (i * 5 + 4) as f64,
+                text: if t == 0 {
+                    format!("Nicușor Dan observă {subj}.")
+                } else {
+                    format!("Structura {subj} {act}.")
+                },
+                speaker: None,
+                confidence: None,
+                language: None,
+            }
+        })
+        .collect();
+    let rec96 = app
+        .ingest(
+            "analyze0096",
+            "96-citation set",
+            IngestArgs {
+                segments: Some(segs96),
+                published_at: Some("2025-05-01T10:00:00Z".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let eids96: Vec<String> = (1..=96).map(|i| format!("{}:{i}", rec96.source_id)).collect();
+    let an96 = tool(
+        &app,
+        "analyze",
+        json!({
+            "request": {
+                "evidence_ids": eids96,
+                "entities": [{"name": "Nicușor Dan", "kind": "person", "aliases": ["Nicușor"]}],
+                "format": "compact"
+            }
+        }),
+    );
+    let sc96 = &an96["structuredContent"];
+    assert!(sc96.get("timeline").is_none());
+    assert_eq!(sc96["claims"].as_array().unwrap().len(), 12);
+    let sz96 = serde_json::to_vec(sc96).unwrap().len();
+    assert!(sz96 < 16_384, "96-citation analyze compact size={sz96}");
+
+    // When a passage contains a claim date, compact analyze retains timeline with source_index:ordinal IDs.
+    let rec_dated = app
+        .ingest(
+            "analyzedate",
+            "Analyze dated claim",
+            IngestArgs {
+                segments: Some(vec![Segment {
+                    start: 0.0,
+                    end: 4.0,
+                    text: "În 2024 Nicușor Dan a aprobat planul.".into(),
+                    speaker: None,
+                    confidence: None,
+                    language: None,
+                }]),
+                published_at: Some("2025-05-01T10:00:00Z".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let an_dated = tool(
+        &app,
+        "analyze",
+        json!({
+            "request": {
+                "evidence_ids": [format!("{}:1", rec_dated.source_id)],
+                "entities": [{"name": "Nicușor Dan", "kind": "person"}],
+                "format": "compact"
+            }
+        }),
+    );
+    let tl = an_dated["structuredContent"]["timeline"].as_array().unwrap();
+    assert!(!tl.is_empty(), "{an_dated}");
+    assert!(tl.iter().all(|e| e["evidence_id"] == "0:1"), "{tl:?}");
+    assert!(tl.iter().any(|e| e["kind"] == "claim" && e["date"] == "2024"), "{tl:?}");
+
+    // P2.11: audit_citations expected vs supplied + text + accent_insensitive
+    let aud_mismatch = tool(
+        &app,
+        "audit_citations",
+        json!({
+            "request": {
+                "claims": [{
+                    "text": "Test",
+                    "citations": [{
+                        "evidence_id": format!("{}:1", rec.source_id),
+                        "start": 99.0,
+                        "quote": "Nicusor Dan"
+                    }]
+                }]
+            }
+        }),
+    );
+    let cit_res = &aud_mismatch["structuredContent"]["claims"][0]["citations"][0];
+    assert_eq!(cit_res["status"], "mismatch");
+    assert_eq!(cit_res["text"], "Declarația lui Nicușor Dan despre buget.");
+    let mm = cit_res["mismatches"].as_array().unwrap();
+    assert_eq!(mm[0], json!({"field": "start", "expected": 0.0, "supplied": 99.0}));
+    assert_eq!(mm[1]["field"], "quote");
+
+    let aud_accent = tool(
+        &app,
+        "audit_citations",
+        json!({
+            "request": {
+                "accent_insensitive": true,
+                "claims": [{
+                    "text": "Test",
+                    "citations": [{
+                        "evidence_id": format!("{}:1", rec.source_id),
+                        "quote": "Declaratia lui Nicusor Dan"
+                    }]
+                }]
+            }
+        }),
+    );
+    assert_eq!(aud_accent["structuredContent"]["claims"][0]["citations"][0]["status"], "quote_matched");
+
+    // P2.13 & P2.12: submit_finding citation echo + review_finding self-withdraw
+    let sub = tool(
+        &app,
+        "submit_finding",
+        json!({
+            "request": {
+                "kind": "claim",
+                "statement": "Budget statement",
+                "evidence_ids": [format!("{}:1", rec.source_id)],
+                "model": "m",
+                "method": "manual",
+                "version": "1"
+            }
+        }),
+    );
+    assert_eq!(
+        sub["structuredContent"]["citations"],
+        json!([{
+            "evidence_id": format!("{}:1", rec.source_id),
+            "start": 0.0,
+            "text": "Declarația lui Nicușor Dan despre buget."
+        }])
+    );
+    let fid = sub["structuredContent"]["finding_id"].as_str().unwrap();
+    assert!(error_text(&tool(
+        &app,
+        "review_finding",
+        json!({"request": {"finding_id": fid, "axis": "quotation", "verdict": "supported", "reason": "self"}})
+    ))
+    .contains("An independent reviewer is required"));
+    let withdraw = tool(
+        &app,
+        "review_finding",
+        json!({"request": {"finding_id": fid, "axis": "quotation", "verdict": "withdrawn", "reason": "retracted"}}),
+    );
+    assert_eq!(withdraw["isError"], false, "{withdraw}");
+
+    // P3.21: export_evidence markdown omits provenance JSON by default
+    let exp_def = tool(
+        &app,
+        "export_evidence",
+        json!({"request": {"confirm": true, "evidence_ids": [format!("{}:1", rec.source_id)], "format": "markdown"}}),
+    );
+    let md_def = exp_def["structuredContent"]["content"].as_str().unwrap();
+    assert!(!md_def.contains("extraction_method"), "{md_def}");
+    let exp_full = tool(
+        &app,
+        "export_evidence",
+        json!({"request": {"confirm": true, "evidence_ids": [format!("{}:1", rec.source_id)], "format": "markdown", "include_provenance": true}}),
+    );
+    let md_full = exp_full["structuredContent"]["content"].as_str().unwrap();
+    assert!(md_full.contains("extraction_method"), "{md_full}");
+
+    // P2.14: list_sources pagination (25 sources)
+    for i in 0..25 {
+        app.ingest(
+            &format!("srcpag{i:05}"),
+            "Paginate",
+            IngestArgs {
+                segments: Some(vec![Segment {
+                    start: 0.0,
+                    end: (i + 1) as f64,
+                    text: format!("Item {i}"),
+                    speaker: None,
+                    confidence: None,
+                    language: None,
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let page1 = tool(&app, "list_sources", json!({"view": "summary"}));
+    assert_eq!(page1["structuredContent"]["total"], 28);
+    assert_eq!(page1["structuredContent"]["next_offset"], 20);
+    assert_eq!(page1["structuredContent"]["result"].as_array().unwrap().len(), 20);
+    assert!(page1["structuredContent"]["result"][0]["added_at"].is_string());
+    assert!(page1["structuredContent"]["result"][0]["last_end"].is_f64());
+    let page2 = tool(&app, "list_sources", json!({"view": "summary", "offset": 20}));
+    assert_eq!(page2["structuredContent"]["total"], 28);
+    assert_eq!(page2["structuredContent"]["next_offset"], serde_json::Value::Null);
+    assert_eq!(page2["structuredContent"]["result"].as_array().unwrap().len(), 8);
+
+    // P3.16: start_investigation Pacific timezone label + daily_budget=0
+    let inv = tool(
+        &app,
+        "start_investigation",
+        json!({"queries": ["revenue"], "daily_budget": 0}),
+    );
+    assert_eq!(inv["isError"], false, "{inv}");
+    assert!(inv["structuredContent"]["day_timezone"]
+        .as_str()
+        .unwrap()
+        .contains("Pacific"));
+    assert_eq!(inv["structuredContent"]["daily_budget"], 0);
+    let resumed = tool(
+        &app,
+        "resume_investigation",
+        json!({"investigation_id": inv["structuredContent"]["investigation_id"]}),
+    );
+    assert_eq!(resumed["structuredContent"]["state"], "budget_exhausted");
+    assert_eq!(resumed["structuredContent"]["shared_spent"], 0);
+
+    // P3.20: Schema refusal names versions
+    let newer_db = Connection::open_in_memory().unwrap();
+    newer_db.pragma_update(None, "user_version", 14).unwrap();
+    let msg14 = migrate(&newer_db).unwrap_err().to_string();
+    assert!(
+        msg14.contains("database schema 14 is newer than this binary supports (13)"),
+        "{msg14}"
+    );
+    let older_db = Connection::open_in_memory().unwrap();
+    older_db.pragma_update(None, "user_version", 11).unwrap();
+    let msg11 = migrate(&older_db).unwrap_err().to_string();
+    assert!(
+        msg11.contains("database schema 11 is older than this binary supports"),
+        "{msg11}"
+    );
 }

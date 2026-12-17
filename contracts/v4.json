@@ -173,36 +173,31 @@
       },
       "isError": false,
       "structuredContent": {
-        "result": [
-          {
-            "origin": "Synthetic fixture only",
-            "channel": null,
-            "title": null,
-            "published_at": null,
-            "language": "en",
-            "languages": null,
-            "extraction_method": "import",
-            "track_id": null,
-            "model": null,
-            "model_revision": null,
-            "acquisition": null,
-            "start": 12.5,
-            "end": 18.0,
-            "text": "  The fictional budget doubled.  ",
-            "speaker": "Demo",
-            "confidence": 0.75,
-            "evidence_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10:1",
-            "source_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10",
-            "video": "abcdefghijk",
-            "video_id": "abcdefghijk",
-            "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
-            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
-            "added": "2026-12-16T17:52:46.096925+00:00",
-            "extracted_at": "2026-12-16T17:52:46.096925+00:00",
-            "verification_status": "unverified",
-            "related_entities": [],
-            "related_claims": []
-          }
+        "format": "compact",
+        "verification_status": "unverified",
+        "sources": [
+          "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10"
+        ],
+        "videos": [
+          "abcdefghijk"
+        ],
+        "columns": [
+          "source_index",
+          "ordinal",
+          "start",
+          "end",
+          "text",
+          "url"
+        ],
+        "items": [
+          [
+            0,
+            1,
+            12.5,
+            18.0,
+            "  The fictional budget doubled.  ",
+            "https://youtu.be/abcdefghijk?t=12"
+          ]
         ]
       }
     },
@@ -251,36 +246,31 @@
       },
       "isError": false,
       "structuredContent": {
-        "result": [
-          {
-            "origin": "Synthetic fixture only",
-            "channel": null,
-            "title": null,
-            "published_at": null,
-            "language": "ro",
-            "languages": null,
-            "extraction_method": "import",
-            "track_id": null,
-            "model": null,
-            "model_revision": null,
-            "acquisition": null,
-            "start": 18.0,
-            "end": 24.0,
-            "text": "Bugetul rămâne incert.",
-            "speaker": null,
-            "confidence": null,
-            "evidence_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10:3",
-            "source_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10",
-            "video": "abcdefghijk",
-            "video_id": "abcdefghijk",
-            "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
-            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=18s",
-            "added": "2026-12-16T17:52:46.096925+00:00",
-            "extracted_at": "2026-12-16T17:52:46.096925+00:00",
-            "verification_status": "unverified",
-            "related_entities": [],
-            "related_claims": []
-          }
+        "format": "compact",
+        "verification_status": "unverified",
+        "sources": [
+          "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10"
+        ],
+        "videos": [
+          "abcdefghijk"
+        ],
+        "columns": [
+          "source_index",
+          "ordinal",
+          "start",
+          "end",
+          "text",
+          "url"
+        ],
+        "items": [
+          [
+            0,
+            3,
+            18.0,
+            24.0,
+            "Bugetul rămâne incert.",
+            "https://youtu.be/abcdefghijk?t=18"
+          ]
         ]
       }
     },
@@ -355,7 +345,19 @@
       },
       "isError": false,
       "structuredContent": {
-        "result": []
+        "format": "compact",
+        "verification_status": "unverified",
+        "sources": [],
+        "videos": [],
+        "columns": [
+          "source_index",
+          "ordinal",
+          "start",
+          "end",
+          "text",
+          "url"
+        ],
+        "items": []
       }
     },
     {
@@ -366,6 +368,50 @@
       },
       "isError": true,
       "structuredContent": null
+    },
+    {
+      "name": "find_evidence",
+      "arguments": {
+        "query": "doubled",
+        "source_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10",
+        "format": "full"
+      },
+      "isError": false,
+      "structuredContent": {
+        "format": "full",
+        "verification_status": "unverified",
+        "items": [
+          {
+            "origin": "Synthetic fixture only",
+            "channel": null,
+            "title": null,
+            "published_at": null,
+            "language": "en",
+            "languages": null,
+            "extraction_method": "import",
+            "track_id": null,
+            "model": null,
+            "model_revision": null,
+            "acquisition": null,
+            "start": 12.5,
+            "end": 18.0,
+            "text": "  The fictional budget doubled.  ",
+            "speaker": "Demo",
+            "confidence": 0.75,
+            "evidence_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10:1",
+            "source_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10",
+            "video": "abcdefghijk",
+            "video_id": "abcdefghijk",
+            "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "added": "2026-12-16T17:52:46.096925+00:00",
+            "extracted_at": "2026-12-16T17:52:46.096925+00:00",
+            "verification_status": "unverified",
+            "related_entities": [],
+            "related_claims": []
+          }
+        ]
+      }
     }
   ]
 }

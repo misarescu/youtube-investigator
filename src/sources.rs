@@ -28,18 +28,42 @@ pub fn iso_micros(dt: Timestamp) -> String {
 }
 
 pub fn read_snapshot(db: &Connection, source_id: Option<&str>) -> Result<String> {
+    read_snapshot_sources(db, source_id, None)
+}
+
+pub fn read_snapshot_sources(
+    db: &Connection,
+    source_id: Option<&str>,
+    source_ids: Option<&[String]>,
+) -> Result<String> {
     let stamp = iso_micros(now_utc());
-    let Some(sid) = source_id else {
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(sid) = source_id {
+        ids.push(validate_source_id(sid)?);
+    }
+    if let Some(sids) = source_ids {
+        for sid in sids {
+            let valid = validate_source_id(sid)?;
+            if !ids.contains(&valid) {
+                ids.push(valid);
+            }
+        }
+    }
+    if ids.is_empty() {
         return Ok(stamp);
-    };
-    let sid = validate_source_id(sid)?;
-    db.execute_batch("BEGIN")?;
+    }
+    if db.is_autocommit() {
+        db.execute_batch("BEGIN")?;
+    }
     let sql = format!("SELECT 1 FROM sources s WHERE s.id=? AND {ACTIVE}");
-    let exists: Option<i64> = db
-        .query_row(&sql, rusqlite::params![sid, &stamp], |r| r.get(0))
-        .ok();
-    if exists.is_none() {
-        return Err(Error::source_unavailable("Source unavailable or expired"));
+    let mut stmt = db.prepare(&sql)?;
+    for sid in ids {
+        let exists: Option<i64> = stmt
+            .query_row(rusqlite::params![sid, &stamp], |r| r.get(0))
+            .ok();
+        if exists.is_none() {
+            return Err(Error::source_unavailable("Source unavailable or expired"));
+        }
     }
     Ok(stamp)
 }
@@ -83,6 +107,8 @@ pub struct Source {
     pub refreshed_at: Option<String>,
     pub refresh_after: Option<String>,
     pub expires_at: Option<String>,
+    #[serde(skip)]
+    pub last_end: Option<f64>,
 }
 
 impl Source {
@@ -96,6 +122,8 @@ impl Source {
             "language": self.language,
             "languages": self.languages,
             "segments": self.segments,
+            "added_at": self.added,
+            "last_end": self.last_end,
         })
     }
 }
@@ -225,6 +253,29 @@ impl Sources {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Source>> {
+        let (rows, _) = self.list_sources_page(
+            video,
+            source_id,
+            extraction_method,
+            added_after,
+            added_before,
+            limit,
+            offset,
+        )?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_sources_page(
+        &self,
+        video: Option<&str>,
+        source_id: Option<&str>,
+        extraction_method: Option<&str>,
+        added_after: Option<&str>,
+        added_before: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Source>, i64)> {
         let limit = validate_limit(limit)? as i64;
         let offset = validate_offset(offset)? as i64;
         let mut conditions = vec![ACTIVE.to_string()];
@@ -271,105 +322,119 @@ impl Sources {
             conditions.push("julianday(s.added)<julianday(?)".into());
             params.push(b.format_utc("+00:00"));
         }
+        let where_clause = conditions.join(" AND ");
+        let count_sql = format!("SELECT count(*) FROM sources s WHERE {where_clause}");
         let sql = format!(
             "SELECT s.id,s.video,s.added,s.origin,s.language,s.languages,\
              s.channel,s.title,s.published_at,s.extraction_method,s.track_id,s.model,\
              s.model_revision,s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,s.chapters,\
-             (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments \
-             FROM sources s WHERE {} ORDER BY s.added DESC,s.id LIMIT ? OFFSET ?",
-            conditions.join(" AND ")
+             (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments,\
+             (SELECT max(p.end) FROM passages p WHERE p.source_id=s.id) last_end \
+             FROM sources s WHERE {where_clause} ORDER BY s.added DESC,s.id LIMIT ? OFFSET ?"
         );
         let db = self.store.connect()?;
-        let stamp = read_snapshot(&db, source_id)?;
-        let mut all_params: Vec<rusqlite::types::Value> = Vec::new();
-        all_params.push(rusqlite::types::Value::Text(stamp));
-        for p in params {
-            all_params.push(rusqlite::types::Value::Text(p));
+        if db.is_autocommit() {
+            db.execute_batch("BEGIN")?;
         }
+        let stamp = read_snapshot(&db, source_id)?;
+        let mut count_params: Vec<rusqlite::types::Value> = Vec::with_capacity(params.len() + 1);
+        count_params.push(rusqlite::types::Value::Text(stamp.clone()));
+        for p in &params {
+            count_params.push(rusqlite::types::Value::Text(p.clone()));
+        }
+        let total: i64 = db.query_row(&count_sql, params_from_iter(count_params.iter()), |r| r.get(0))?;
+
+        let mut all_params = count_params;
         all_params.push(rusqlite::types::Value::Integer(limit));
         all_params.push(rusqlite::types::Value::Integer(offset));
-        let mut stmt = db.prepare(&sql)?;
         let mut out = Vec::new();
-        let rows = stmt.query_map(params_from_iter(all_params.iter()), |r| {
-            let raw_langs: Option<String> = r.get(5)?;
-            let raw_acq: Option<String> = r.get(16)?;
-            let raw_ch: String = r.get(17)?;
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                raw_langs,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, String>(9)?,
-                r.get::<_, Option<String>>(10)?,
-                r.get::<_, Option<String>>(11)?,
-                r.get::<_, Option<String>>(12)?,
-                r.get::<_, Option<String>>(13)?,
-                r.get::<_, Option<String>>(14)?,
-                r.get::<_, Option<String>>(15)?,
-                raw_acq,
-                raw_ch,
-                r.get::<_, i64>(18)?,
-            ))
-        })?;
-        for row in rows {
-            let (
-                source_id,
-                video_id,
-                added,
-                origin,
-                language,
-                raw_langs,
-                channel,
-                title,
-                published_at,
-                extraction_method,
-                track_id,
-                model,
-                model_revision,
-                refreshed_at,
-                refresh_after,
-                expires_at,
-                raw_acq,
-                raw_ch,
-                segments,
-            ) = row?;
-            let languages: Option<Vec<String>> = match raw_langs {
-                Some(s) => Some(serde_json::from_str(&s).unwrap_or_default()),
-                None => None,
-            };
-            let acquisition: Option<Acquisition> = match raw_acq {
-                Some(s) => serde_json::from_str(&s).ok(),
-                None => None,
-            };
-            let chapters: Vec<Chapter> = serde_json::from_str(&raw_ch).unwrap_or_default();
-            out.push(Source {
-                origin,
-                channel,
-                title,
-                published_at,
-                language,
-                languages,
-                extraction_method,
-                track_id,
-                model,
-                model_revision,
-                acquisition,
-                source_id,
-                video_id,
-                added,
-                segments,
-                chapters,
-                refreshed_at,
-                refresh_after,
-                expires_at,
-            });
+        {
+            let mut stmt = db.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(all_params.iter()), |r| {
+                let raw_langs: Option<String> = r.get(5)?;
+                let raw_acq: Option<String> = r.get(16)?;
+                let raw_ch: String = r.get(17)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    raw_langs,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, Option<String>>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                    raw_acq,
+                    raw_ch,
+                    r.get::<_, i64>(18)?,
+                    r.get::<_, Option<f64>>(19)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    source_id,
+                    video_id,
+                    added,
+                    origin,
+                    language,
+                    raw_langs,
+                    channel,
+                    title,
+                    published_at,
+                    extraction_method,
+                    track_id,
+                    model,
+                    model_revision,
+                    refreshed_at,
+                    refresh_after,
+                    expires_at,
+                    raw_acq,
+                    raw_ch,
+                    segments,
+                    last_end,
+                ) = row?;
+                let languages: Option<Vec<String>> = match raw_langs {
+                    Some(s) => Some(serde_json::from_str(&s).unwrap_or_default()),
+                    None => None,
+                };
+                let acquisition: Option<Acquisition> = match raw_acq {
+                    Some(s) => serde_json::from_str(&s).ok(),
+                    None => None,
+                };
+                let chapters: Vec<Chapter> = serde_json::from_str(&raw_ch).unwrap_or_default();
+                out.push(Source {
+                    origin,
+                    channel,
+                    title,
+                    published_at,
+                    language,
+                    languages,
+                    extraction_method,
+                    track_id,
+                    model,
+                    model_revision,
+                    acquisition,
+                    source_id,
+                    video_id,
+                    added,
+                    segments,
+                    chapters,
+                    refreshed_at,
+                    refresh_after,
+                    expires_at,
+                    last_end,
+                });
+            }
         }
-        Ok(out)
+        let _ = db.execute_batch("ROLLBACK");
+        Ok((out, total))
     }
 
     pub fn inspect(&self, source_id: &str) -> Result<Source> {
