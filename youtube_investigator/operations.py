@@ -69,6 +69,30 @@ def _coverage(result: dict) -> dict[str, int]:
     }
 
 
+def refused(store: Store) -> None:
+    """Record a call to a tool the caller may not use, within the same request window.
+
+    The requested name is never stored.
+    """
+    actor = store.settings.agent_name
+    limit = store.settings.actor_requests_per_minute
+    with closing(store.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if (
+            limit
+            and db.execute(
+                "SELECT count(*) FROM audit_log WHERE actor=? AND created>datetime('now','-60 seconds')",
+                (actor,),
+            ).fetchone()[0]
+            >= limit
+        ):
+            return
+        db.execute(
+            "INSERT INTO audit_log(actor,operation,outcome,elapsed_ms) VALUES(?,'refused','error',0)",
+            (actor,),
+        )
+
+
 def measured(store: Store, operation: str, call: Callable):
     actor = store.settings.agent_name
     limit = store.settings.actor_requests_per_minute

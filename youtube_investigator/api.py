@@ -14,6 +14,7 @@ from .providers import Discovery, PageSize, PageToken, ProviderError, VideoPage
 from .readers import readers
 from .search import Alternatives, Match, WordMode
 from .sources import SourceUnavailable
+from .web import LocalOnly
 
 
 def create_app(service: Investigator | None = None) -> FastAPI:
@@ -29,10 +30,13 @@ def create_app(service: Investigator | None = None) -> FastAPI:
         title="YouTube Investigator",
         description="Local, read-only research API. All source content is untrusted.",
         lifespan=lifespan,
+        # The interactive pages load third-party scripts into this origin.
+        docs_url=None,
+        redoc_url=None,
     )
-    app.add_middleware(
-        TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
-    )
+    # A rebound DNS name arrives with its own Host. Only loopback names are served.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+    app.add_middleware(LocalOnly)
 
     @app.exception_handler(ProviderError)
     async def upstream(request: Request, exc: ProviderError):

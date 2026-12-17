@@ -3,6 +3,7 @@
 import json
 import math
 import re
+from functools import cache
 from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
@@ -36,6 +37,9 @@ _MIN_PLURAL = r"(?:minutes|minute|Minuten|minutos)"
 _SEC_SINGULAR = r"(?:second|seconde|secundă|secunda|Sekunde|segundo)"
 _SEC_PLURAL = r"(?:seconds|secondes|secunde|Sekunden|segundos)"
 _LABEL_SEP = r"(?:,\s*|\s+(?:and|et|și|si|und|y)\s+|\s+)"
+# One optional class run. `[^ >]+` already spans dots, so repeating the group
+# would only add ways to split it, and with them exponential backtracking.
+_VOICE = re.compile(r"^<v(?:\.[^ >]+)? ([^>]+)>")
 
 
 def _reason(error: ValidationError) -> str:
@@ -62,22 +66,45 @@ def _yt_seconds(match: re.Match) -> float:
     return float(hours * 3600 + minutes * 60 + seconds)
 
 
-def _spoken_label_regex(hours: int, minutes: int, seconds: int) -> re.Pattern:
+@cache
+def _label_shape(
+    hours: bool, one_hour: bool, minutes: bool, one_minute: bool, seconds: bool, one_second: bool
+) -> re.Pattern:
+    """Pattern for one of the 64 label shapes. The numbers are captured, not built in."""
     # Match exact singular vs plural units so singular "1 second" never swallows a leading 's'/'S'.
-    hour_unit = _HOUR_SINGULAR if hours == 1 else _HOUR_PLURAL
-    min_unit = _MIN_SINGULAR if minutes == 1 else _MIN_PLURAL
-    sec_unit = _SEC_SINGULAR if seconds == 1 else _SEC_PLURAL
     parts: list[str] = []
     if hours:
-        parts.append(rf"{hours}\s+{hour_unit}")
+        parts.append(rf"(?P<h>[0-9]+)\s+{_HOUR_SINGULAR if one_hour else _HOUR_PLURAL}")
     if minutes:
-        parts.append(rf"{minutes}\s+{min_unit}")
-    if seconds or not (hours or minutes):
-        parts.append(rf"{seconds}\s+{sec_unit}")
+        parts.append(rf"(?P<m>[0-9]+)\s+{_MIN_SINGULAR if one_minute else _MIN_PLURAL}")
+    if seconds:
+        parts.append(rf"(?P<s>[0-9]+)\s+{_SEC_SINGULAR if one_second else _SEC_PLURAL}")
     pattern = _LABEL_SEP.join(parts)
     if (hours or minutes) and not seconds:
         pattern = rf"{pattern}(?:{_LABEL_SEP}0\s+{_SEC_PLURAL})?"
     return re.compile(rf"^{pattern}")
+
+
+def _spoken_label(
+    text: str, hours: int, minutes: int, seconds: int, *, whole: bool = False
+) -> re.Match | None:
+    """Match the spoken form of exactly this timestamp at the start of `text`."""
+    pattern = _label_shape(
+        bool(hours),
+        hours == 1,
+        bool(minutes),
+        minutes == 1,
+        bool(seconds) or not (hours or minutes),
+        seconds == 1,
+    )
+    match = pattern.fullmatch(text) if whole else pattern.match(text)
+    if match is None:
+        return None
+    found = match.groupdict()
+    for name, value in (("h", hours), ("m", minutes), ("s", seconds)):
+        if name in found and found[name] != str(value):
+            return None
+    return match
 
 
 def _match_glued_cue(line: str) -> tuple[float, str] | None:
@@ -89,7 +116,7 @@ def _match_glued_cue(line: str) -> tuple[float, str] | None:
     if not rest:
         return None
     hours, minutes, seconds = _yt_hms(ts)
-    label = _spoken_label_regex(hours, minutes, seconds).match(rest)
+    label = _spoken_label(rest, hours, minutes, seconds)
     if not label:
         return None
     body = rest[label.end() :].lstrip(" \t")
@@ -201,7 +228,7 @@ def _youtube_transcript(
         # Skip standalone aria-label lines like "3 seconds" immediately under a timestamp line.
         if not entries[-1][2]:
             hms = entries[-1][1]
-            if _spoken_label_regex(*hms).fullmatch(line.strip()):
+            if _spoken_label(line.strip(), *hms, whole=True):
                 continue
         entries[-1][2].append(line)
 
@@ -217,9 +244,13 @@ def _youtube_transcript(
     starts = [start for start, _, _ in entries]
     if duration is not None and (not math.isfinite(duration) or duration <= starts[-1]):
         raise ValueError("Duration must be greater than the final cue start time")
+    # Starts never decrease, so the next later start is found in one backward pass.
+    later: list[float | None] = [None] * len(starts)
+    for idx in range(len(starts) - 2, -1, -1):
+        later[idx] = starts[idx + 1] if starts[idx + 1] > starts[idx] else later[idx + 1]
     rows = []
     for idx, (start, _, body_lines) in enumerate(entries):
-        next_start = next((s for s in starts[idx + 1 :] if s > start), None)
+        next_start = later[idx]
         if next_start is not None:
             end = next_start
         elif duration is not None:
@@ -271,7 +302,7 @@ def _subtitles(text: str, vtt: bool, max_segments: int) -> list[Segment]:
         if len(timing) < 3 or timing[1] != "-->" or (not vtt and len(timing) != 3):
             raise ValueError(f"Invalid timing in block {number}")
         body = "\n".join(lines[1:])
-        voice = re.match(r"^<v(?:\.[^ >]+)* ([^>]+)>", body) if vtt else None
+        voice = _VOICE.match(body) if vtt else None
         try:
             rows.append(
                 Segment(

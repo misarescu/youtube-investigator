@@ -1,4 +1,8 @@
+import os
+import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import BinaryIO, Protocol
 
@@ -16,10 +20,18 @@ class WorkerTranscriber(Transcriber, Protocol):
         ...
 
 
+def _ffmpeg() -> str:
+    # Resolve once to an absolute path, so a relative PATH entry cannot supply the decoder.
+    found = shutil.which("ffmpeg")
+    if not found or not os.path.isabs(found):
+        raise ValueError("Install FFmpeg to import local media")
+    return found
+
+
 def decode(media: BinaryIO, settings: Settings) -> bytes:
     # A seekable descriptor supports MP4 with trailing metadata without accepting URLs or paths.
     command = [
-        "ffmpeg",
+        _ffmpeg(),
         "-nostdin",
         "-v",
         "error",
@@ -45,24 +57,55 @@ def decode(media: BinaryIO, settings: Settings) -> bytes:
         "s16le",
         "pipe:1",
     ]
+    limit = settings.max_media_seconds * 32000
+    deadline = time.monotonic() + settings.decode_timeout
     try:
-        audio = subprocess.run(
+        # The decoder parses untrusted media. It gets no credential, lease or setting.
+        process = subprocess.Popen(
             command,
             stdin=media,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=settings.decode_timeout,
-            check=True,
-        ).stdout
-    except FileNotFoundError:
+            env={"PATH": os.environ.get("PATH", os.defpath)},
+        )
+    except OSError:
         raise ValueError("Install FFmpeg to import local media") from None
+    chunks: list[bytes] = []
+    size = 0
+
+    def drain() -> None:
+        # `-t` follows packet timestamps, which a crafted file can freeze. Count the
+        # bytes here and stop one past the cap.
+        nonlocal size
+        assert process.stdout is not None
+        while size <= limit and (chunk := process.stdout.read1(min(1 << 20, limit + 1 - size))):
+            chunks.append(chunk)
+            size += len(chunk)
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    reader.join(settings.decode_timeout)
+    late = reader.is_alive()
+    if late or size > limit:
+        process.kill()
+    reader.join()
+    assert process.stdout is not None
+    process.stdout.close()
+    try:
+        status = process.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        raise ValueError("Media decode timeout") from None
-    except subprocess.CalledProcessError:
-        raise ValueError("Cannot decode authorized media. Check format and audio track") from None
-    if not audio or len(audio) > settings.max_media_seconds * 32000:
+        process.kill()
+        process.wait()
+        late = True
+    if late:
+        raise ValueError("Media decode timeout")
+    if size > limit:
         raise ValueError("Audio empty or longer than MAX_MEDIA_SECONDS")
-    return audio
+    if status:
+        raise ValueError("Cannot decode authorized media. Check format and audio track")
+    if not size:
+        raise ValueError("Audio empty or longer than MAX_MEDIA_SECONDS")
+    return b"".join(chunks)
 
 
 class Whisper:

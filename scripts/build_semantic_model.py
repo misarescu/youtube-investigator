@@ -8,6 +8,7 @@ from pathlib import Path
 
 from youtube_investigator.search import _fold, _words
 from youtube_investigator.semantic import _load
+from youtube_investigator.sources import ACTIVE, now
 
 
 def _from_vec(paths: list[Path], max_words: int, precision: int) -> dict[str, list[float]]:
@@ -45,8 +46,12 @@ def _from_vec(paths: list[Path], max_words: int, precision: int) -> dict[str, li
 
 def _corpus_vocab(db_path: Path, max_words: int) -> list[str]:
     counts: dict[str, int] = {}
-    with closing(sqlite3.connect(db_path)) as db:
-        for (text,) in db.execute("SELECT text FROM passages"):
+    # Read-only, and only sources still inside their retention window.
+    with closing(sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)) as db:
+        for (text,) in db.execute(
+            "SELECT p.text FROM passages p JOIN sources s ON s.id=p.source_id WHERE " + ACTIVE,
+            (now().isoformat(timespec="microseconds"),),
+        ):
             for word in _words(_fold(text)):
                 if len(word) >= 2:
                     counts[word] = counts.get(word, 0) + 1
