@@ -84,7 +84,8 @@ See [v1-evaluation.md](v1-evaluation.md) for the complete 100k, 1M, and 10M befo
 
 ```sh
 cargo build --release --locked --bins
-cargo run --release --example rust_bench -- --videos 200 --passages-per-video 500 --iters 200
+# Positional arguments: videos passages_per_video iters
+cargo run --release --example rust_bench -- 200 500 200
 python scripts/benchmark_swarm.py --mode stdio --clients 8 --videos 200 \
   --passages-per-video 500 --rounds 5 --research --rust-bin target/release/yt-investigator-mcp
 python scripts/benchmark_service.py --clients 100 --videos 10000 \
@@ -121,10 +122,10 @@ Without `--db` it seeds a synthetic corpus. On an Apple M1 Pro (10 logical CPUs,
 
 | Server | Mix | Calls/s (2 rounds) | p50 / p95 ms | Server CPU ms/call |
 | --- | --- | ---: | ---: | ---: |
-| Rust v1.0 | read | 15,740 – 19,167 | 0.35–0.41 / 1.07–1.23 | 0.31–0.33 |
-| Rust v1.0 | mixed | 2,064 – 2,211 | 0.36–0.38 / 10.3–10.8 | 0.44–0.47 |
-| Python v0.13 server | read | 3,939 – 3,987 | 1.76–1.78 / 3.66–3.70 | 1.80–1.82 |
-| Python v0.13 server | mixed | 1,501 – 1,519 | 2.60–2.64 / 14.6 | 1.92–1.96 |
+| Rust (v1.1) | read | 15,740 – 19,167 | 0.35–0.41 / 1.07–1.23 | 0.31–0.33 |
+| Rust (v1.1) | mixed | 2,064 – 2,211 | 0.36–0.38 / 10.3–10.8 | 0.44–0.47 |
+| Python (v1.1) | read | 3,939 – 3,987 | 1.76–1.78 / 3.66–3.70 | 1.80–1.82 |
+| Python (v1.1) | mixed | 1,501 – 1,519 | 2.60–2.64 / 14.6 | 1.92–1.96 |
 
 Mixed throughput is bound by SQLite's single writer. The read rounds also cost the client 24–27 s of CPU for 15 s of wall time, so a faster client or host can report more.
 

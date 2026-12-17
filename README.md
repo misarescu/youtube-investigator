@@ -6,7 +6,7 @@ A local, timestamped evidence index for YouTube research. Discover videos, impor
 
 ## Quick start
 
-### Standalone Rust binaries (v1.0)
+### Standalone Rust binaries (v1.1)
 
 Prebuilt release packages are published on [GitHub Releases](https://github.com/misarescu/youtube-investigator/releases) for **Windows** (`.zip`), **macOS** (`arm64` / `x86_64` `.tar.gz`), and **Linux** (`.deb`, `.rpm`, `.flatpak`, and `.tar.gz`), or build from source with **Rust 1.89 or newer** (`rust-version` in `Cargo.toml`; bundled SQLite/FTS5, zero runtime dependencies):
 
@@ -19,11 +19,11 @@ export YOUTUBE_PROVIDER=fixture EVIDENCE_DB="$PWD/demo.sqlite3"
 ./target/release/yt-investigator research-results '{"query":"revenue","format":"compact","save":true}'
 ```
 
-Start `./target/release/yt-investigator-mcp` for stdio MCP, `./target/release/yt-investigator remote` for multi-agent Streamable HTTP MCP, or `./target/release/yt-investigator api` for the read-only local HTTP API. See [deployment & platform installs](docs/deployment.md) for `.deb`, `.rpm`, Flatpak, Windows, macOS, and Docker instructions.
+Start `./target/release/yt-investigator-mcp` (or `./target/release/yt-investigator mcp`) for stdio MCP, `./target/release/yt-investigator remote` for multi-agent Streamable HTTP MCP, or `./target/release/yt-investigator api` (always binds `127.0.0.1`; `--port`, default `8000`) for the read-only local HTTP API. See [deployment & platform installs](docs/deployment.md) for `.deb`, `.rpm`, Flatpak, Windows, macOS, and Docker instructions.
 
 ### Python environment & compatibility wrappers
 
-Python 3.11+ (with SQLite 3.25+ FTS5) remains supported for the v0.1–v0.13 compatibility wrappers (`core.py`, `cli.py`, `server.py`), test harness, benchmarks, and optional local Whisper media extra:
+Python 3.11+ (with SQLite 3.25+ FTS5) remains supported for the v0.1–v0.13 compatibility wrappers (`core.py`, `cli.py`, `server.py`), test harness, benchmarks, and optional local Whisper transcription and the background `worker` supervisor (`cli.py` / `pip install -e '.[media]'`):
 
 ```sh
 python3.12 -m venv .venv
@@ -34,32 +34,33 @@ python examples/offline_mcp.py
 
 The offline demo starts a real stdio MCP server against a temporary database with no API keys, imports a fictional caption track, searches it, and resolves a timestamped citation.
 
-Run `yt-investigator --help` or `<subcommand> --help` for options. JSON subcommands (like `investigate`, `research-results`, `analyze`, `ingest-batch`) accept a JSON argument or `-` for stdin (256 KiB limit).
+Run `yt-investigator --version` (Rust CLI), `yt-investigator --help`, or `<subcommand> --help` for options — every CLI subcommand provides a `--help` description. JSON subcommands (like `investigate`, `research-results`, `analyze`, `ingest-batch`) accept a JSON argument or `-` for stdin (256 KiB limit).
 
 ## Connect an agent (MCP)
 
 Start `yt-investigator-mcp` over stdio using [examples/mcp.json](examples/mcp.json) (protocol on stdout, logs on stderr). For busy multi-agent workspaces, use the [shared Streamable HTTP MCP service](docs/remote.md) with `REMOTE_WAL=true` and pooled reads (`READER_POOL_SIZE`).
 
 - **`IMPORT_ROOT`**: dedicated read-only directory for authorized local files (omit to disable MCP file access).
-- **`MCP_PROFILE`**: `essential` (6 core tools), `research` (investigation & analysis), or `complete` (default, all tools). Profiles reduce advertised schemas, not access controls.
+- **`MCP_PROFILE`**: `essential` (6 core tools), `research` (24 tools: investigation & analysis), or `complete` (default, all 45 tools). Profiles reduce advertised schemas, not access controls.
 - **`MCP_TEXT_CONTENT`**: `compact` (default: one minified JSON text block mirroring `structuredContent`), `omit` (no duplicate text block for clients that read `structuredContent`, cutting response tokens roughly in half), or `pretty` (the v0.13 layout: indented JSON, one block per item for list-returning tools and none for an empty list).
 
 ### Agent cheat sheet
 
 | Task | Key MCP tools | Notes |
 | --- | --- | --- |
-| **Discover** | `search_videos`, `get_channel_videos`, `get_video_metadata`, `get_comments`, `start_investigation` / `resume_investigation` | `channel_id` accepts `UC…` IDs or `@handle` across discovery, `investigate`, `start_investigation`, and `monitor`. `start_investigation` takes top-level fields and also accepts the `{"request": {...}}` envelope used by `investigate`, `research_results` and `monitor`. `contentDetails.caption` can report `"false"` even when panel transcripts exist. |
-| **Ingest** | `ingest_video`, `ingest_batch`, `ingest_transcript`, `set_source_languages`, `list_caption_tracks`, `submit_job`, `acquire_audio` | `.txt` auto-parses YouTube "Show transcript" panel copy-pastes (standalone, inline, glued clipboard cues, `Chapter N:` headings, `[lang:xx]` tags with or without space). Supply `channel`/`title`/`published_at` directly (or `no_expiry=true` with `enrich=true`) for local imports without 30-day API expiry. Use `languages=["fr","pl"]` (or `set_source_languages` on existing sources) for mixed-language videos. |
-| **Search & retrieve** | `research_results`, `find_evidence`, `get_evidence`, `get_context`, `get_transcript`, `list_languages`, `list_sources` | Prefer `research_results` (`format="compact"`, default) for token efficiency: rows include clickable `youtu.be` URLs and parallel `videos`/`sources` arrays. Resolve full provenance with `get_evidence` (`sources[source_index]:ordinal`). `list_sources(view="summary")` returns only IDs, title, channel, languages and segment counts (about a third of the full size). |
+| **Discover** | `search_videos`, `get_channel_videos`, `get_video_metadata`, `get_comments`, `start_investigation` / `resume_investigation` / `investigation_status`, `monitor` | `channel_id` accepts `UC…` IDs or `@handle` across discovery, `investigate`, `start_investigation`, and `monitor`. `start_investigation` takes top-level fields and also accepts the `{"request": {...}}` envelope used by `investigate`, `research_results` and `monitor`. `contentDetails.caption` can report `"false"` even when panel transcripts exist. |
+| **Ingest** | `ingest_video`, `ingest_batch`, `ingest_transcript`, `set_source_languages`, `list_caption_tracks`, `submit_job`, `acquire_audio`, `job_status`, `list_jobs`, `cancel_job`, `retry_job` | `.txt` auto-parses YouTube "Show transcript" panel copy-pastes (standalone, inline, glued clipboard cues including singular `1 second`/`1 minute`/`1 hour` before `s`-starting cue text, `Chapter N:` headings, `[lang:xx]` tags with or without space). Supply `channel`/`title`/`published_at` directly (or `no_expiry=true` with `enrich=true`) for local imports without 30-day API expiry. Use `languages=["fr","pl"]` (or `set_source_languages` on existing sources) for mixed-language videos. Local Whisper transcription and `worker` require the Python `media` runtime (`cli.py` / `.[media]`). |
+| **Search & retrieve** | `research_results`, `find_evidence`, `get_evidence`, `get_context`, `get_transcript`, `list_languages`, `list_sources`, `get_source` | Prefer `research_results` (`format="compact"`, default) for token efficiency: rows include clickable `youtu.be` URLs and parallel `videos`/`sources` arrays. Resolve full provenance with `get_evidence` (`sources[source_index]:ordinal`). `list_sources(view="summary")` (CLI `sources --view summary`) returns only IDs, title, channel, languages and segment counts (about a third of the full size). v0.1 aliases (`discover`, `metadata`, `search_transcripts`) remain registered in `complete`. |
 | **Investigate & analyze** | `investigate`, `analyze`, `semantic_search`, `speaker_turns` | `investigate` works locally or with discovery, returning a resumable `run_id` and `coverage` (`accessible`, `inaccessible`, `not_attempted`, `untranslated`). `analyze` defaults to `format="compact"` and clusters near-duplicates. |
-| **Coordinate & audit** | `coordinate`, `submit_finding`, `review_finding`, `findings`, `audit_citations`, `export_evidence`, `events` | **`review_finding` and `audit_citations` do not assess whether cited passages support a claim or are factually true** — `audit_citations` checks citation resolution, literal quotes, timestamps, and adjacent context only. |
+| **Coordinate & audit** | `coordinate`, `submit_finding`, `review_finding`, `findings`, `audit_citations`, `export_evidence`, `events`, `diagnostics`, `refresh_source`, `expire_sources`, `delete_source` | **`review_finding` and `audit_citations` do not assess whether cited passages support a claim or are factually true** — `audit_citations` checks citation resolution, literal quotes, timestamps, and adjacent context only. |
 
 ### Search rules to know
 
 - **No boolean `OR` in query text**: uppercase `OR` is rejected with a hint. Use `match="any"` or `alternatives`.
 - **Phrase matching**: multi-word `alternatives` always match as adjacent phrases. Use `match="phrase"` (or `match="any"` with `alternatives`) to phrase-match the primary query too (e.g. `query="far right", alternatives=["extrême droite", "extremă dreaptă"], match="phrase"`).
 - **Short acronyms (`AI`, `IA`, `EU`)**: pass `case_sensitive=true` (CLI `--case-sensitive`) so `"AI"` does not match lowercase words like French `j'ai` or Romanian `ai`.
-- **Romanian & diacritics**: use `word_mode="romanian"` with **`accent_insensitive=true`** (recommended for auto-captions and mixed diacritics like `dreaptă`/`dreapta`, `primărie`/`primarie`). Use `word_mode="substring"` for unspaced scripts (Chinese, Japanese, Thai).
+- **Romanian & diacritics**: `word_mode="romanian"` is **accent-sensitive by default** (`accent_insensitive=false`, distinguishing `primarii` from `primării`); pass **`accent_insensitive=true`** (CLI `--accent-insensitive`, recommended for auto-captions and mixed diacritics like `dreaptă`/`dreapta`, `primărie`/`primarie`) to fold diacritics. Use `word_mode="substring"` for unspaced scripts (Chinese, Japanese, Thai).
+- **CLI search flags**: `yt-investigator search` exposes `--alternative` (repeatable), `--match`, `--word-mode`, `--accent-insensitive`, `--case-sensitive`, `--video`, `--source-id`, `--channel`, `--language`, `--limit`, and `--offset`.
 - **Possessives**: English `'s` (e.g. `"Anthropic's"`) strips `'s` rather than emitting a stray `"s"` term.
 - **Equal-start cues**: simultaneous cues preserve their original input order.
 
@@ -75,4 +76,4 @@ Start `yt-investigator-mcp` over stdio using [examples/mcp.json](examples/mcp.js
 
 ## Verification and license
 
-Run `sh scripts/check.sh` in the dev environment (see [deployment & release checks](docs/deployment.md#release-checks) and [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones)). Licensed under [Apache-2.0](LICENSE); third-party packages, model weights, and imported content retain their own terms.
+Run `cargo test --offline --locked`, `cargo build --release --offline --locked --bins`, and `sh scripts/check.sh` in the dev environment (see [deployment & release checks](docs/deployment.md#release-checks) and [GitHub milestones](https://github.com/misarescu/youtube-investigator/milestones)). Licensed under [Apache-2.0](LICENSE); third-party packages, model weights, and imported content retain their own terms.

@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "youtube-investigator": {
-      "command": "/absolute/path/YoutubeInvestigator/.venv/bin/yt-investigator-mcp",
+      "command": "/absolute/path/to/yt-investigator-mcp",
       "env": {
         "EVIDENCE_DB": "/absolute/path/demo.sqlite3",
         "YOUTUBE_PROVIDER": "fixture",

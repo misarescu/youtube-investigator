@@ -42,8 +42,11 @@ Each actor may set `requests_per_minute` (1–10,000, default 120). Accepted too
 calls reserve a slot in the workspace audit log before execution. This is separate
 from the provider quota. Audit rows include identity, operation, status, duration
 and byte counts, never request arguments, response bodies or tokens. Protect
-them like workspace metadata. Rejected authentication, invalid requests rejected
-by the SDK and throttled attempts are not included. Bound traffic at the proxy.
+them like workspace metadata. Rejected authentication and throttled attempts are
+never audited; in Python, invalid tool arguments rejected by FastMCP before
+dispatch are excluded, whereas in the standalone Rust server tool argument
+validation runs inside the audited handler so malformed arguments are recorded as
+error rows and consume a rate-limit slot. Bound traffic at the proxy.
 Reserve distinct names for local processes too. Use independent random keys
 from `secrets.token_urlsafe(32)`. The server accepts 43–128 base64url characters
 without padding. Protect the configuration against modification. Deliver each
@@ -97,7 +100,7 @@ PY
 export REMOTE_ACTORS
 yt-investigator ingest abcdefghijk --track-id demo-en --origin 'Synthetic fixture'
 printf 'Private demo directory %s\n' "$demo"
-# Standalone Rust binary (v1.0, recommended):
+# Standalone Rust binary (v1.1, recommended):
 yt-investigator remote
 # Or Python compatibility wrapper:
 # python -m youtube_investigator.remote

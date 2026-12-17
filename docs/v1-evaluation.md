@@ -236,7 +236,7 @@ If future workloads require sub-50 ms unspaced-script (`substring`) search acros
 
 Rationale:
 1. Per `ARCHITECTURE.md` (SDK decision, 2026-12-16), MCP Python SDK `2.3.0` removes `FastMCP` (`MCPServer` replacement) and changes Python client attribute names (`input_schema`, `output_schema`, `structured_content`, `is_error`). Keeping `1.30.0` for the Python test harness and v0.1 wrappers avoids breaking existing Python callers and `tests/test_contracts.py`.
-2. Implementing the MCP `2025-11-25` JSON-RPC protocol directly in Rust (`src/mcp.rs` and `src/remote.rs`) embeds the exact 45-tool `contracts/v3.json` schemas (`src/mcp_schemas.json`), skips duplicate `TextContent` formatting when `MCP_TEXT_CONTENT=omit`, and passes the real `mcp.ClientSession` stdio replay unchanged.
+2. Implementing the MCP `2025-11-25` JSON-RPC protocol directly in Rust (`src/mcp.rs` and `src/remote.rs`) embeds the exact 45-tool schemas exported from Python FastMCP via `scripts/contracts.py --rust-schemas` (`src/mcp_schemas.json`; `contracts/v3.json` holds the golden call replay sequence), skips duplicate `TextContent` formatting when `MCP_TEXT_CONTENT=omit`, and passes the real `mcp.ClientSession` stdio replay unchanged.
 
 ---
 
@@ -246,11 +246,11 @@ At the Phase 1 approval gate, the project owner chose to move off an interpreted
 
 ### Architectural & Algorithmic Fixes Built Into Rust v1.0
 
-Every bottleneck identified in §2 was addressed directly in the Rust v1.0 implementation while preserving schema 12 (zero schema changes), v0.1–v0.13 SHA-256 digests, citations, unverified evidence semantics, and all 45 `contracts/v3.json` schemas:
+Every bottleneck identified in §2 was addressed directly in the Rust v1.0 implementation while preserving schema 12 (zero schema changes), v0.1–v0.13 SHA-256 digests, citations, unverified evidence semantics, and all 45 MCP tool schemas (`src/mcp_schemas.json`) plus `contracts/v3.json` replay parity:
 
 1. **Persistent serialized WAL audit writer (`src/operations.rs`)**: Uses a mutex-serialized persistent SQLite writer connection with `PRAGMA synchronous=NORMAL` in WAL mode, eliminating per-call connection setup and `F_FULLFSYNC` stalls while preserving atomic `actor_requests_per_minute` enforcement and exact audit counters.
 2. **Fast `semantic_search` (`src/semantic.rs`)**: Replaces the FTS5 `rowid IN (500)` `=M1` probe loop with a bounded `rowid >= ? AND rowid <= ?` FTS5 scan filtered against the candidate set, and caches parsed/validated/unit-normalized embedding models keyed by `(path, dev, ino, mtime_ns, size)`.
-3. **O(N) `yt_transcript` parser (`src/parsers.rs`)**: Computes `next_start` in a single O(N) reverse pass instead of O(N²) list slicing and pre-compiles the spoken-label regex once via `OnceLock`.
+3. **O(N) `yt_transcript` parser (`src/parsers.rs`)**: Computes `next_start` in a single O(N) reverse pass instead of O(N²) list slicing and pre-compiles the spoken-label regex via `OnceLock` (expanded to a per-shape `OnceLock` cache in v1.1).
 4. **Native Rust SQLite UDFs & `unicode61` bypass (`src/search.rs`)**: Registers `matches_query` directly in C/Rust inside bundled `rusqlite` (zero Python trampoline), bypasses the UDF completely when FTS5 `unicode61` already enforces `word_mode="romanian", accent_insensitive=true, case_sensitive=false`, and applies ASCII/NFC fast-paths for `substring` and accent-sensitive scans.
 5. **Fast-path `research_results` & `MCP_TEXT_CONTENT` (`src/results.rs`, `src/db/storage.rs`, `src/mcp.rs`)**: Uses `search_window_fast` (avoiding 101-row over-fetch when `sort="rank"`, `group_by=None`, `save=false`) and skips pretty-printing `TextContent` when `MCP_TEXT_CONTENT=omit` or `compact`.
 6. **Pre-filtered `analysis` (`src/analysis.rs`)**: Applies fast literal substring pre-filtering before regex extraction and pre-compiles cue type regexes.
@@ -271,9 +271,10 @@ All measurements ran offline on the same host (macOS `27.0.1`, Apple M1 Pro, 10 
 # Build stripped release binaries
 cargo build --release --locked --bins
 
-# 1. Engine, UDF, parser, semantic, and analysis benchmark (100k and 1M passages)
-cargo run --release --example rust_bench -- --videos 200 --passages-per-video 500 --iters 200
-cargo run --release --example rust_bench -- --videos 1000 --passages-per-video 1000 --iters 50 --no-extra
+# 1. Engine, UDF, parser, semantic, and analysis benchmark (100k and 1M passages; positional: videos passages iters)
+# Parser/analysis/semantic sections automatically skip when videos * passages > 100,000.
+cargo run --release --example rust_bench -- 200 500 200
+cargo run --release --example rust_bench -- 1000 1000 50
 
 # 2. 8-client stdio MCP subprocess benchmark (100k passages)
 .venv/bin/python scripts/benchmark_swarm.py --mode stdio --clients 8 --videos 200 \
