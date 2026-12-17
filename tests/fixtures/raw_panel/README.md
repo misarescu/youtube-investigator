@@ -14,9 +14,10 @@ matching `*.expected.json`.
 
 To check real dumps you are authorized to keep locally (for example, retest
 dumps of specific videos), point `RAW_PANEL_DUMPS` at a directory of `*.txt`
-files and run `python -m pytest -q tests/test_rust_parity.py -k raw_panel`.
-The test compares the Python and Rust parsers on every file without
-committing third-party transcript text.
+files whose filename stems are valid 11-character YouTube video IDs, and run
+`python -m pytest -q tests/test_rust_parity.py -k raw_panel`.
+The test passes each file stem as the video ID to `ingest` and compares the
+Python and Rust parsers on every file without committing third-party transcript text.
 
 Regenerate the expected files only after you have checked the parser change:
 `python scripts/raw_panel_fixtures.py --write`.

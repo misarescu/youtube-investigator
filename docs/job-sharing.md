@@ -23,7 +23,7 @@ yt-investigator job-status SECOND_JOB_ID
 yt-investigator cancel-job SECOND_JOB_ID
 ```
 
-Replace the placeholders with the two returned job IDs. The second job stays queued
+Replace the placeholders with the two returned job IDs. Note that `submit-job` requires `IMPORT_ROOT` explicitly (it does not fall back to the current working directory), `yt-investigator retry-job JOB_ID` requeues a failed job with its original input, and executing queued jobs requires the Python `media` worker (`python cli.py worker` or `.venv/bin/yt-investigator worker`). The second job stays queued
 after the first cancellation. The last cancellation releases the queue slot and, for
 running work, revokes the worker lease. A cancelled handle stays cancelled even when
 other subscribers receive a source. Cancellation cannot undo committed evidence.

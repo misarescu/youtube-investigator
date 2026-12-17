@@ -96,7 +96,12 @@ substrings of one cue. `context_before` and `context_after` check excerpts of
 the immediately adjacent ordinals in the same version, including simultaneous
 cues. Missing neighbors fail requested checks.
 
-Results refer to claims by zero-based index. An empty citation list is `uncited`.
+Results refer to claims by zero-based index. Top-level keys are returned in fixed
+order (`claims`, `counts`, `verification_status`, `claim_support`), and `counts`
+preserves first-seen claim status order (matching Python's `Counter` order,
+byte-identical across Rust and Python). Malformed `evidence_id` values fail with
+the expected `source_id:ordinal` format (`64 hex characters, a colon, then the
+passage number`). An empty citation list is `uncited`.
 For mixed citations the first applicable status wins in this order.
 
 1. `unavailable` means the citation is unknown, deleted or expired.

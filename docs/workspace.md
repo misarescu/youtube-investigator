@@ -94,6 +94,18 @@ minified JSON for the result object only, not the surrounding protocol, tool
 schemas, CLI indentation or workflow metadata. This is a byte-based token
 estimate. The page stops before an oversized passage; an impossible budget fails.
 
+For direct CLI queries and reading without creating a saved set:
+
+```sh
+yt-investigator search revenue --match all --word-mode exact --limit 20 --offset 0
+yt-investigator search primărie --word-mode romanian --accent-insensitive --video abcdefghijk
+yt-investigator context SOURCE_ID 10 25 --limit 100 --offset 0
+yt-investigator transcript SOURCE_ID --limit 100 --offset 0
+yt-investigator evidence EVIDENCE_ID
+```
+
+`search` also supports repeatable `--alternative`, `--case-sensitive`, `--source-id`, `--channel`, and `--language` (`word_mode="romanian"` defaults to accent-sensitive; pass `--accent-insensitive` to fold diacritics). Validation errors name the JSON field path, inclusive bounds, or allowed choices (including `source_id:ordinal` for `evidence_id` and `{"request": {...}}` hints when a request wrapper is missing).
+
 ## Derived ledger and reviews
 
 ```sh
@@ -124,6 +136,7 @@ reviews, not external exports.
 
 ```sh
 yt-investigator events '{"after":0,"limit":20,"wait_seconds":1}'
+yt-investigator notify '{"after":0,"limit":20}'
 yt-investigator diagnostics '{}'
 yt-investigator diagnostics '{"format":"prometheus"}'
 yt-investigator maintenance '{}'

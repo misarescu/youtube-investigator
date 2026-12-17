@@ -3,13 +3,16 @@
 From the repository root with the editable dev install active, run
 
 ```sh
-python scripts/contracts.py > /tmp/yt-investigator-contracts-v1.json
+python scripts/contracts.py > /tmp/yt-investigator-contracts-v3.json
+python scripts/contracts.py --rust-schemas src/mcp_schemas.json
 python -m pytest -q tests/test_contracts.py
 ```
 
 The exporter creates a temporary fixture database and lists the complete stdio
 profile using the default limits. It ignores operator settings. It writes one
-sorted JSON document to stdout. Archive that output with the revision and
+sorted JSON document to stdout (`--rust-schemas` writes the 45-tool array
+embedded by the standalone Rust server, checked against Python by
+`tests/test_rust_parity.py`). Archive that output with the revision and
 dependency versions being compared. SDK and Pydantic upgrades can change the
 generated schemas.
 
@@ -27,6 +30,7 @@ behavioral tests.
 [The v3 golden sequence](../contracts/v3.json) supersedes the archived [v2](../contracts/v2.json) and [v1](../contracts/v1.json) sequences for v0.12+:
 
 - `Provenance`, `Source` and `Evidence` include an optional `languages` list for mixed-language sources (`null` when unset). All v2 and legacy v0.1 SHA-256 source IDs remain byte-identical.
+- **v1.1 additive updates** (keeping `contract_version = 3` and all `v1`–`v3` replays compatible): `list_sources` adds `view: "full" | "summary"` (`SourceSummary` 7-field output), `start_investigation` also accepts the `{"request": {...}}` envelope, and `MCP_TEXT_CONTENT` defaults to `compact` (`pretty` preserves the v0.13 per-item text block layout).
 
 ## Replay version 2 (archived v0.11)
 

@@ -25,7 +25,7 @@ with `yt-investigator evidence EVIDENCE_ID`. All results remain unverified.
 | Input | Observation |
 | --- | --- |
 | `query` | Up to 100 ranked active local citations and their video IDs using whole-word search. |
-| `channel_id`, `topic` or both | First page of up to 50 video IDs from the configured search provider. Uses shared quota, cache and cooldown rules. |
+| `channel_id`, `topic` or both | First page of up to 50 video IDs from the configured search provider (`channel_id` accepts `UC…` or `@handle`). Uses shared quota, cache and cooldown rules. |
 | `entity` | Active findings whose exact subject or object matches the label. |
 | `claim_id` | An existing active claim and active findings that share an exact citation with it. |
 
