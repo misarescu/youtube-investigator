@@ -456,6 +456,10 @@ pub struct Evidence {
     pub end: f64,
     pub text: String,
     pub speaker: Option<String>,
+    /// A caller's manual attribution. Absent from the output when none is set,
+    /// so unlabeled evidence serializes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
     pub confidence: Option<f64>,
     pub evidence_id: String,
     pub source_id: String,

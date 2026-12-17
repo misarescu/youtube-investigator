@@ -191,6 +191,7 @@ async fn search_handler(
             accent_insensitive: q.accent_insensitive,
             case_sensitive: q.case_sensitive,
             fuzzy: false,
+            speakers: None,
         };
         let rows = app.store.search(&q.query, &opts, limit, offset)?;
         Ok(serde_json::to_value(rows).unwrap())

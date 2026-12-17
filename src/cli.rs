@@ -22,7 +22,7 @@ use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_eviden
 use crate::results::{ResultFormat, ResultRequest, render, research_results};
 use crate::search::{MatchMode, SearchAlternative, SearchOptions, WordMode};
 use crate::semantic::{SemanticRequest, semantic_search};
-use crate::speakers::{SpeakerRequest, speaker_turns};
+use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
 use crate::workflow::investigate;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -398,6 +398,9 @@ pub enum Command {
         /// Restrict results to a BCP-47 language tag or prefix
         #[arg(long)]
         language: Option<String>,
+        /// Restrict results to an exact speaker name: a manual label, else the ingested speaker (repeatable)
+        #[arg(long = "speaker")]
+        speakers: Vec<String>,
         /// Output format: full (array, default), standard, or compact
         #[arg(long, value_enum, default_value_t = CliFormat::Full)]
         format: CliFormat,
@@ -492,6 +495,11 @@ pub enum Command {
     },
     /// Align supplied diarization turns with one source (JSON request)
     SpeakerTurns {
+        /// JSON request payload or '-' for stdin
+        request: String,
+    },
+    /// Attribute a passage interval to a speaker, or remove its labels (JSON request)
+    LabelSpeaker {
         /// JSON request payload or '-' for stdin
         request: String,
     },
@@ -843,6 +851,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             source_ids,
             channel,
             language,
+            speakers,
             format,
             limit,
             offset,
@@ -887,6 +896,11 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 accent_insensitive,
                 case_sensitive,
                 fuzzy,
+                speakers: if speakers.is_empty() {
+                    None
+                } else {
+                    Some(speakers.as_slice())
+                },
             };
             let rows = app.store.search(&query, &opts, lim, off)?;
             match format {
@@ -976,6 +990,12 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         Command::SpeakerTurns { request } => {
             let req: SpeakerRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "speaker-turns", || speaker_turns(&app.store, req))?
+        }
+        Command::LabelSpeaker { request } => {
+            let req: LabelRequest = parse_json(read_json_arg(&request)?, "request")?;
+            run_audited(&app, "label-speaker", || {
+                label_speaker(&app.store, req, &app.settings.agent_name)
+            })?
         }
         Command::SubmitFinding { request } => {
             let req: Finding = parse_json(read_json_arg(&request)?, "request")?;

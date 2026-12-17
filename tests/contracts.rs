@@ -53,7 +53,7 @@ fn stdio_contract() {
             assert_eq!(channel["anyOf"][1]["type"], "null");
         }
     }
-    assert_eq!(names.len(), 42);
+    assert_eq!(names.len(), 43);
     for (alias, replacement) in [
         ("discover", "search_videos"),
         ("metadata", "get_video_metadata"),
@@ -145,7 +145,7 @@ fn stdio_contract() {
 
 #[test]
 fn unsupported_databases_are_untouched() {
-    for version in [0, 1, 3, 10, 11, 12, 13] {
+    for version in [0, 1, 3, 10, 11, 12, 13, 14] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE sources(id TEXT PRIMARY KEY, video TEXT, origin TEXT, added TEXT);

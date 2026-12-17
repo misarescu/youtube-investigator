@@ -350,7 +350,11 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
     if page.is_empty() {
         return Err(Error::validation("No evidence to export at this offset"));
     }
-    let rows = store.resolve(page)?;
+    let mut rows = store.resolve(page)?;
+    // A report reproduces the source record. Manual speaker labels stay out of it.
+    for row in &mut rows {
+        row.speaker_label = None;
+    }
     let row_vals: Vec<Value> = rows
         .iter()
         .map(|r| serde_json::to_value(r).unwrap())

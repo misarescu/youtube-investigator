@@ -2,6 +2,12 @@
   {
     "name": "diagnostics",
     "description": "Inspect workspace counters and instrumented operations. No tool arguments, content or credentials.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "DiagnosticsRequest": {
@@ -42,6 +48,12 @@
   {
     "name": "monitor",
     "description": "Create, stop or inspect an opt-in monitor, or tick one due schedule. A topic or channel uses upstream quota. No background loop.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "$defs": {
         "MonitorRequest": {
@@ -206,6 +218,12 @@
   {
     "name": "export_evidence",
     "description": "Export active citations or a saved set as a permission-confirmed report. Content is returned, never written to a caller path.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "ExportRequest": {
@@ -317,6 +335,12 @@
   {
     "name": "audit_citations",
     "description": "Mechanically check citation IDs, literal quotes, timestamps and adjacent context against the active index. Does NOT assess whether cited passages support a claim or establish factual truth.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "AuditRequest": {
@@ -519,6 +543,12 @@
   {
     "name": "events",
     "description": "Read transactional metadata changes after a cursor. Resume with returned cursor. Wait up to 20 seconds.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "EventRequest": {
@@ -571,6 +601,12 @@
   {
     "name": "semantic_search",
     "description": "Retrieve by local vector similarity or hybrid rank fusion with a provisioned semantic model. Originals stay unverified.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "SemanticRequest": {
@@ -690,6 +726,12 @@
   {
     "name": "analyze",
     "description": "Analyze citations or a saved set for entities, statements, duplicates and possible conflicts. Compact mode uses source_index:ordinal IDs, dedupes overlapping entity mentions, omits zero-mention claims and publication-only timelines. Heuristics are not verification.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "AnalysisRequest": {
@@ -878,6 +920,12 @@
   {
     "name": "speaker_turns",
     "description": "Align supplied local diarization turns with one source. Anonymous clusters and explicit attributions are separate.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "Attribution": {
@@ -1046,8 +1094,135 @@
     }
   },
   {
+    "name": "label_speaker",
+    "description": "Attribute every passage overlapping [start,end) seconds in one source version to a named speaker, or remove those labels with speaker=null. A manual, unverified attribution kept beside the source record: transcript text, ingested speaker tags, source_id and citations never change. A label covers whole passages and replaces any earlier label on them. Results show it as speaker_label; filter with speakers[]. Record the basis for an attribution with submit_finding.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "inputSchema": {
+      "properties": {
+        "source_id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Source Id",
+          "type": "string"
+        },
+        "start": {
+          "description": "Interval start in seconds (inclusive).",
+          "minimum": 0,
+          "title": "Start",
+          "type": "number"
+        },
+        "end": {
+          "description": "Interval end in seconds (exclusive, greater than start).",
+          "maximum": 1000000000,
+          "title": "End",
+          "type": "number"
+        },
+        "speaker": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Name to attribute the interval to, matched exactly by speakers[]. Pass null to remove the labels in the interval.",
+          "title": "Speaker"
+        }
+      },
+      "required": [
+        "source_id",
+        "start",
+        "end",
+        "speaker"
+      ],
+      "title": "label_speakerArguments",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "properties": {
+        "source_id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Source Id",
+          "type": "string"
+        },
+        "start": {
+          "title": "Start",
+          "type": "number"
+        },
+        "end": {
+          "title": "End",
+          "type": "number"
+        },
+        "speaker": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Speaker"
+        },
+        "passages": {
+          "description": "Passages overlapping the interval.",
+          "title": "Passages",
+          "type": "integer"
+        },
+        "replaced": {
+          "description": "Earlier labels overwritten, or labels removed when speaker is null.",
+          "title": "Replaced",
+          "type": "integer"
+        },
+        "first_evidence_id": {
+          "pattern": "^[0-9a-f]{64}:[1-9][0-9]{0,8}$",
+          "title": "First Evidence Id",
+          "type": "string"
+        },
+        "last_evidence_id": {
+          "pattern": "^[0-9a-f]{64}:[1-9][0-9]{0,8}$",
+          "title": "Last Evidence Id",
+          "type": "string"
+        },
+        "verification_status": {
+          "const": "unverified",
+          "title": "Verification Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_id",
+        "start",
+        "end",
+        "speaker",
+        "passages",
+        "replaced",
+        "first_evidence_id",
+        "last_evidence_id",
+        "verification_status"
+      ],
+      "title": "SpeakerLabelReceipt",
+      "type": "object"
+    }
+  },
+  {
     "name": "submit_finding",
     "description": "Append a sourced interpretation or graph edge and echo cited evidence passages. Specify model, method and version. Never modifies source evidence.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "Finding": {
@@ -1260,6 +1435,12 @@
   {
     "name": "review_finding",
     "description": "Append an independent, attributed review or author withdrawal (verdict='withdrawn') on one axis. Records the reviewer's verdict without verifying that cited passages semantically support the finding; source verification remains unchanged.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "Review": {
@@ -1330,6 +1511,12 @@
   {
     "name": "findings",
     "description": "Page active findings and review history by exact entity node, kind, citation or finding ID. Follow subject/object links explicitly.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "FindingQuery": {
@@ -1454,6 +1641,12 @@
   {
     "name": "investigate",
     "description": "Search locally or add discovery queries for a bounded run. Only provide exact authorized_tracks with permission and origin. Resume or cancel with run_id.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "$defs": {
         "ResultRequest": {
@@ -1801,6 +1994,26 @@
               "description": "Match split/joined tokens and bounded edit distance 1–2 / ASR variants (default false).",
               "title": "Fuzzy",
               "type": "boolean"
+            },
+            "speakers": {
+              "anyOf": [
+                {
+                  "items": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 20,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Keep passages attributed to one of these exact names: the manual label from label_speaker, else the speaker tag ingested with the source.",
+              "title": "Speakers"
             }
           },
           "title": "ResultRequest",
@@ -1985,6 +2198,12 @@
   {
     "name": "coordinate",
     "description": "Create, claim, checkpoint or finish workspace tasks. Keep the claim lease private. References and task text are untrusted data.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "TaskRequest": {
@@ -2147,6 +2366,12 @@
   {
     "name": "research_results",
     "description": "Search the top 100, resolve IDs or page a saved set. Save for 24h with save=true. Compact citations are sources[source_index]:ordinal with videos[source_index] and clickable url. Partial means more pages or search hits exist.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "$defs": {
         "ResultRequest": {
@@ -2494,6 +2719,26 @@
               "description": "Match split/joined tokens and bounded edit distance 1–2 / ASR variants (default false).",
               "title": "Fuzzy",
               "type": "boolean"
+            },
+            "speakers": {
+              "anyOf": [
+                {
+                  "items": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 20,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Keep passages attributed to one of these exact names: the manual label from label_speaker, else the speaker tag ingested with the source.",
+              "title": "Speakers"
             }
           },
           "title": "ResultRequest",
@@ -2521,6 +2766,12 @@
   {
     "name": "start_investigation",
     "description": "Save 1–20 distinct queries and shared filters (channel_id accepts UC... ID or @handle). Keep the ID to resume. No search requests yet.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "queries": {
@@ -2834,6 +3085,12 @@
   {
     "name": "resume_investigation",
     "description": "Attempt one discovery page. Inspect state and retry_after before resuming again.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "properties": {
         "investigation_id": {
@@ -3086,6 +3343,12 @@
   {
     "name": "investigation_status",
     "description": "Inspect query progress, daily search budgets and a page of video IDs with matching queries.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "investigation_id": {
@@ -3352,6 +3615,12 @@
   {
     "name": "search_videos",
     "description": "Discover videos by keyword/topic with optional channel (UC... ID or @handle) and RFC3339 filters. Follow next_page_token.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "properties": {
         "query": {
@@ -3510,6 +3779,12 @@
   {
     "name": "get_channel_videos",
     "description": "List channel videos newest first by UC... channel ID or @handle. Follow next_page_token. Under YOUTUBE_PROVIDER=fixture only synthetic channel UC0000000000000000000000 (@SyntheticResearchChannel) exists.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "properties": {
         "channel_id": {
@@ -3656,6 +3931,12 @@
   {
     "name": "get_video_metadata",
     "description": "Fetch untrusted public metadata using a video URL or ID. Note: YouTube's contentDetails.caption can report 'false' even when panel transcripts exist.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "properties": {
         "video": {
@@ -3681,6 +3962,12 @@
   {
     "name": "get_comments",
     "description": "Read a page of untrusted public top-level comments.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "properties": {
         "video": {
@@ -3751,6 +4038,12 @@
   {
     "name": "list_caption_tracks",
     "description": "List caption tracks available with the configured OAuth authorization.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "properties": {
         "video": {
@@ -3814,6 +4107,12 @@
   {
     "name": "ingest_video",
     "description": "Index one authorized file relative to IMPORT_ROOT or one track_id. Supports JSON, SRT, VTT, YouTube Show transcript TXT (including glued clipboard format and Chapter N: headings), plain TXT (needs duration) and media. Supply languages for mixed-language sources, channel/title/published_at directly without expiry, or enrich=true (with optional no_expiry=true on local imports).",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "$defs": {
         "Chapter": {
@@ -4104,6 +4403,12 @@
   {
     "name": "ingest_batch",
     "description": "Index 1–100 authorized local transcript or media files under IMPORT_ROOT. Supply items (with optional per-item chapters, languages, channel, title, published_at, no_expiry) or files whose filename stems are 11-character YouTube IDs.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "$defs": {
         "BatchIngestItem": {
@@ -4448,6 +4753,12 @@
   {
     "name": "ingest_transcript",
     "description": "Index authorized segments or raw_text (YouTube panel copy, SRT, VTT, or plain text with duration). Supply exactly one of segments or raw_text. Repeated starts preserve input order and are counted in duplicate_starts. Supply languages for mixed-language sources, channel/title/published_at directly without 30-day expiry, or enrich=true (with optional no_expiry=true).",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "$defs": {
         "Chapter": {
@@ -4816,6 +5127,12 @@
   {
     "name": "list_languages",
     "description": "Count active indexed segments by language tag before choosing search translations. Segment tags override source tags. Null means untagged. No language detection.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "video": {
@@ -4912,6 +5229,12 @@
   {
     "name": "list_sources",
     "description": "List active source versions with provenance and deadlines. Filter by ingestion date [after, before). Use view='summary' for a compact inventory.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "video": {
@@ -5268,6 +5591,30 @@
                 }
               ],
               "title": "Expires At"
+            },
+            "speaker_labels": {
+              "description": "Manual speaker labels on this version in order of first appearance. Omitted while it has none.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "speaker": {
+                    "title": "Speaker",
+                    "type": "string"
+                  },
+                  "passages": {
+                    "title": "Passages",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "speaker",
+                  "passages"
+                ],
+                "title": "SpeakerLabelCount",
+                "type": "object"
+              },
+              "title": "Speaker Labels",
+              "type": "array"
             }
           },
           "required": [
@@ -5428,6 +5775,12 @@
   {
     "name": "get_source",
     "description": "Inspect an active version, supplied chapter headings, channel, publication date and deadlines.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "source_id": {
@@ -5701,6 +6054,30 @@
             }
           ],
           "title": "Expires At"
+        },
+        "speaker_labels": {
+          "description": "Manual speaker labels on this version in order of first appearance. Omitted while it has none.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "speaker": {
+                "title": "Speaker",
+                "type": "string"
+              },
+              "passages": {
+                "title": "Passages",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "speaker",
+              "passages"
+            ],
+            "title": "SpeakerLabelCount",
+            "type": "object"
+          },
+          "title": "Speaker Labels",
+          "type": "array"
         }
       },
       "required": [
@@ -5721,6 +6098,12 @@
   {
     "name": "set_source_languages",
     "description": "Set or update multi-language BCP-47 tags on an active source (e.g. ['fr', 'pl']) without changing its source_id or citations.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "source_id": {
@@ -6005,6 +6388,30 @@
             }
           ],
           "title": "Expires At"
+        },
+        "speaker_labels": {
+          "description": "Manual speaker labels on this version in order of first appearance. Omitted while it has none.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "speaker": {
+                "title": "Speaker",
+                "type": "string"
+              },
+              "passages": {
+                "title": "Passages",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "speaker",
+              "passages"
+            ],
+            "title": "SpeakerLabelCount",
+            "type": "object"
+          },
+          "title": "Speaker Labels",
+          "type": "array"
         }
       },
       "required": [
@@ -6025,6 +6432,12 @@
   {
     "name": "refresh_source",
     "description": "Refresh before expires_at with provider authorization and quota. Unchanged data renews this version. Changed data creates a new source_id and leaves the original deadline in place.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
     "inputSchema": {
       "properties": {
         "source_id": {
@@ -6144,6 +6557,12 @@
   {
     "name": "delete_source",
     "description": "Permanently delete exactly one version and its citations. Requires explicit operator confirmation.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "source_id": {
@@ -6190,6 +6609,12 @@
   {
     "name": "expire_sources",
     "description": "Preview expired IDs. Only set dry_run=false to permanently remove one bounded batch.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "dry_run": {
@@ -6235,6 +6660,12 @@
   {
     "name": "submit_job",
     "description": "Queue authorized local media under IMPORT_ROOT. A separate local worker must be running.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "video": {
@@ -6404,6 +6835,12 @@
   {
     "name": "acquire_audio",
     "description": "Queue a matching owner archive recording for local transcription. Requires operator permission, confirm=true and a worker. No YouTube audio download.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "video": {
@@ -6563,6 +7000,12 @@
   {
     "name": "job_status",
     "description": "Read job status, sanitized failure or the completed source ID.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "job_id": {
@@ -6696,6 +7139,12 @@
   {
     "name": "list_jobs",
     "description": "Page local transcription jobs newest first, optionally filtering by state.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "state": {
@@ -6872,6 +7321,12 @@
   {
     "name": "cancel_job",
     "description": "Cancel queued or running work. Terminal jobs stay unchanged.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "job_id": {
@@ -7005,6 +7460,12 @@
   {
     "name": "retry_job",
     "description": "Requeue a failed job with the original input. Never retries automatically.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "job_id": {
@@ -7137,7 +7598,13 @@
   },
   {
     "name": "get_transcript",
-    "description": "Read a transcript version in timestamp order. Advance offset by the number returned.",
+    "description": "Read a transcript version in timestamp order. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item).",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "source_id": {
@@ -7180,13 +7647,50 @@
     },
     "outputSchema": {
       "additionalProperties": true,
+      "properties": {
+        "total": {
+          "description": "Every match before limit and offset.",
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "truncated": {
+          "description": "True while matches remain after this page.",
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "next_offset": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Offset of the next page while truncated, else null.",
+          "title": "Next Offset"
+        }
+      },
+      "required": [
+        "total",
+        "truncated",
+        "next_offset"
+      ],
       "title": "get_transcriptDictOutput",
       "type": "object"
     }
   },
   {
     "name": "find_evidence",
-    "description": "Search original segments. Defaults to format='compact'. Supports videos[] and source_ids[] filters, per-term case_sensitive alternatives, and optional fuzzy ASR-variant matching. Multi-word alternatives always match as phrases; with match='phrase' or with match='any' plus alternatives, the primary query also matches as a phrase. Do not write boolean OR in query. Set case_sensitive=true for short acronyms like AI or IA. For Romanian auto-captions or mixed diacritics, accent_insensitive=true with word_mode='romanian' is recommended. Unknown or expired source IDs fail.",
+    "description": "Search original segments. Defaults to format='compact'. Supports videos[], source_ids[] and speakers[] filters, per-term case_sensitive alternatives, and optional fuzzy ASR-variant matching. Multi-word alternatives always match as phrases; with match='phrase' or with match='any' plus alternatives, the primary query also matches as a phrase. Do not write boolean OR in query. Set case_sensitive=true for short acronyms like AI or IA. For Romanian auto-captions or mixed diacritics, accent_insensitive=true with word_mode='romanian' is recommended. Unknown or expired source IDs fail. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item).",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "query": {
@@ -7410,6 +7914,26 @@
           ],
           "title": "Format",
           "type": "string"
+        },
+        "speakers": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 20,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep passages attributed to one of these exact names: the manual label from label_speaker, else the speaker tag ingested with the source.",
+          "title": "Speakers"
         }
       },
       "required": [
@@ -7421,13 +7945,50 @@
     },
     "outputSchema": {
       "additionalProperties": true,
+      "properties": {
+        "total": {
+          "description": "Every match before limit and offset.",
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "truncated": {
+          "description": "True while matches remain after this page.",
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "next_offset": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Offset of the next page while truncated, else null.",
+          "title": "Next Offset"
+        }
+      },
+      "required": [
+        "total",
+        "truncated",
+        "next_offset"
+      ],
       "title": "find_evidenceDictOutput",
       "type": "object"
     }
   },
   {
     "name": "get_context",
-    "description": "Retrieve segments overlapping [start,end) in seconds from one source version.",
+    "description": "Retrieve segments overlapping [start,end) in seconds from one source version. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item).",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "source_id": {
@@ -7480,6 +8041,37 @@
     },
     "outputSchema": {
       "additionalProperties": true,
+      "properties": {
+        "total": {
+          "description": "Every match before limit and offset.",
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        },
+        "truncated": {
+          "description": "True while matches remain after this page.",
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "next_offset": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Offset of the next page while truncated, else null.",
+          "title": "Next Offset"
+        }
+      },
+      "required": [
+        "total",
+        "truncated",
+        "next_offset"
+      ],
       "title": "get_contextDictOutput",
       "type": "object"
     }
@@ -7487,6 +8079,12 @@
   {
     "name": "get_evidence",
     "description": "Resolve a stable source_id:ordinal citation.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
     "inputSchema": {
       "properties": {
         "evidence_id": {
@@ -7774,6 +8372,12 @@
           },
           "title": "Related Claims",
           "type": "array"
+        },
+        "speaker_label": {
+          "description": "Manual, unverified attribution from label_speaker. Omitted while the passage has none.",
+          "maxLength": 256,
+          "title": "Speaker Label",
+          "type": "string"
         }
       },
       "required": [

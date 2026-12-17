@@ -138,6 +138,7 @@ pub fn validate_run_request(raw: &Value) -> Result<RunRequest> {
         accent_insensitive: s.accent_insensitive,
         case_sensitive: s.case_sensitive,
         fuzzy: s.fuzzy,
+        speakers: s.speakers.as_deref(),
     };
     search_clause(q, &opts)?;
 

@@ -109,6 +109,16 @@ pub struct Source {
     pub expires_at: Option<String>,
     #[serde(skip)]
     pub last_end: Option<f64>,
+    /// Manual speaker labels on this version, in order of first appearance.
+    /// Filled by `inspect` and omitted while the version has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speaker_labels: Vec<SpeakerLabelCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeakerLabelCount {
+    pub speaker: String,
+    pub passages: i64,
 }
 
 impl Source {
@@ -430,6 +440,7 @@ impl Sources {
                     refresh_after,
                     expires_at,
                     last_end,
+                    speaker_labels: Vec::new(),
                 });
             }
         }
@@ -442,7 +453,21 @@ impl Sources {
         if found.is_empty() {
             return Err(Error::source_unavailable("Source unavailable or expired"));
         }
-        Ok(found.remove(0))
+        let mut source = found.remove(0);
+        let db = self.store.connect()?;
+        let mut stmt = db.prepare(
+            "SELECT speaker,count(*) FROM speaker_labels WHERE source_id=? \
+             GROUP BY speaker ORDER BY min(ordinal)",
+        )?;
+        source.speaker_labels = stmt
+            .query_map([&source.source_id], |r| {
+                Ok(SpeakerLabelCount {
+                    speaker: r.get(0)?,
+                    passages: r.get(1)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(source)
     }
 
     pub fn set_languages(&self, source_id: &str, languages: &[String]) -> Result<Source> {
@@ -523,6 +548,8 @@ impl Sources {
         }
         if !ids.is_empty() && !dry_run {
             for sid in &ids {
+                // Explicit so a connection without foreign keys leaves nothing behind.
+                db.execute("DELETE FROM speaker_labels WHERE source_id=?", [sid])?;
                 db.execute("DELETE FROM passages WHERE source_id=?", [sid])?;
             }
             for sid in &ids {

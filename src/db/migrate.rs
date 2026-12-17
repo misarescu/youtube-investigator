@@ -6,7 +6,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use crate::error::{Error, Result};
 
 const BASELINE: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const TABLES: &[&str] = &[
     "sources",
     "passages",
@@ -64,7 +64,7 @@ fn verify_workspace(db: &Connection) -> Result<()> {
         return Err(Error::runtime("Not a YouTube Investigator database"));
     }
 
-    // Both supported versions have the same triggers and no views. Compare
+    // Every supported version has the same triggers and no views. Compare
     // definitions as well as names before running any DDL or data updates.
     static EXPECTED: OnceLock<SchemaObjects> = OnceLock::new();
     if EXPECTED.get().is_none() {
@@ -78,8 +78,8 @@ fn verify_workspace(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Refuse unknown layouts without changing them. Fresh databases and v1.2
-/// upgrades share the same schema delta and a single immediate transaction.
+/// Refuse unknown layouts without changing them. Fresh databases and upgrades
+/// from schema 12 or 13 apply the same deltas in a single immediate transaction.
 pub fn migrate(db: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -91,12 +91,12 @@ pub fn migrate(db: &Connection) -> Result<()> {
                 })?;
             if occupied {
                 return Err(Error::runtime(format!(
-                    "Expected an empty database or a v1 workspace (schema 12 or {SCHEMA_VERSION}); found unversioned schema 0"
+                    "Expected an empty database or a v1 workspace (schema 12 to {SCHEMA_VERSION}); found unversioned schema 0"
                 )));
             }
             tx.execute_batch(BASELINE)?;
         }
-        12 | SCHEMA_VERSION => verify_workspace(&tx)?,
+        12..=SCHEMA_VERSION => verify_workspace(&tx)?,
         v if v > SCHEMA_VERSION => {
             return Err(Error::runtime(format!(
                 "database schema {v} is newer than this binary supports ({SCHEMA_VERSION})"
@@ -104,17 +104,23 @@ pub fn migrate(db: &Connection) -> Result<()> {
         }
         v => {
             return Err(Error::runtime(format!(
-                "database schema {v} is older than this binary supports (expected schema 12 or {SCHEMA_VERSION})"
+                "database schema {v} is older than this binary supports (expected schema 12 to {SCHEMA_VERSION})"
             )));
         }
     }
-    if version < SCHEMA_VERSION {
+    if version < 13 {
         tx.execute_batch(include_str!("schema13.sql"))?;
+    }
+    if version < 14 {
+        tx.execute_batch(include_str!("schema14.sql"))?;
+    }
+    if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     // Reject a database whose claimed version does not match these columns.
     tx.prepare("SELECT actor FROM result_sets LIMIT 0")?;
     tx.prepare("SELECT units_spent,unit_budget FROM discovery_quota LIMIT 0")?;
+    tx.prepare("SELECT source_id,ordinal,speaker,actor,created FROM speaker_labels LIMIT 0")?;
     tx.commit()?;
     Ok(())
 }

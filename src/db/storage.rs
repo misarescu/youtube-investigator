@@ -18,7 +18,8 @@ use crate::sources::{self, ACTIVE};
 
 const SELECT_SQL: &str = "SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,\
     coalesce(p.language,s.language) language,s.languages,s.video,s.origin,s.added,s.channel,\
-    s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition \
+    s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition,\
+    (SELECT l.speaker FROM speaker_labels l WHERE l.source_id=p.source_id AND l.ordinal=p.ordinal) \
     FROM passages p JOIN sources s ON s.id=p.source_id AND (s.expires_at IS NULL OR s.expires_at>?) ";
 
 /// Create a missing database file readable by its owner alone. SQLite gives the
@@ -335,6 +336,7 @@ impl Store {
         let model: Option<String> = row.get(17)?;
         let model_revision: Option<String> = row.get(18)?;
         let raw_acq: Option<String> = row.get(19)?;
+        let speaker_label: Option<String> = row.get(20)?;
 
         let video = if id_re().is_match(&raw_video) {
             raw_video
@@ -365,6 +367,7 @@ impl Store {
             end,
             text,
             speaker,
+            speaker_label,
             confidence,
             evidence_id: format!("{source_id}:{ordinal}"),
             source_id,
@@ -450,6 +453,100 @@ impl Store {
             opts.source_id,
             opts.source_ids,
             matcher,
+        )
+    }
+
+    /// Read one page and count every row the same filter matches, in one snapshot.
+    #[allow(clippy::too_many_arguments)]
+    fn read_page(
+        &self,
+        join: &str,
+        where_sql: &str,
+        order_sql: &str,
+        params: &[rusqlite::types::Value],
+        limit: usize,
+        offset: usize,
+        source_id: Option<&str>,
+        source_ids: Option<&[String]>,
+        matcher: Option<Matcher>,
+    ) -> Result<(Vec<Evidence>, usize)> {
+        if !(1..=100).contains(&limit) || offset > 10_000_000 {
+            return Err(Error::validation("Invalid page size or offset"));
+        }
+        let conn = self.read()?;
+        let res = (|| -> Result<(Vec<Evidence>, usize)> {
+            if conn.is_autocommit() {
+                conn.execute_batch("BEGIN")?;
+            }
+            let stamp = sources::read_snapshot_sources(&conn, source_id, source_ids)?;
+            let has_matcher = matcher.is_some();
+            if let Some(m) = matcher {
+                let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+                conn.create_scalar_function("matches_query", 1, flags, move |ctx| {
+                    let s = ctx.get_raw(0).as_str()?;
+                    Ok(m(s))
+                })?;
+            }
+            let mut filter: Vec<rusqlite::types::Value> = Vec::with_capacity(params.len() + 3);
+            filter.push(rusqlite::types::Value::Text(stamp));
+            filter.extend_from_slice(params);
+            let mut paged = filter.clone();
+            paged.push(rusqlite::types::Value::Integer(limit as i64));
+            paged.push(rusqlite::types::Value::Integer(offset as i64));
+            let sql =
+                format!("{SELECT_SQL}{join}WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?");
+            let rows: Vec<Evidence> = {
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mapped = stmt.query_map(params_from_iter(paged.iter()), Self::row_to_evidence)?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            // A short first page already holds every match.
+            let total = if offset == 0 && rows.len() < limit {
+                rows.len()
+            } else {
+                let count_sql = format!(
+                    "SELECT count(*) FROM passages p JOIN sources s ON s.id=p.source_id \
+                     AND (s.expires_at IS NULL OR s.expires_at>?) {join}WHERE {where_sql}"
+                );
+                let count: i64 =
+                    conn.query_row(&count_sql, params_from_iter(filter.iter()), |r| r.get(0))?;
+                count.max(0) as usize
+            };
+            if has_matcher {
+                let _ = conn.remove_function("matches_query", 1);
+            }
+            Ok((rows, total))
+        })();
+        if res.is_err() {
+            let _ = conn.remove_function("matches_query", 1);
+        }
+        res
+    }
+
+    /// Search one page and report how many passages match in total.
+    pub fn search_page(
+        &self,
+        query: &str,
+        opts: &SearchOptions<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Evidence>, usize)> {
+        let parts = search_clause_parts(query, opts)?;
+        let vals: Vec<rusqlite::types::Value> = parts
+            .params
+            .into_iter()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        self.read_page(
+            parts.join,
+            &parts.where_sql,
+            parts.order_sql,
+            &vals,
+            limit,
+            offset,
+            opts.source_id,
+            opts.source_ids,
+            parts.matcher,
         )
     }
 
@@ -638,6 +735,59 @@ impl Store {
         ];
         self.read_rows(
             "WHERE s.id=? AND p.end>? AND p.start<? ORDER BY p.start,p.ordinal",
+            &params,
+            limit,
+            offset,
+            Some(&sid),
+            None,
+            None,
+        )
+    }
+
+    /// A page of `context` with the number of passages overlapping the interval.
+    pub fn context_page(
+        &self,
+        source_id: &str,
+        start: f64,
+        end: f64,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Evidence>, usize)> {
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || start >= end {
+            return Err(Error::validation("Invalid time interval"));
+        }
+        let sid = validate_source_id(source_id)?;
+        let params = vec![
+            rusqlite::types::Value::Text(sid.clone()),
+            rusqlite::types::Value::Real(start),
+            rusqlite::types::Value::Real(end),
+        ];
+        self.read_page(
+            "",
+            "s.id=? AND p.end>? AND p.start<?",
+            "p.start,p.ordinal",
+            &params,
+            limit,
+            offset,
+            Some(&sid),
+            None,
+            None,
+        )
+    }
+
+    /// A page of `transcript` with the number of passages in the source.
+    pub fn transcript_page(
+        &self,
+        source_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Evidence>, usize)> {
+        let sid = validate_source_id(source_id)?;
+        let params = vec![rusqlite::types::Value::Text(sid.clone())];
+        self.read_page(
+            "",
+            "s.id=?",
+            "p.ordinal",
             &params,
             limit,
             offset,
