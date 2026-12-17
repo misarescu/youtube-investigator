@@ -1,6 +1,6 @@
 # Local imports, transcription and audio archives
 
-All file imports are confined to `IMPORT_ROOT` (the CLI defaults to the current working directory for `ingest` and `ingest-batch` only — `submit-job` requires `IMPORT_ROOT` explicitly; omit `IMPORT_ROOT` to disable MCP file access). Pass relative paths without traversal or symlinks. No URL is ever fetched as media, and no raw media bytes are persisted in SQLite.
+All file imports are confined to `IMPORT_ROOT` (the CLI defaults to the current working directory for `ingest` and `ingest-batch` only — `submit-job` requires `IMPORT_ROOT` explicitly; omit `IMPORT_ROOT` to disable MCP file access). Pass relative paths without traversal or symlinks. No URL is fetched as media unless the operator turns on [URL audio](#url-audio-opt-in), and no raw media bytes are persisted in SQLite.
 
 ## Transcript formats
 
@@ -43,13 +43,14 @@ Each file is imported atomically; per-item successes, duplicates, and errors are
 
 ## Local transcription (Faster-Whisper)
 
-The Rust worker handles authorization, decoding, job limits, validation and storage. For inference only, it starts an isolated Python binding to Faster-Whisper. No inference packages are needed for transcript imports, caption tracks, search or MCP. Use Linux or macOS with FFmpeg supporting the seekable `fd` protocol and a trusted local CTranslate2 model directory containing `model.bin` and `tokenizer.json`. The worker never downloads models. Provision the directory separately and mount it read-only.
+The Rust worker handles authorization, decoding, job limits, validation and storage. For inference only, it starts an isolated Python binding to Faster-Whisper. No inference packages are needed for transcript imports, caption tracks, search or MCP. Use Linux or macOS with FFmpeg supporting the seekable `fd` protocol and a trusted local CTranslate2 model directory containing `model.bin` and `tokenizer.json`. The worker never downloads models. Install one with [`models fetch`](#models) or provision the directory yourself, and mount it read-only.
 
 ```sh
 python3.12 -m venv .venv
 .venv/bin/python3 -m pip install 'faster-whisper==1.2.1'
 export PATH="$PWD/.venv/bin:$PATH"
-export WHISPER_MODEL="$PWD/models/tiny" IMPORT_ROOT="$PWD/imports"
+yt-investigator models fetch large-v3-turbo
+export WHISPER_MODEL="$PWD/models/large-v3-turbo" IMPORT_ROOT="$PWD/imports"
 ffmpeg -hide_banner -protocols | grep -w fd
 ```
 
@@ -57,7 +58,71 @@ Use a fresh virtual environment containing only inference dependencies. The work
 
 The worker accepts WAV, MP3, FLAC, OGG, AAC, MP4, M4A, MOV, WebM and MKV files. For both local jobs and owner archives, FFmpeg reads an open file descriptor and decodes only the first audio stream. That stream must use a supported codec. The decoder allowlist covers integer PCM (8, 16, 24 or 32 bits), floating-point PCM (32 or 64 bits), G.711 A-law and μ-law, MP3, FLAC, Vorbis, Opus, AAC, ALAC, AC-3 and E-AC-3. For example, an MP4 with AAC audio works even with video decoding disabled. A WAV with ADPCM audio fails the job.
 
-Inference runs locally on CPU (`int8`), never uploads media, and produces model-estimated timestamps. Omit `--language` for automatic detection or use a multilingual model for non-English audio.
+Inference runs locally, on CPU (`int8`) unless you choose a [GPU](#gpu), never uploads media, and produces model-estimated timestamps. Omit `--language` for automatic detection. The models below are multilingual.
+
+### Models
+
+`yt-investigator models list` shows the models this release can install. `yt-investigator models fetch NAME` downloads one from Hugging Face over HTTPS into `MODEL_DIR` (default `./models`, or pass `--dir`) and prints the `WHISPER_MODEL` path to export.
+
+```sh
+yt-investigator models fetch large-v3-turbo
+yt-investigator models fetch large-v3 --dir /srv/models
+```
+
+Each model is pinned to one repository commit, and every file has a pinned size and SHA-256. A file is written beside its final name, checked, then renamed. A mismatch removes the download and fails the command. Files that already verify are skipped, so an interrupted fetch can be repeated. The command is CLI-only: no MCP tool or worker downloads a model. Model weights keep their own license (MIT for all three).
+
+| Name | Download | Use |
+| --- | ---: | --- |
+| `large-v3` | 3.1 GB | Most accurate. Recommended for Romanian when the time is available. |
+| `large-v3-turbo` | 1.6 GB | Recommended CPU default for Romanian. Close to `large-v3` and several times faster. |
+| `tiny` | 78 MB | Checks that the worker runs. Too inaccurate for evidence. |
+
+The real-time factor is processing time divided by audio length, so lower is faster. These were measured for v1.5.0 on one machine (Apple M1 Pro, CPU `int8`, voice activity filter on, synthetic Romanian speech with about a quarter silence):
+
+| Model | `WHISPER_CPU_THREADS` | Real-time factor | One hour of audio |
+| --- | ---: | ---: | ---: |
+| `large-v3-turbo` | 2 (default) | 0.32 | about 20 minutes |
+| `large-v3-turbo` | 4 | 0.16 | about 10 minutes |
+| `large-v3-turbo` | 8 | 0.14 | about 8 minutes |
+| `large-v3` | 2 (default) | 1.1 | about 70 minutes |
+| `large-v3` | 8 | 0.93 | about 55 minutes |
+| `tiny` | 2 (default) | 0.05 | about 3 minutes |
+
+Treat them as a rough guide: other processors, music or crosstalk change the result, and no x86 or GPU machine was measured. Run one short job and read `real_time_factor` from `job-status` to plan for your hardware. With `large-v3` on a CPU, an hour of audio does not fit the default `JOB_TIMEOUT=1800`: raise it, or retry the job, which [continues after the last finished window](#long-recordings).
+
+### Voice activity filter and quality flags
+
+`WHISPER_VAD=true` (the default) turns on Faster-Whisper's voice activity filter, which skips music and silence before decoding. This removes most of the text a model invents over non-speech audio. Set `WHISPER_VAD=false` to decode everything. A recording with no recognized speech fails with `No speech detected in the audio` instead of saving an empty source.
+
+The worker checks every finished transcript for two signs of trouble and records them beside the passages, never in them:
+
+- `repetition`: three or more neighbouring segments with the same words, one phrase of up to eight words looping inside a segment, or a model compression ratio above 2.4. These are the usual marks of a hallucinated loop.
+- `overlap`: a segment that starts more than a second inside audio an earlier segment already covers, which can happen where two [windows](#long-recordings) meet.
+
+A flagged passage keeps its original text and citation. `get_evidence` and standard or full results list the flags under `quality_flags`. Compact output adds a `quality_flags` array, one entry per item, only when a page has a flagged passage. `job_status` counts them in `flagged_segments`. Each segment's `confidence` is the model's average token probability. Neither value says whether the words are right: read flagged passages against the recording before citing them. `export_evidence` reproduces the source record without flags.
+
+### Long recordings
+
+The worker decodes a recording once, then transcribes it in windows of `CHUNK_SECONDS` (default 600, range 30–1800). Neighbouring windows share `CHUNK_OVERLAP_SECONDS` of audio (default 15, range 0–60, at most half a window), and the handover between them is placed at a segment boundary inside the shared audio so no speech is lost or repeated. The language detected in the first window with speech is used for the rest.
+
+Each finished window is saved in the queue. If the worker crashes, is stopped, or reaches `JOB_TIMEOUT`, the job fails as before, and `retry-job` (or a new identical submission) continues after the last finished window. Saved windows are reused only for the same audio bytes, model revision, language request and window settings. They are removed when the job completes, when its last subscriber cancels, or after seven days.
+
+`job_status` and `list_jobs` report the work as it runs:
+
+| Field | Meaning |
+| --- | --- |
+| `audio_seconds` | Decoded length of the recording |
+| `progress` | Percent of the audio transcribed so far, including resumed windows |
+| `real_time_factor` | Processing seconds per second of audio in this attempt (0.3 means 10 minutes of audio take 3 minutes) |
+| `eta_seconds` | Estimated seconds left at that speed, while the job runs |
+| `flagged_segments` | Passages with a quality flag, once the job completes |
+| `device` | `cpu` or `cuda`, as reported by the binding |
+
+Each is null until the worker knows it. `JOB_TIMEOUT` bounds one attempt, so raise it for long recordings on a slow model, or retry to continue.
+
+### GPU
+
+Set `WHISPER_DEVICE=cuda` on a machine with an NVIDIA GPU and the CUDA libraries CTranslate2 needs (cuBLAS and cuDNN). The binding loads the model with `float16`. If the GPU cannot be used, the binding falls back to CPU `int8`. If a missing CUDA library ends the binding outright, the worker repeats that window on the CPU and uses the CPU for the rest of the job. `device` in the job status shows which one ran. The worker passes `LD_LIBRARY_PATH` and `CUDA_VISIBLE_DEVICES` to the binding only in this mode, and on Linux it does not apply the `JOB_MEMORY_MB` address-space limit, which CUDA cannot run under. The default is `cpu`. The GPU path is not covered by the offline tests.
 
 ## Background transcription queue
 
@@ -83,6 +148,10 @@ Use `yt-investigator cancel-job JOB_ID` to stop queued or running work and `yt-i
 | `JOB_MEMORY_MB` | `4096` | Linux `RLIMIT_AS` / macOS sampled RSS cap in MiB (128–131072) |
 | `DECODE_TIMEOUT` | `120` | FFmpeg decode timeout in seconds (1–600) |
 | `MAX_QUEUED_JOBS` | `1000` | Distinct waiting worker attempts (1–100000) |
+| `CHUNK_SECONDS` | `600` | Length of one transcription window (30–1800) |
+| `CHUNK_OVERLAP_SECONDS` | `15` | Audio shared by neighbouring windows (0–60, at most half a window) |
+| `WHISPER_VAD` | `true` | Skip non-speech audio before decoding |
+| `WHISPER_DEVICE` | `cpu` | `cuda` uses an NVIDIA GPU and falls back to CPU |
 
 See [job sharing](job-sharing.md) for multi-agent deduplication and priorities.
 
@@ -102,7 +171,7 @@ For authorized captionless videos, a publisher can mount a read-only local archi
 }
 ```
 
-The worker verifies the exact video ID, file SHA-256, `authorized: true`, `alignment: "same_timeline"`, and decoded duration within 50 ms of `video_duration_ms` before saving. No YouTube audio is ever downloaded, and no automatic fallback occurs after a caption failure.
+The worker verifies the exact video ID, file SHA-256, `authorized: true`, `alignment: "same_timeline"`, and decoded duration within 50 ms of `video_duration_ms` before saving. This path never downloads audio, and no automatic fallback occurs after a caption failure.
 
 ```sh
 export AUDIO_ARCHIVE_ROOT=/mnt/owner-archive WHISPER_MODEL="$PWD/models/tiny" EVIDENCE_DB="$PWD/archive.sqlite3"
@@ -111,3 +180,40 @@ yt-investigator worker --once
 ```
 
 For an offline check, use a temporary workspace and a synthetic recording with an authorized archive entry. Confirm that `job-status` returns a completed source, then use `yt-investigator search TERM` and `yt-investigator evidence SOURCE_ID:1` to check the original text, model revision, archive digest and timestamps. Keep all media and output private.
+
+## URL audio (opt-in)
+
+YouTube's automatic captions are often poor for Romanian and other languages, and a researcher rarely holds the original recording. With `ALLOW_URL_AUDIO=1`, `transcribe_url` (CLI `transcribe-url`) queues a job that downloads one video's audio track with [yt-dlp](https://github.com/yt-dlp/yt-dlp) and transcribes it locally.
+
+> **This is off by default and is the operator's responsibility.** Downloading audio this way does not use an authorized platform interface and may breach the [YouTube Terms of Service](https://www.youtube.com/t/terms) or copyright law where you are. Turn it on only for content you are permitted to copy. Nothing else in the project downloads media, and nothing falls back to this path: a failed caption import or an empty search never starts a download.
+
+```sh
+python3 -m pip install yt-dlp          # in the worker's environment, kept up to date
+export ALLOW_URL_AUDIO=1 IMPORT_ROOT="$PWD/imports" WHISPER_MODEL="$PWD/models/large-v3-turbo"
+yt-investigator transcribe-url 'https://www.youtube.com/watch?v=VIDEO_ID' --language ro
+yt-investigator worker --once
+yt-investigator job-status JOB_ID
+yt-investigator transcript --video VIDEO_ID
+```
+
+- **Switch.** Set `ALLOW_URL_AUDIO=1` and a writable `IMPORT_ROOT` for the submitting process and the worker. Without the switch the call fails with an error that names it, and a worker refuses any queued URL job. The tool is in the `complete` MCP profile only, and no [remote role](remote.md) may call it.
+- **What is fetched.** The call accepts a video ID or a YouTube URL and stores only the 11-character ID. The worker builds the watch URL itself and starts `yt-dlp` from an absolute `PATH` directory with fixed arguments, no configuration file, no plugins, no cookies and only `PATH` in its environment. It requests one audio-only stream (`m4a`, else `webm`), refuses live streams and playlists, and applies `MAX_MEDIA_SECONDS` and `MAX_MEDIA_BYTES`. Private, age-restricted or member-only videos are not supported.
+- **Where it goes.** The file lands in `IMPORT_ROOT/url-audio/` and is decoded by the same confined FFmpeg path as a local job, so no separate transcode is kept. The decoded length must match the listed duration within 2 seconds or 1%, otherwise the download is discarded and the job fails.
+- **Cleanup.** The audio is deleted when the job completes. With `KEEP_AUDIO=1` it is kept as `url-audio/VIDEO_ID.EXT`. A download that cannot be decoded or does not match the listed duration is deleted at once. After any other failure it stays for up to seven days so that a retry can continue without fetching again. Cancelling a running job removes its download when the attempt stops. The worker removes leftover files in its own naming pattern (`VIDEO_ID.16-hex.EXT`) once they are seven days old and never touches other names. Mount `IMPORT_ROOT` read-write for the worker only when you use this feature.
+- **Not a local recording.** `submit_job` refuses files under `url-audio/`, so kept audio cannot be queued again under another video ID or origin. To transcribe it with another model, call `transcribe_url` again.
+- **Record.** `channel`, `title`, `published_at`, duration and chapters come from yt-dlp's metadata. The source records the origin `YouTube audio downloaded with yt-dlp`, the file's SHA-256, the model and its revision. Because that metadata comes from the platform, the source expires after 30 days like an enriched import. Pass `no_expiry=true` (`--no-expiry`) when you may keep it longer.
+- **Limits.** yt-dlp changes often and YouTube may require a JavaScript runtime or refuse a network. A failed download reports `Audio download failed` without the tool's output. Check `yt-dlp --version` and try the same video by hand. The Docker media image does not include yt-dlp.
+
+## Transcript versions
+
+A speech-recognition run never replaces a caption or panel import. Each is its own source with its own `source_id`, so earlier citations stay valid and `audit_citations` keeps passing. Reads can choose between them:
+
+| `version` | Sources |
+| --- | --- |
+| `asr` | Transcribed by the local model (`submit_job`, `acquire_audio`, `transcribe_url`) |
+| `youtube` | Every other source: caption tracks, panel copies and transcript files |
+| `best` | `asr` for a video that has one, otherwise the rest |
+
+- `find_evidence`, `research_results`, `investigate` and CLI `search --version` accept `version`. Left out, they search every version, as before. The filter picks a kind, not a single source: a video transcribed twice, for example with two models, returns hits from both runs. Narrow with `source_ids` or remove the run you no longer want with `delete_source`.
+- `get_transcript` accepts `video` with an optional `version` (default `best`) in place of `source_id`, and reads the newest matching source. Every item names its `source_id`: use it for later pages. CLI: `yt-investigator transcript --video VIDEO_ID --version youtube`.
+- `list_sources` shows every version of a video with its `extraction_method`.

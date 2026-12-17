@@ -890,6 +890,9 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
         if let Some(labels) = compact.get("speaker_labels") {
             obj.insert("evidence_speaker_labels".into(), labels.clone());
         }
+        if let Some(flags) = compact.get("quality_flags") {
+            obj.insert("evidence_quality_flags".into(), flags.clone());
+        }
         obj.insert("entities".into(), json!(entities));
         obj.insert("claims".into(), Value::Array(compact_claims));
         if has_claim_dates {

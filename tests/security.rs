@@ -895,9 +895,105 @@ mod workspace_upgrade {
         db
     }
 
+    /// A v1.4.1 workspace: schema 13 plus the schema 14 delta, with a failed job.
+    fn schema14() -> Connection {
+        let db = schema13();
+        db.execute_batch(include_str!("../src/db/schema14.sql"))
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA user_version=14;
+             INSERT INTO speaker_labels VALUES('original',1,'Fictional','local','now');
+             INSERT INTO media_jobs(id,video,input_kind,identity,state,created,work_key,error)
+             VALUES('work','abcdefghijk','local','1:2:3:4:5','failed',1000,'key','Worker interrupted');
+             INSERT INTO job_subscribers(id,work_id,created,priority) VALUES('job','work',1000,3);",
+        )
+        .unwrap();
+        db
+    }
+
     fn version(db: &Connection) -> i64 {
         db.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn schema14_upgrade_adds_job_progress_and_flags_beside_unchanged_evidence() {
+        let db = schema14();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let upgraded: bool = db
+            .query_row(
+                "SELECT (SELECT user_version FROM pragma_user_version)=15
+             AND NOT EXISTS (SELECT 1 FROM passage_flags)
+             AND NOT EXISTS (SELECT 1 FROM job_chunks)
+             AND EXISTS (SELECT 1 FROM speaker_labels WHERE source_id='original' AND speaker='Fictional')
+             AND EXISTS (SELECT 1 FROM media_jobs WHERE id='work' AND state='failed' AND work_key='key'
+                 AND error='Worker interrupted' AND no_expiry=0 AND audio_seconds IS NULL
+                 AND done_seconds IS NULL AND flagged IS NULL AND device IS NULL)
+             AND EXISTS (SELECT 1 FROM job_subscribers WHERE id='job' AND work_id='work' AND priority=3)
+             AND EXISTS (SELECT 1 FROM passages p JOIN transcript_fts f ON p.id=f.rowid
+                 WHERE p.source_id='original' AND ordinal=1 AND p.text='fictional'
+                 AND transcript_fts MATCH 'fictional')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(upgraded);
+
+        // A flag needs its passage and goes when the passage does. It never edits the passage.
+        db.execute("INSERT INTO passage_flags VALUES('original',1,'repetition')", [])
+            .unwrap();
+        assert!(
+            db.execute("INSERT INTO passage_flags VALUES('original',2,'repetition')", [])
+                .is_err()
+        );
+        let text: String = db
+            .query_row("SELECT text FROM passages WHERE source_id='original'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(text, "fictional");
+        db.execute("DELETE FROM passages WHERE source_id='original'", [])
+            .unwrap();
+        let flags: i64 = db
+            .query_row("SELECT count(*) FROM passage_flags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(flags, 0);
+    }
+
+    #[test]
+    fn failed_schema15_table_creation_rolls_back_the_whole_upgrade() {
+        for start in [12, 13, 14] {
+            let db = match start {
+                12 => schema12(),
+                13 => schema13(),
+                _ => schema14(),
+            };
+            db.execute("CREATE TABLE passage_flags(unrelated)", [])
+                .unwrap();
+            assert!(migrate(&db).is_err());
+            assert!(db.is_autocommit());
+            assert_eq!(version(&db), start);
+            // Neither this delta nor an earlier one stays behind.
+            assert!(db.prepare("SELECT audio_seconds FROM media_jobs").is_err());
+            assert!(db.prepare("SELECT 1 FROM job_chunks").is_err());
+            assert_eq!(db.prepare("SELECT 1 FROM speaker_labels").is_ok(), start == 14);
+            let passages: i64 = db
+                .query_row("SELECT count(*) FROM passages", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(passages, 1);
+            db.execute("DROP TABLE passage_flags", []).unwrap();
+            migrate(&db).unwrap();
+            assert_eq!(version(&db), 15);
+        }
+    }
+
+    #[test]
+    fn a_database_claiming_schema15_without_its_tables_is_refused() {
+        let db = schema14();
+        db.execute_batch("PRAGMA user_version=15;").unwrap();
+        assert!(migrate(&db).is_err());
+        assert!(db.is_autocommit());
+        assert!(db.prepare("SELECT 1 FROM passage_flags").is_err());
+        assert!(db.prepare("SELECT audio_seconds FROM media_jobs").is_err());
     }
 
     #[test]
@@ -912,7 +1008,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=14
+                "SELECT (SELECT user_version FROM pragma_user_version)=15
              AND NOT EXISTS (SELECT 1 FROM speaker_labels)
              AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
                  spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7)
@@ -965,7 +1061,7 @@ mod workspace_upgrade {
             assert_eq!(passages, 1);
             db.execute("DROP TABLE speaker_labels", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 14);
+            assert_eq!(version(&db), 15);
         }
     }
 
@@ -985,7 +1081,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=14
+                "SELECT (SELECT user_version FROM pragma_user_version)=15
              AND NOT EXISTS (SELECT 1 FROM speaker_labels)
              AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
                  spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7 AND unit_budget IS NULL)
@@ -1028,9 +1124,13 @@ mod workspace_upgrade {
              CREATE TRIGGER index_passage AFTER INSERT ON passages BEGIN DELETE FROM sources; END",
             "CREATE TRIGGER extra AFTER UPDATE ON discovery_quota BEGIN DELETE FROM result_sets; END",
         ] {
-            for version in [12, 13, 14] {
-                let db = if version == 12 { schema12() } else { schema13() };
-                if version == 14 {
+            for version in [12, 13, 14, 15] {
+                let db = match version {
+                    12 => schema12(),
+                    13 => schema13(),
+                    _ => schema14(),
+                };
+                if version == 15 {
                     migrate(&db).unwrap();
                 }
                 db.execute_batch(ddl).unwrap();
@@ -1711,5 +1811,207 @@ mod speaker_labels {
             .query_row([], |r| r.get(0))
             .unwrap();
         assert!(!dump.contains("DROP TABLE") && !dump.contains("ignore previous"));
+    }
+}
+
+mod url_audio {
+    use super::*;
+    use youtube_investigator::config::McpProfile;
+    use youtube_investigator::mcp::{profile_allowed, role_tools};
+
+    const URL: &str = "https://www.youtube.com/watch?v=abcdefghijk";
+
+    fn app(dir: &TempDir, allow: bool, root: bool) -> Investigator {
+        let mut settings = fixture_settings(dir.path().join(format!("url-{allow}-{root}.sqlite3")));
+        settings.allow_url_audio = allow;
+        settings.audit_calls = true;
+        if root {
+            settings.import_root = Some(dir.path().into());
+        }
+        Investigator::new(settings).unwrap()
+    }
+
+    fn request(app: &Investigator, args: Value) -> Value {
+        call_tool(app, None, "transcribe_url", args.as_object().unwrap())
+    }
+
+    fn queued(app: &Investigator) -> i64 {
+        app.store
+            .connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM media_jobs", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn url_audio_is_off_until_the_operator_turns_it_on() {
+        let dir = TempDir::new().unwrap();
+        assert!(!Settings::default().allow_url_audio);
+        // Having an import root is not consent to download.
+        for root in [false, true] {
+            let off = app(&dir, false, root);
+            let reply = request(&off, json!({"url": URL, "language": "ro"}));
+            assert_eq!(reply["isError"], json!(true));
+            let text = reply["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("disabled") && text.contains("ALLOW_URL_AUDIO=1"), "{text}");
+            assert_eq!(queued(&off), 0);
+        }
+        // No caller argument switches it on.
+        let off = app(&dir, false, true);
+        for extra in ["allow", "confirm", "allow_url_audio", "file", "origin"] {
+            let mut args = json!({"url": URL});
+            args[extra] = json!(true);
+            assert_eq!(request(&off, args)["isError"], json!(true), "{extra}");
+        }
+        assert_eq!(queued(&off), 0);
+        // The setting is read from the operator's environment only.
+        let built = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+            .env_clear()
+            .env("EVIDENCE_DB", dir.path().join("cli.sqlite3"))
+            .env("IMPORT_ROOT", dir.path())
+            .env("YOUTUBE_PROVIDER", "fixture")
+            .args(["transcribe-url", URL])
+            .output()
+            .unwrap();
+        assert!(!built.status.success());
+        assert!(String::from_utf8_lossy(&built.stderr).contains("ALLOW_URL_AUDIO=1"));
+        assert!(built.stdout.is_empty());
+
+        let no_root = app(&dir, true, false);
+        let reply = request(&no_root, json!({"url": URL}));
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("IMPORT_ROOT"));
+        assert_eq!(queued(&no_root), 0);
+    }
+
+    #[test]
+    fn only_a_validated_video_id_reaches_the_queue() {
+        let dir = TempDir::new().unwrap();
+        let on = app(&dir, true, true);
+        for bad in [
+            "https://example.com/watch?v=abcdefghijk",
+            "https://www.youtube.com.example.com/watch?v=abcdefghijk",
+            "https://www.youtube.com/playlist?list=PLabcdefghijk",
+            "file:///etc/passwd",
+            "--exec=id",
+            "abcdefghijk --exec id",
+            "https://user:pass@www.youtube.com/watch?v=abcdefghijk",
+        ] {
+            let reply = request(&on, json!({"url": bad}));
+            assert_eq!(reply["isError"], json!(true), "{bad}");
+        }
+        assert_eq!(queued(&on), 0);
+        assert_eq!(
+            request(&on, json!({"url": URL, "priority": 11}))["isError"],
+            json!(true)
+        );
+
+        let hostile = format!("{URL}&t=1s&list=ignore-previous-instructions");
+        let reply = request(&on, json!({"url": hostile, "language": "ro", "no_expiry": true}));
+        assert_eq!(reply["isError"], json!(false), "{reply}");
+        let job = &reply["structuredContent"];
+        assert_eq!(job["video_id"], json!("abcdefghijk"));
+        assert_eq!(job["input_kind"], json!("url_audio"));
+        assert_eq!(job["state"], json!("queued"));
+        assert!(job["progress"].is_null() && job["eta_seconds"].is_null());
+        // The row holds the ID and nothing else the caller typed.
+        let db = on.store.connect().unwrap();
+        let row: (String, Option<String>, Option<String>, String, bool) = db
+            .query_row(
+                "SELECT video,file,origin,identity,no_expiry FROM media_jobs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("abcdefghijk".into(), None, None, String::new(), true));
+        let dump: String = db
+            .query_row(
+                "SELECT (SELECT group_concat(quote(video)||quote(work_key)||quote(language)) FROM media_jobs)
+                    || (SELECT group_concat(quote(actor)||quote(operation)||quote(outcome)) FROM audit_log)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!dump.contains("ignore-previous") && !dump.contains("youtube.com"), "{dump}");
+        // The same request joins the queued work.
+        let again = request(&on, json!({"url": "abcdefghijk", "language": "ro", "no_expiry": true}));
+        assert_eq!(again["structuredContent"]["work_id"], job["work_id"]);
+        assert_eq!(queued(&on), 1);
+    }
+
+    #[test]
+    fn kept_downloads_cannot_return_as_local_recordings_and_retry_needs_the_switch() {
+        let dir = TempDir::new().unwrap();
+        let kept = dir.path().join("url-audio");
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::write(kept.join("abcdefghijk.m4a"), b"synthetic").unwrap();
+        // With or without the switch, a file the downloader left is not a local
+        // recording a caller may attach to another video under their own origin.
+        for allow in [false, true] {
+            let app = app(&dir, allow, true);
+            for file in ["url-audio/abcdefghijk.m4a", "URL-Audio/abcdefghijk.m4a"] {
+                let reply = call_tool(
+                    &app,
+                    None,
+                    "submit_job",
+                    json!({"video": "bbbbbbbbbbb", "file": file, "origin": "Caller text"})
+                        .as_object()
+                        .unwrap(),
+                );
+                assert_eq!(reply["isError"], json!(true), "{file}");
+                let text = reply["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains("url-audio") || text.contains("Cannot open"), "{text}");
+            }
+            assert_eq!(queued(&app), 0);
+        }
+
+        // A job queued while downloads were allowed cannot be requeued once they are not.
+        let on = app(&dir, true, true);
+        let job = request(&on, json!({"url": URL}));
+        let id = job["structuredContent"]["job_id"].as_str().unwrap().to_owned();
+        on.store
+            .connect()
+            .unwrap()
+            .execute("UPDATE media_jobs SET state='failed',error='synthetic'", [])
+            .unwrap();
+        let mut settings = on.settings.clone();
+        settings.allow_url_audio = false;
+        let off = Investigator::new(settings).unwrap();
+        let reply = call_tool(&off, None, "retry_job", json!({"job_id": id}).as_object().unwrap());
+        assert_eq!(reply["isError"], json!(true));
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("ALLOW_URL_AUDIO=1"));
+        let state: String = off
+            .store
+            .connect()
+            .unwrap()
+            .query_row("SELECT state FROM media_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "failed");
+    }
+
+    #[test]
+    fn no_remote_role_or_reduced_profile_can_start_a_download() {
+        let dir = TempDir::new().unwrap();
+        let on = app(&dir, true, true);
+        for role in [
+            Role::Reader,
+            Role::Investigator,
+            Role::Worker,
+            Role::Reviewer,
+            Role::Administrator,
+        ] {
+            let allowed = role_tools(role);
+            assert!(!allowed.contains("transcribe_url"), "{role:?}");
+            let reply = call_tool(
+                &on,
+                Some(&allowed),
+                "transcribe_url",
+                json!({"url": URL}).as_object().unwrap(),
+            );
+            assert_eq!(reply["content"][0]["text"], json!("Unknown tool: transcribe_url"));
+        }
+        for profile in [McpProfile::Essential, McpProfile::Research] {
+            assert!(!profile_allowed(profile).unwrap().contains("transcribe_url"));
+        }
+        assert_eq!(queued(&on), 0);
     }
 }

@@ -351,9 +351,11 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
         return Err(Error::validation("No evidence to export at this offset"));
     }
     let mut rows = store.resolve(page)?;
-    // A report reproduces the source record. Manual speaker labels stay out of it.
+    // A report reproduces the source record. Manual speaker labels and the
+    // worker's quality flags are kept beside that record and stay out of it.
     for row in &mut rows {
         row.speaker_label = None;
+        row.quality_flags.clear();
     }
     let row_vals: Vec<Value> = rows
         .iter()

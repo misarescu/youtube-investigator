@@ -1,50 +1,85 @@
 //! Local transcription runs outside the server. Only a live lease can commit evidence.
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, now_unix};
-use crate::config::Settings;
+use super::chunks::{
+    OVERLAP, Piece, REPETITION, SAMPLE_RATE, confidence, covered_seconds, overlap_flags,
+    plan_windows, repetition_flags, stitch,
+};
+use super::{INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, now_unix, url_audio};
+use crate::config::{Settings, WhisperDevice};
 use crate::db::Store;
 use crate::error::{Error, Result};
-use crate::evidence::{Provenance, Segment};
+use crate::evidence::{
+    ASR_METHOD, Acquisition, Provenance, Segment, URL_AUDIO_ALIGNMENT, URL_AUDIO_METHOD,
+    validate_language,
+};
 use crate::imports::{file_identity, open_import};
 use crate::ingestion::{authorize_archive, decode_ffmpeg_fd, executable, verify_archive_pcm};
 
+const SWEEP_EVERY: Duration = Duration::from_secs(600);
 const INTERRUPTED: &str = "Worker interrupted or resource limit reached";
 const FAILED: &str =
     "Transcription failed. Check FFmpeg, Faster-Whisper, input, language, model and limits";
 const MODEL_ERROR: &str = "Provision a complete local model directory in WHISPER_MODEL";
+const NO_SPEECH: &str = "No speech detected in the audio";
+const INACTIVE: &str = "Job no longer active";
+/// Downloaded audio may differ from the listed duration by this much, or by one percent.
+const DURATION_SLACK_SECONDS: f64 = 2.0;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Transcript {
     language: String,
-    segments: Vec<Segment>,
+    segments: Vec<Piece>,
+    #[serde(default)]
+    device: Option<String>,
 }
 
 trait Transcriber {
     fn transcribe(&self, pcm: &[u8], language: Option<&str>) -> Result<Transcript>;
 }
 
-struct Whisper<'a>(&'a Settings);
+struct Whisper<'a> {
+    settings: &'a Settings,
+    /// Set once the GPU failed, so later windows go straight to the CPU.
+    gpu_failed: std::cell::Cell<bool>,
+}
 
 impl Transcriber for Whisper<'_> {
     fn transcribe(&self, pcm: &[u8], language: Option<&str>) -> Result<Transcript> {
-        let s = self.0;
+        let gpu = self.settings.whisper_device == WhisperDevice::Cuda && !self.gpu_failed.get();
+        if gpu {
+            // The binding falls back by itself when CUDA raises an error. A missing
+            // library can end the process instead, so the run is repeated here.
+            if let Ok(transcript) = self.run(pcm, language, WhisperDevice::Cuda) {
+                return Ok(transcript);
+            }
+            self.gpu_failed.set(true);
+        }
+        self.run(pcm, language, WhisperDevice::Cpu)
+    }
+}
+
+impl Whisper<'_> {
+    fn run(&self, pcm: &[u8], language: Option<&str>, device: WhisperDevice) -> Result<Transcript> {
+        let s = self.settings;
         let threads = s.whisper_cpu_threads.to_string();
         let failed = || Error::runtime(FAILED);
-        let mut child = Command::new(executable("python3")?)
+        let mut command = Command::new(executable("python3")?);
+        command
             .args(["-I", "-c", include_str!("whisper_binding.py")])
             .env_clear()
             .env("WHISPER_MODEL", &s.whisper_model)
@@ -55,12 +90,24 @@ impl Transcriber for Whisper<'_> {
             .env("CT2_NUM_THREADS", &threads)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| failed())?;
+            .stderr(Stdio::null());
+        if device == WhisperDevice::Cuda {
+            // The CUDA libraries are found through these two only.
+            for name in ["LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
+        let mut child = command.spawn().map_err(|_| failed())?;
         // Never put caller data in argv. The binding consumes the entire input
         // before writing, and failed or truncated output is never accepted.
-        let options = json!({"language": language, "max_segments": s.max_segments});
+        let options = json!({
+            "language": language,
+            "max_segments": s.max_segments,
+            "vad": s.whisper_vad,
+            "device": device.as_str(),
+        });
         let output = (|| -> io::Result<Vec<u8>> {
             let mut input = child.stdin.take().unwrap();
             writeln!(input, "{options}")?;
@@ -109,6 +156,54 @@ fn model_revision(root: &Path) -> Result<String> {
     Ok(hex::encode(digest.finalize()))
 }
 
+/// Linux caps the address space of the attempt and everything it starts. Darwin
+/// ignores this limit, so its supervisor counts resident pages instead.
+fn limit_memory(_s: &Settings) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // CUDA maps far more address space than it uses, so a GPU run has no cap here.
+        if _s.whisper_device == WhisperDevice::Cuda {
+            return Ok(());
+        }
+        let cap = (_s.job_memory_mb * 1024 * 1024) as libc::rlim_t;
+        let limit = libc::rlimit {
+            rlim_cur: cap,
+            rlim_max: cap,
+        };
+        // SAFETY: the limit applies to this process and its descendants only.
+        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+            return Err(Error::runtime(INTERRUPTED));
+        }
+    }
+    Ok(())
+}
+
+/// What must still hold when a window finishes and when the transcript is saved.
+enum Guard {
+    Archive,
+    File { media: File, identity: String },
+}
+
+impl Guard {
+    fn check(&self, s: &Settings, job: &JobInput) -> Result<()> {
+        match self {
+            Self::Archive => authorize_archive(s, &job.video, Some(&job.identity)).map(drop),
+            Self::File { media, identity } => {
+                if file_identity(media)? != *identity {
+                    return Err(Error::runtime("Input changed"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The finished windows of one attempt, as kept for a retry.
+struct Finished {
+    language: String,
+    pieces: Vec<Piece>,
+}
+
 impl Jobs {
     fn claim(&self) -> Result<Option<String>> {
         self.with_tx(|db| {
@@ -124,7 +219,9 @@ impl Jobs {
             let lease = Uuid::new_v4().simple().to_string();
             let now = now_unix();
             let updated = db.execute(
-                "UPDATE media_jobs SET state='running',lease=?,lease_until=?,deadline=?
+                "UPDATE media_jobs SET state='running',lease=?,lease_until=?,deadline=?,
+                    audio_seconds=NULL,done_seconds=NULL,resumed_seconds=NULL,started=NULL,
+                    updated=NULL,flagged=NULL,device=NULL
                  WHERE id=(SELECT w.id FROM media_jobs w WHERE w.state='queued'
                     ORDER BY w.created - 60 * (SELECT max(priority) FROM job_subscribers
                     WHERE work_id=w.id AND cancelled=0),w.created,w.id LIMIT 1)",
@@ -132,6 +229,23 @@ impl Jobs {
             )?;
             Ok((updated == 1).then_some(lease))
         })
+    }
+
+    /// The start of a claimed job's work key, as it appears in download names.
+    fn lease_key(&self, lease: &str) -> Option<String> {
+        self.with_tx(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT substr(work_key,1,16) FROM media_jobs \
+                     WHERE lease=? AND input_kind='url_audio'",
+                    [lease],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+        .ok()
+        .flatten()
     }
 
     fn heartbeat(&self, lease: &str) -> Result<bool> {
@@ -151,91 +265,344 @@ impl Jobs {
         })
     }
 
+    /// Hash and decode the downloaded audio of a `transcribe_url` job. A file
+    /// that cannot be used is removed, so the retry downloads it again.
+    fn url_pcm(
+        &self,
+        job: &JobInput,
+        stem: &str,
+        found: &url_audio::UrlMedia,
+        meta: &mut Provenance,
+    ) -> Result<(Vec<u8>, Guard)> {
+        let s = &self.store.settings;
+        let unusable = || {
+            url_audio::discard(s, stem, found);
+            Error::archive("Downloaded audio is unreadable or larger than MAX_MEDIA_BYTES")
+        };
+        let mut media = open_import(s.import_root.as_deref(), &found.file, s.max_media_bytes)
+            .map_err(|_| unusable())?;
+        let identity = file_identity(&media)?;
+        let mut digest = Sha256::new();
+        io::copy(&mut media, &mut digest).map_err(|_| unusable())?;
+        media.seek(SeekFrom::Start(0)).map_err(|_| unusable())?;
+        let input = media.try_clone().map_err(|_| unusable())?;
+        // A missing decoder is the operator's to fix and says nothing about the file.
+        let decoder = executable("ffmpeg").is_ok();
+        let pcm = decode_ffmpeg_fd(input, s).map_err(|_| {
+            if decoder {
+                url_audio::discard(s, stem, found);
+            }
+            Error::archive("Cannot decode the downloaded audio. Check FFmpeg, duration and timeout")
+        })?;
+        let guard = Guard::File { media, identity };
+        guard.check(s, job)?;
+        let samples = pcm.len() / 2;
+        let seconds = samples as f64 / SAMPLE_RATE as f64;
+        let listed = found.duration.unwrap_or(seconds);
+        if (seconds - listed).abs() > DURATION_SLACK_SECONDS.max(listed / 100.0) {
+            // A partial file would pass for the whole video.
+            url_audio::discard(s, stem, found);
+            return Err(Error::archive(
+                "Downloaded audio does not match the listed video duration",
+            ));
+        }
+        meta.origin = url_audio::ORIGIN.into();
+        meta.channel = found.channel.clone();
+        meta.title = found.title.clone();
+        meta.published_at = found.published_at.clone();
+        meta.acquisition = Some(Acquisition {
+            method: URL_AUDIO_METHOD.into(),
+            sha256: hex::encode(digest.finalize()),
+            alignment: URL_AUDIO_ALIGNMENT.into(),
+            video_duration_ms: (listed * 1000.0).round() as i64,
+            decoded_samples_16khz: samples as i64,
+        });
+        Ok((pcm, guard))
+    }
+
     fn execute_job(&self, lease: &str, transcriber: &impl Transcriber) -> Result<()> {
         let s = &self.store.settings;
         let model = Path::new(&s.whisper_model);
         let revision = model_revision(model)?;
         let (job, key) = self.with_tx(|db| {
             let row = db.query_row(
-                "SELECT video,input_kind,identity,language,file,origin,work_key FROM media_jobs WHERE lease=? AND state='running'",
-                [lease], JobInput::from_row)?;
-            db.execute("UPDATE media_jobs SET model_revision=? WHERE lease=?",params![revision,lease])?;
+                &format!("{INPUT_SQL} WHERE lease=? AND state='running'"),
+                [lease],
+                JobInput::from_row,
+            )?;
+            db.execute(
+                "UPDATE media_jobs SET model_revision=? WHERE lease=?",
+                params![revision, lease],
+            )?;
             Ok(row)
         })?;
+        let key = key.ok_or_else(|| Error::runtime(INACTIVE))?;
         let check_config = || {
-            if key.as_ref() != Some(&self.work_key(&job)?) {
+            if key != self.work_key(&job)? {
                 return Err(Error::runtime("Model or input configuration changed"));
             }
             Ok(())
         };
         check_config()?;
         let mut meta = Provenance::new(job.origin.as_deref().unwrap_or_default());
-        let transcript = if job.input_kind == "owner_archive" {
-            let authorize = || authorize_archive(s, &job.video, Some(&job.identity));
-            let entry = authorize()?;
-            let (pcm, recording) = verify_archive_pcm(s, &entry)?;
-            authorize()?;
-            let transcript = transcriber.transcribe(&pcm, job.language.as_deref())?;
-            let duration = (recording.decoded_samples_16khz as f64 / 16000.0)
-                .min(entry.video_duration_ms as f64 / 1000.0);
-            if transcript.segments.iter().any(|row| row.end > duration) {
-                return Err(Error::archive(
-                    "Transcript extends beyond the recording timeline",
-                ));
+        let mut download = None;
+        // An archive transcript may not pass the end of the attested timeline.
+        let mut timeline = None;
+        let stem = url_audio::stem(&job.video, &key);
+        let (pcm, guard) = match job.input_kind.as_str() {
+            "url_audio" => {
+                // Only the downloader and its script runtime run before the memory
+                // cap, which they cannot start under. The job deadline still bounds
+                // them. The download is decoded under the cap like any other file.
+                let found = url_audio::fetch(s, &job.video, &stem)?;
+                limit_memory(s)?;
+                let (pcm, guard) = self.url_pcm(&job, &stem, &found, &mut meta)?;
+                download = Some(found);
+                (pcm, guard)
             }
-            authorize()?;
-            meta.acquisition = Some(recording);
-            meta.origin = entry.origin;
-            transcript
-        } else {
-            let media = open_import(
-                s.import_root.as_deref(),
-                job.file.as_deref().unwrap_or_default(),
-                s.max_media_bytes,
-            )?;
-            let check_file = || {
-                if file_identity(&media)? != job.identity {
+            "owner_archive" => {
+                limit_memory(s)?;
+                let entry = authorize_archive(s, &job.video, Some(&job.identity))?;
+                let (pcm, recording) = verify_archive_pcm(s, &entry)?;
+                Guard::Archive.check(s, &job)?;
+                timeline = Some(
+                    (recording.decoded_samples_16khz as f64 / SAMPLE_RATE as f64)
+                        .min(entry.video_duration_ms as f64 / 1000.0),
+                );
+                meta.acquisition = Some(recording);
+                meta.origin = entry.origin;
+                (pcm, Guard::Archive)
+            }
+            _ => {
+                limit_memory(s)?;
+                let media = open_import(
+                    s.import_root.as_deref(),
+                    job.file.as_deref().unwrap_or_default(),
+                    s.max_media_bytes,
+                )?;
+                let identity = file_identity(&media)?;
+                if identity != job.identity {
                     return Err(Error::runtime("Input changed"));
                 }
-                Ok(())
-            };
-            check_file()?;
-            let pcm = decode_ffmpeg_fd(media.try_clone().map_err(|_| Error::runtime(FAILED))?, s)?;
-            check_file()?;
-            let transcript = transcriber.transcribe(&pcm, job.language.as_deref())?;
-            check_file()?;
-            transcript
+                let input = media.try_clone().map_err(|_| Error::runtime(FAILED))?;
+                let pcm = decode_ffmpeg_fd(input, s)?;
+                let guard = Guard::File { media, identity };
+                guard.check(s, &job)?;
+                (pcm, guard)
+            }
         };
+
+        // Long audio is recognized one window at a time. Each finished window is
+        // stored, so an attempt that dies resumes after the last one on retry.
+        let total = pcm.len() / 2;
+        let seconds = total as f64 / SAMPLE_RATE as f64;
+        let windows = plan_windows(total, s.chunk_seconds, s.chunk_overlap_seconds);
+        let plan = hex::encode(Sha256::digest(
+            json!([
+                hex::encode(Sha256::digest(&pcm)),
+                s.chunk_seconds,
+                s.chunk_overlap_seconds,
+                s.whisper_vad,
+                job.language,
+                revision,
+            ])
+            .to_string(),
+        ));
+        let mut done: BTreeMap<usize, Finished> = self.with_tx(|db| {
+            // Windows cut from other audio, or under other settings, cannot be joined.
+            db.execute(
+                "DELETE FROM job_chunks WHERE work_key=? AND plan<>?",
+                params![key, plan],
+            )?;
+            let mut done = BTreeMap::new();
+            let mut query =
+                db.prepare("SELECT idx,language,segments FROM job_chunks WHERE work_key=?")?;
+            let mut rows = query.query([&key])?;
+            while let Some(row) = rows.next()? {
+                let index = row.get::<_, i64>(0)? as usize;
+                let language: String = row.get(1)?;
+                let pieces = serde_json::from_str(&row.get::<_, String>(2)?);
+                if let (true, Ok(pieces)) = (index < windows.len(), pieces) {
+                    done.insert(index, Finished { language, pieces });
+                }
+            }
+            let resumed = covered_seconds(&windows, |index| done.contains_key(&index));
+            let now = now_unix();
+            let changed = db.execute(
+                "UPDATE media_jobs SET audio_seconds=?,done_seconds=?,resumed_seconds=?,started=?,updated=?
+                 WHERE lease=? AND state='running'",
+                params![seconds, resumed, resumed, now, now, lease],
+            )?;
+            if changed == 0 {
+                return Err(Error::runtime(INACTIVE));
+            }
+            Ok(done)
+        })?;
+        // The first window with speech settles the language for the rest.
+        let mut language = job.language.clone().or_else(|| {
+            done.values()
+                .find(|chunk| !chunk.pieces.is_empty())
+                .map(|chunk| chunk.language.clone())
+        });
+        let mut count: usize = done.values().map(|chunk| chunk.pieces.len()).sum();
+        let mut device = None;
+        for (index, window) in windows.iter().enumerate() {
+            if done.contains_key(&index) {
+                continue;
+            }
+            let transcript =
+                transcriber.transcribe(&pcm[window.start * 2..window.end * 2], language.as_deref())?;
+            guard.check(s, &job)?;
+            let spoken = validate_language(&transcript.language)?;
+            let mut pieces = Vec::with_capacity(transcript.segments.len());
+            for mut piece in transcript.segments {
+                // Reuse the evidence rules, so a window that could not be saved is not kept.
+                let row = Segment {
+                    start: piece.start + window.start_seconds(),
+                    end: piece.end + window.start_seconds(),
+                    text: piece.text,
+                    speaker: None,
+                    confidence: None,
+                    language: None,
+                };
+                row.validate()?;
+                // Checked before the window is kept, so a retry never resumes from it.
+                if timeline.is_some_and(|limit| row.end > limit) {
+                    return Err(Error::archive(
+                        "Transcript extends beyond the recording timeline",
+                    ));
+                }
+                // The model can place a timestamp in the padding after the audio it
+                // was given. An end out there is cut back to the audio, and a
+                // segment that starts out there has no audio behind it at all.
+                let limit = window.end_seconds();
+                if row.start >= limit {
+                    continue;
+                }
+                (piece.start, piece.end, piece.text) = (row.start, row.end.min(limit), row.text);
+                piece.avg_logprob = piece.avg_logprob.filter(|v| v.is_finite());
+                piece.compression_ratio = piece.compression_ratio.filter(|v| v.is_finite());
+                pieces.push(piece);
+            }
+            count += pieces.len();
+            if count > s.max_segments {
+                return Err(Error::runtime(FAILED));
+            }
+            if language.is_none() && !pieces.is_empty() {
+                language = Some(spoken.clone());
+            }
+            if let Some(used) = transcript.device.filter(|d| matches!(d.as_str(), "cpu" | "cuda")) {
+                device = Some(used);
+            }
+            let stored = serde_json::to_string(&pieces).map_err(|_| Error::runtime(FAILED))?;
+            done.insert(index, Finished { language: spoken, pieces });
+            let covered = covered_seconds(&windows, |index| done.contains_key(&index));
+            self.with_tx(|db| {
+                let now = now_unix();
+                let changed = db.execute(
+                    "UPDATE media_jobs SET done_seconds=?,updated=?,device=?
+                     WHERE lease=? AND state='running' AND lease_until>? AND deadline>?",
+                    params![covered, now, device, lease, now, now],
+                )?;
+                if changed == 0 {
+                    return Err(Error::runtime(INACTIVE));
+                }
+                db.execute(
+                    "INSERT OR REPLACE INTO job_chunks(work_key,idx,plan,language,segments,created)
+                     VALUES(?,?,?,?,?,?)",
+                    params![key, index as i64, plan, done[&index].language, stored, now],
+                )?;
+                Ok(())
+            })?;
+        }
+        drop(pcm);
+
+        let chunks = (0..windows.len())
+            .map(|index| done.remove(&index).map(|chunk| chunk.pieces))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::runtime(FAILED))?;
+        let pieces = stitch(&windows, chunks);
+        let Some(language) = language.filter(|_| !pieces.is_empty()) else {
+            // Nothing to resume from: another attempt has to listen again.
+            self.with_tx(|db| {
+                db.execute("DELETE FROM job_chunks WHERE work_key=?", [&key])?;
+                Ok(())
+            })?;
+            return Err(Error::archive(NO_SPEECH));
+        };
+        // The transcript is sorted, so a position in it is the passage's ordinal.
+        let mut flags: Vec<(i64, &str)> = Vec::new();
+        for (kind, marks) in [
+            (REPETITION, repetition_flags(&pieces)),
+            (OVERLAP, overlap_flags(&pieces)),
+        ] {
+            let marked = marks.iter().enumerate().filter(|(_, mark)| **mark);
+            flags.extend(marked.map(|(index, _)| (index as i64 + 1, kind)));
+        }
+        let mut flagged: Vec<i64> = flags.iter().map(|(ordinal, _)| *ordinal).collect();
+        flagged.sort_unstable();
+        flagged.dedup();
+        let flagged = flagged.len() as i64;
+        let segments = pieces
+            .into_iter()
+            .map(|piece| Segment {
+                start: piece.start,
+                end: piece.end,
+                text: piece.text,
+                speaker: None,
+                confidence: confidence(piece.avg_logprob),
+                language: None,
+            })
+            .collect();
+        guard.check(s, &job)?;
         check_config()?;
         meta.model = model
             .file_name()
             .and_then(|v| v.to_str())
             .map(str::to_owned);
         meta.model_revision = Some(revision);
-        meta.extraction_method = "faster-whisper".into();
-        meta.language = Some(transcript.language.clone());
+        meta.extraction_method = ASR_METHOD.into();
+        meta.language = Some(language.clone());
+        let chapters = download
+            .as_ref()
+            .map(|found| found.chapters.clone())
+            .unwrap_or_default();
         self.store.save_with_hook(
             &job.video,
-            transcript.segments,
+            segments,
             meta,
-            &[],
-            false,
-            false,
+            &chapters,
+            // Platform metadata came with the download, so the record expires
+            // like other enriched sources unless the caller asked otherwise.
+            download.is_some(),
+            job.no_expiry,
             None,
             Some(|db: &Connection, source_id: &str| {
+                let mut flag = db.prepare(
+                    "INSERT OR IGNORE INTO passage_flags(source_id,ordinal,flag) VALUES(?,?,?)",
+                )?;
+                for (ordinal, kind) in &flags {
+                    flag.execute(params![source_id, ordinal, kind])?;
+                }
+                drop(flag);
+                db.execute("DELETE FROM job_chunks WHERE work_key=?", [&key])?;
                 let now = now_unix();
                 let changed = db.execute(
                     "UPDATE media_jobs SET state='completed',lease=NULL,source_id=?,language=?,
-                       file=NULL,identity=NULL,origin=NULL,work_key=NULL
+                       file=NULL,identity=NULL,origin=NULL,work_key=NULL,
+                       done_seconds=audio_seconds,updated=?,flagged=?
                      WHERE lease=? AND state='running' AND lease_until>? AND deadline>?",
-                    params![source_id, transcript.language, lease, now, now],
+                    params![source_id, language, now, flagged, lease, now, now],
                 )?;
                 if changed == 0 {
-                    return Err(Error::runtime("Job no longer active"));
+                    return Err(Error::runtime(INACTIVE));
                 }
                 Ok(())
             }),
         )?;
+        if let Some(found) = download {
+            url_audio::finish(s, &job.video, &stem, &found);
+        }
         Ok(())
     }
 }
@@ -244,6 +611,8 @@ impl Jobs {
 /// or inference child, including when a supervisor database operation fails.
 struct Attempt {
     lease: String,
+    /// Names the downloads of this attempt, for cleanup once it ends.
+    key: Option<String>,
     child: Child,
 }
 
@@ -286,6 +655,15 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "MAX_SEGMENTS",
         "MAX_TRANSCRIPT_BYTES",
         "DECODE_TIMEOUT",
+        "WHISPER_VAD",
+        "WHISPER_DEVICE",
+        "CHUNK_SECONDS",
+        "CHUNK_OVERLAP_SECONDS",
+        "ALLOW_URL_AUDIO",
+        "KEEP_AUDIO",
+        // Read only when WHISPER_DEVICE=cuda, and passed to the binding alone.
+        "LD_LIBRARY_PATH",
+        "CUDA_VISIBLE_DEVICES",
     ] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
@@ -293,6 +671,7 @@ fn launch(lease: &str) -> io::Result<Attempt> {
     }
     Ok(Attempt {
         lease: lease.to_owned(),
+        key: None,
         child: command.spawn()?,
     })
 }
@@ -331,13 +710,25 @@ pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
     let jobs = Jobs::new(Store::open(None, settings)?);
     let mut active = Vec::new();
     let mut started = 0;
+    // Downloads of jobs that will not resume are removed at start, after each
+    // attempt and every few minutes. A failed sweep never stops the worker.
+    let mut swept = Instant::now();
+    let _ = url_audio::sweep(&jobs, None);
     loop {
+        if swept.elapsed() >= SWEEP_EVERY {
+            swept = Instant::now();
+            let _ = url_audio::sweep(&jobs, None);
+        }
         while active.len() < jobs.store.settings.worker_concurrency && !(once && started > 0) {
             let Some(lease) = jobs.claim()? else {
                 break;
             };
+            let key = jobs.lease_key(&lease);
             match launch(&lease) {
-                Ok(attempt) => active.push(attempt),
+                Ok(mut attempt) => {
+                    attempt.key = key;
+                    active.push(attempt);
+                }
                 Err(_) => {
                     jobs.fail(&lease, "Unable to launch worker")?;
                     return Err(Error::runtime("Unable to launch worker"));
@@ -370,7 +761,11 @@ pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
                 }
                 continue;
             }
-            active.swap_remove(i);
+            let mut ended = active.swap_remove(i);
+            let key = ended.key.take();
+            // Stop the whole group first, so a cancelled download writes nothing more.
+            drop(ended);
+            let _ = url_audio::sweep(&jobs, key.as_deref());
         }
         if once && active.is_empty() {
             return Ok(started);
@@ -395,20 +790,10 @@ pub(crate) fn run_child() -> Result<()> {
         return Err(bad());
     }
     let s = Settings::from_env()?;
-    // SAFETY: limits apply to this process and its descendants only.
+    // SAFETY: limits apply to this process and its descendants only. The
+    // memory cap follows in `execute_job`, once any download has finished.
     unsafe {
         libc::nice(s.worker_nice);
-        #[cfg(target_os = "linux")]
-        {
-            let cap = (s.job_memory_mb * 1024 * 1024) as libc::rlim_t;
-            let limit = libc::rlimit {
-                rlim_cur: cap,
-                rlim_max: cap,
-            };
-            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
-                return Err(bad());
-            }
-        }
         if s.job_cpu_seconds != 0 {
             let cap = s.job_cpu_seconds as libc::rlim_t;
             let limit = libc::rlimit {
@@ -430,7 +815,11 @@ pub(crate) fn run_child() -> Result<()> {
         }
     });
     let jobs = Jobs::new(Store::open(None, s)?);
-    match jobs.execute_job(&lease, &Whisper(&jobs.store.settings)) {
+    let whisper = Whisper {
+        settings: &jobs.store.settings,
+        gpu_failed: std::cell::Cell::new(false),
+    };
+    match jobs.execute_job(&lease, &whisper) {
         Ok(()) => Ok(()),
         Err(Error::Archive(message)) => jobs.fail(&lease, &message),
         Err(Error::Runtime(message)) if message == MODEL_ERROR => jobs.fail(&lease, MODEL_ERROR),

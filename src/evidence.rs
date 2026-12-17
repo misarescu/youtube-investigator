@@ -277,10 +277,20 @@ fn default_acq_alignment() -> String {
     "owner_attested_zero_offset".to_string()
 }
 
+/// Audio downloaded with yt-dlp for an operator who enabled `ALLOW_URL_AUDIO`.
+pub const URL_AUDIO_METHOD: &str = "url_audio";
+pub const URL_AUDIO_ALIGNMENT: &str = "platform_audio_stream";
+/// Speech recognition output, the `version="asr"` of a video.
+pub const ASR_METHOD: &str = "faster-whisper";
+
 impl Acquisition {
     pub fn validate(&self) -> Result<()> {
-        if self.method != "owner_archive"
-            || self.alignment != "owner_attested_zero_offset"
+        let known = matches!(
+            (self.method.as_str(), self.alignment.as_str()),
+            ("owner_archive", "owner_attested_zero_offset")
+                | (URL_AUDIO_METHOD, URL_AUDIO_ALIGNMENT)
+        );
+        if !known
             || !source_id_re().is_match(&self.sha256)
             || self.video_duration_ms <= 0
             || self.decoded_samples_16khz <= 0
@@ -460,6 +470,10 @@ pub struct Evidence {
     /// so unlabeled evidence serializes exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker_label: Option<String>,
+    /// Automatic quality flags on a transcribed passage, such as `repetition`.
+    /// Absent from the output when none is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_flags: Vec<String>,
     pub confidence: Option<f64>,
     pub evidence_id: String,
     pub source_id: String,

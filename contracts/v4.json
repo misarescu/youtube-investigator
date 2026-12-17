@@ -1,7 +1,7 @@
 {
   "contract_version": 4,
   "provider": "fixture",
-  "note": "The optional find_evidence.channel filter accepts up to 256 Unicode code points. A longer value returns a tool error.",
+  "note": "The optional find_evidence.channel filter accepts up to 256 Unicode code points. A longer value returns a tool error. transcribe_url is refused unless the operator set ALLOW_URL_AUDIO=1. version selects among the transcripts stored for a video.",
   "calls": [
     {
       "name": "search_videos",
@@ -841,6 +841,144 @@
         "related_entities": [],
         "related_claims": []
       }
+    },
+    {
+      "name": "transcribe_url",
+      "arguments": {
+        "url": "https://youtu.be/abcdefghijk"
+      },
+      "isError": true,
+      "structuredContent": null
+    },
+    {
+      "name": "list_jobs",
+      "arguments": {},
+      "isError": false,
+      "structuredContent": {
+        "result": []
+      }
+    },
+    {
+      "name": "find_evidence",
+      "arguments": {
+        "query": "doubled",
+        "version": "best"
+      },
+      "isError": false,
+      "structuredContent": {
+        "format": "compact",
+        "total": 1,
+        "truncated": false,
+        "next_offset": null,
+        "verification_status": "unverified",
+        "sources": [
+          "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10"
+        ],
+        "videos": [
+          "abcdefghijk"
+        ],
+        "columns": [
+          "source_index",
+          "ordinal",
+          "start",
+          "end",
+          "text",
+          "url"
+        ],
+        "items": [
+          [
+            0,
+            1,
+            12.5,
+            18.0,
+            "  The fictional budget doubled.  ",
+            "https://youtu.be/abcdefghijk?t=12"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "find_evidence",
+      "arguments": {
+        "query": "doubled",
+        "version": "asr"
+      },
+      "isError": false,
+      "structuredContent": {
+        "format": "compact",
+        "total": 0,
+        "truncated": false,
+        "next_offset": null,
+        "verification_status": "unverified",
+        "sources": [],
+        "videos": [],
+        "columns": [
+          "source_index",
+          "ordinal",
+          "start",
+          "end",
+          "text",
+          "url"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "get_transcript",
+      "arguments": {
+        "video": "https://youtu.be/abcdefghijk",
+        "version": "youtube",
+        "limit": 2
+      },
+      "isError": false,
+      "structuredContent": {
+        "format": "compact",
+        "total": 3,
+        "truncated": true,
+        "next_offset": 2,
+        "verification_status": "unverified",
+        "sources": [
+          "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10"
+        ],
+        "videos": [
+          "abcdefghijk"
+        ],
+        "columns": [
+          "source_index",
+          "ordinal",
+          "start",
+          "end",
+          "text",
+          "url"
+        ],
+        "items": [
+          [
+            0,
+            1,
+            12.5,
+            18.0,
+            "  The fictional budget doubled.  ",
+            "https://youtu.be/abcdefghijk?t=12"
+          ],
+          [
+            0,
+            2,
+            12.5,
+            13.0,
+            "A budget question.",
+            "https://youtu.be/abcdefghijk?t=12"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "get_transcript",
+      "arguments": {
+        "video": "abcdefghijk",
+        "version": "asr"
+      },
+      "isError": true,
+      "structuredContent": null
     }
   ]
 }

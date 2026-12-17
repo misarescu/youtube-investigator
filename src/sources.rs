@@ -550,6 +550,7 @@ impl Sources {
             for sid in &ids {
                 // Explicit so a connection without foreign keys leaves nothing behind.
                 db.execute("DELETE FROM speaker_labels WHERE source_id=?", [sid])?;
+                db.execute("DELETE FROM passage_flags WHERE source_id=?", [sid])?;
                 db.execute("DELETE FROM passages WHERE source_id=?", [sid])?;
             }
             for sid in &ids {

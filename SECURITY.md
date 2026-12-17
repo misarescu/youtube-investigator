@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the latest release (currently 1.4). Earlier releases, including the Python-only 0.x line, are not patched. Upgrade before reporting.
+Security fixes go into the latest release (currently 1.5). Earlier releases, including the Python-only 0.x line, are not patched. Upgrade before reporting.
 
 ## Reporting a vulnerability
 
@@ -19,13 +19,14 @@ The operator is trusted: the person who sets the environment and chooses the dat
 - a web page open in a browser on the same machine (cross-site requests, DNS rebinding)
 - transcript, caption, comment, metadata and media content, and provider responses
 
-Reports in scope include: reading or writing outside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, a remote role reaching a tool it was not granted, credentials appearing in output, logs or errors, one request or one file causing a crash or unbounded processor, memory or disk use, SQL injection, silent change or loss of stored evidence, hashes or citations, and weaknesses in the build and release pipeline.
+Reports in scope include: reading or writing outside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, starting a media download without the operator's `ALLOW_URL_AUDIO` switch or steering one to another address, a remote role reaching a tool it was not granted, credentials appearing in output, logs or errors, one request or one file causing a crash or unbounded processor, memory or disk use, SQL injection, silent change or loss of stored evidence, hashes or citations, and weaknesses in the build and release pipeline.
 
 Out of scope:
 
 - An operator exposing the local API beyond loopback, running the remote service without a TLS proxy, or sharing one database between groups that must not see each other's data. [docs/remote.md](docs/remote.md) and [docs/deployment.md](docs/deployment.md) describe the supported setups.
 - Whether a transcript is authentic or a claim is true. Evidence is unverified by design.
-- Vulnerabilities in FFmpeg, speech models or other software the operator installs. Keep them patched and isolate untrusted media.
+- Vulnerabilities in FFmpeg, yt-dlp, speech models or other software the operator installs. Keep them patched and isolate untrusted media.
+- What an operator downloads after setting `ALLOW_URL_AUDIO=1`, and whether that download is permitted. The switch is off by default and [the operator answers for it](docs/ingestion.md#url-audio-opt-in).
 - Load from an actor that stays within the request rate the operator granted it.
 
 The controls and their limits are listed in [ARCHITECTURE.md](ARCHITECTURE.md#security-review-v12).
@@ -36,7 +37,7 @@ Each release publishes `SHA256SUMS` and a signed build provenance attestation fo
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify youtube-investigator-1.4.1-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
+gh attestation verify youtube-investigator-1.5.0-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
 ```
 
 The second command confirms the file was built by this repository's release workflow from the tagged commit.

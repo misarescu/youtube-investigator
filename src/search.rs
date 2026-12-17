@@ -7,7 +7,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::error::{Error, Result};
-use crate::evidence::{validate_language, validate_source_id, video_id};
+use crate::evidence::{ASR_METHOD, validate_language, validate_source_id, video_id};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +78,43 @@ pub enum WordMode {
     Prefix,
     Romanian,
     Substring,
+}
+
+/// Which transcripts of a video a read uses when captions and a local
+/// speech-recognition run both exist. Leaving it out reads every version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Version {
+    /// Transcripts produced by the local speech-recognition worker.
+    Asr,
+    /// Captions and imported transcripts: every source the worker did not produce.
+    Youtube,
+    /// The worker's transcripts for videos that have one, otherwise the rest.
+    Best,
+}
+
+impl Version {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "asr" => Ok(Self::Asr),
+            "youtube" => Ok(Self::Youtube),
+            "best" => Ok(Self::Best),
+            _ => Err(Error::validation("Expected version asr, youtube or best")),
+        }
+    }
+
+    /// A condition on `sources s`. `Best` binds one text parameter, the current time.
+    pub fn condition(self) -> String {
+        match self {
+            Self::Asr => format!("s.extraction_method='{ASR_METHOD}'"),
+            Self::Youtube => format!("s.extraction_method<>'{ASR_METHOD}'"),
+            Self::Best => format!(
+                "(s.extraction_method='{ASR_METHOD}' OR NOT EXISTS (SELECT 1 FROM sources a \
+                 WHERE a.video=s.video AND a.extraction_method='{ASR_METHOD}' \
+                 AND (a.expires_at IS NULL OR a.expires_at>?)))"
+            ),
+        }
+    }
 }
 
 pub type Matcher = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -1404,6 +1441,8 @@ pub struct SearchOptions<'a> {
     /// Keep passages attributed to one of these names: the manual label, or
     /// the speaker in the source record where no label is set.
     pub speakers: Option<&'a [String]>,
+    /// Read one kind of transcript per video. `None` reads every version.
+    pub version: Option<Version>,
 }
 
 /// The manual label of a passage, else the speaker recorded at ingestion.
@@ -1507,6 +1546,12 @@ pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<Sear
         let marks = vec!["?"; names.len()].join(",");
         conditions.push(format!("{EFFECTIVE_SPEAKER_SQL} IN ({marks})"));
         params.extend(names);
+    }
+    if let Some(version) = opts.version {
+        conditions.push(version.condition());
+        if version == Version::Best {
+            params.push(crate::sources::iso_micros(crate::sources::now_utc()));
+        }
     }
 
     let groups = parse_groups(

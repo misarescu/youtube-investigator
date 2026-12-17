@@ -16,6 +16,23 @@ pub enum ProviderKind {
     Fixture,
 }
 
+/// Where the optional inference binding runs. `Cuda` falls back to CPU `int8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhisperDevice {
+    Cpu,
+    Cuda,
+}
+
+impl WhisperDevice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpProfile {
@@ -98,6 +115,19 @@ pub struct Settings {
     pub youtube_daily_budget: i64,
     /// Seconds one evidence read may run before it is stopped.
     pub read_timeout: u64,
+    /// Operator opt-in for `transcribe_url`, which downloads audio with yt-dlp.
+    pub allow_url_audio: bool,
+    /// Keep downloaded URL audio under `IMPORT_ROOT/url-audio` after its job ends.
+    pub keep_audio: bool,
+    /// Skip non-speech audio with the Faster-Whisper voice activity filter.
+    pub whisper_vad: bool,
+    pub whisper_device: WhisperDevice,
+    /// Length of one transcription window in seconds.
+    pub chunk_seconds: u64,
+    /// Audio shared by neighbouring windows in seconds.
+    pub chunk_overlap_seconds: u64,
+    /// Where `models fetch` installs CTranslate2 model directories.
+    pub model_dir: PathBuf,
 }
 
 impl Default for Settings {
@@ -144,6 +174,13 @@ impl Default for Settings {
             discovery_daily_budget: 100,
             youtube_daily_budget: 10_000,
             read_timeout: 30,
+            allow_url_audio: false,
+            keep_audio: false,
+            whisper_vad: true,
+            whisper_device: WhisperDevice::Cpu,
+            chunk_seconds: 600,
+            chunk_overlap_seconds: 15,
+            model_dir: PathBuf::from("models"),
         }
     }
 }
@@ -349,6 +386,27 @@ impl Settings {
             1_000_000_000,
         )? as i64;
         s.read_timeout = parse_range_u64("READ_TIMEOUT", s.read_timeout, 1, 3600)?;
+        s.allow_url_audio = parse_bool("ALLOW_URL_AUDIO", s.allow_url_audio)?;
+        s.keep_audio = parse_bool("KEEP_AUDIO", s.keep_audio)?;
+        s.whisper_vad = parse_bool("WHISPER_VAD", s.whisper_vad)?;
+        if let Some(device) = env_nonempty("WHISPER_DEVICE") {
+            s.whisper_device = match device.as_str() {
+                "cpu" => WhisperDevice::Cpu,
+                "cuda" => WhisperDevice::Cuda,
+                _ => return Err(Error::validation("WHISPER_DEVICE must be cpu or cuda")),
+            };
+        }
+        s.chunk_seconds = parse_range_u64("CHUNK_SECONDS", s.chunk_seconds, 30, 1800)?;
+        s.chunk_overlap_seconds =
+            parse_range_u64("CHUNK_OVERLAP_SECONDS", s.chunk_overlap_seconds, 0, 60)?;
+        if s.chunk_overlap_seconds * 2 > s.chunk_seconds {
+            return Err(Error::validation(
+                "CHUNK_OVERLAP_SECONDS must be at most half of CHUNK_SECONDS",
+            ));
+        }
+        if let Some(dir) = env_nonempty("MODEL_DIR") {
+            s.model_dir = PathBuf::from(dir);
+        }
         Ok(s)
     }
 

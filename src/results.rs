@@ -13,7 +13,7 @@ use crate::evidence::{
 };
 use crate::operations::record_savings;
 use crate::search::{
-    MatchMode, SearchAlternative, SearchOptions, WordMode, acronym_warnings, speaker_candidates,
+    MatchMode, SearchAlternative, SearchOptions, Version, WordMode, acronym_warnings, speaker_candidates,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -90,6 +90,9 @@ pub struct ResultRequest {
     pub language: Option<String>,
     #[serde(default)]
     pub speakers: Option<Vec<String>>,
+    /// With `query`: read `asr`, `youtube` or `best` transcripts. Omitted reads all.
+    #[serde(default)]
+    pub version: Option<Version>,
     #[serde(default)]
     pub sort: SortOrder,
     #[serde(default)]
@@ -132,7 +135,8 @@ impl ResultRequest {
                 || self.match_mode != MatchMode::All
                 || self.accent_insensitive
                 || self.case_sensitive
-                || self.fuzzy)
+                || self.fuzzy
+                || self.version.is_some())
         {
             return Err(Error::validation("Search controls require query"));
         }
@@ -343,6 +347,9 @@ pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
                     if let Some(label) = &r.speaker_label {
                         item["speaker_label"] = Value::String(label.clone());
                     }
+                    if !r.quality_flags.is_empty() {
+                        item["quality_flags"] = json!(r.quality_flags);
+                    }
                     item
                 })
                 .collect();
@@ -384,6 +391,13 @@ pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
                 map.insert(
                     "speaker_labels".into(),
                     rows.iter().map(|r| json!(r.speaker_label)).collect(),
+                );
+            }
+            // The same shape for quality flags: an empty list where a passage has none.
+            if rows.iter().any(|r| !r.quality_flags.is_empty()) {
+                map.insert(
+                    "quality_flags".into(),
+                    rows.iter().map(|r| json!(r.quality_flags)).collect(),
                 );
             }
         }
@@ -571,6 +585,7 @@ pub(crate) fn research_results_with_lease(
             case_sensitive: request.case_sensitive,
             fuzzy: request.fuzzy,
             speakers: request.speakers.as_deref(),
+            version: request.version,
         };
         let (page_rows, window_len, total, trunc) =
             store.search_window_fast(q, &opts, request.limit, request.offset)?;
@@ -612,6 +627,7 @@ pub(crate) fn research_results_with_lease(
             case_sensitive: request.case_sensitive,
             fuzzy: request.fuzzy,
             speakers: request.speakers.as_deref(),
+            version: request.version,
         };
         let (hits, total_hits, trunc) =
             store.search_window_with_total(q, &opts, request.other_id.is_none())?;

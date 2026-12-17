@@ -2,22 +2,22 @@
 
 ## Platform packages
 
-Download [v1.4.1 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.4.1). Use the full `v1.4.1` tag for source builds too.
+Download [v1.5.0 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.5.0). Use the full `v1.5.0` tag for source builds too.
 
 Verify downloads against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows). To check signed build provenance, run `gh attestation verify <file> --repo misarescu/youtube-investigator`.
 
-- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.4.1-1_amd64.deb` (or `youtube-investigator_1.4.1-1_arm64.deb`)
-- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.4.1-1.x86_64.rpm` (or `youtube-investigator-1.4.1-1.aarch64.rpm`)
+- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.5.0-1_amd64.deb` (or `youtube-investigator_1.5.0-1_arm64.deb`)
+- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.5.0-1.x86_64.rpm` (or `youtube-investigator-1.5.0-1.aarch64.rpm`)
 - **Flatpak (Linux `x86_64` or `aarch64`)**:
   ```sh
-  flatpak install --user ./youtube-investigator-1.4.1-x86_64.flatpak   # or -aarch64.flatpak
+  flatpak install --user ./youtube-investigator-1.5.0-x86_64.flatpak   # or -aarch64.flatpak
   flatpak run io.github.misarescu.YoutubeInvestigator --help
   flatpak run --command=yt-investigator-mcp io.github.misarescu.YoutubeInvestigator
   ```
   Pass `--filesystem=/path/to/imports:ro` to grant read-only access to a dedicated `IMPORT_ROOT` directory.
-- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.4.1-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.4.1-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
-- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.4.1-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.4.1-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
-- **Windows (`.zip`)**: extract `youtube-investigator-1.4.1-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
+- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.5.0-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.5.0-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
+- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.5.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.5.0-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
+- **Windows (`.zip`)**: extract `youtube-investigator-1.5.0-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
 
 Building from source requires Rust `1.89` or newer (`rust-version` in [Cargo.toml](../Cargo.toml), checked by CI's `rust-msrv` job). In `.github/workflows/release.yml`, releases are published only for tags; a manual `workflow_dispatch` run without a `tag` input acts as a dry run that builds and uploads every platform's artifacts without creating a release.
 
@@ -35,7 +35,7 @@ On a shared machine, supply a random `LOCAL_API_TOKEN` through the server's envi
 The following endpoints are available on loopback.
 - `GET /videos`: `query`, `channel_id` (`UC…` or `@handle`), `limit` (1–50, default 10), `page_token`, `published_after`, `published_before`
 - `GET /metadata?video=abcdefghijk`
-- `GET /search`: `query`, `video`, `limit` (1–100, default 20), `offset` (default 0), `channel`, `language`, `source_id`, `match` (`all`|`any`|`phrase`), `word_mode` (`exact`|`prefix`|`romanian`|`substring`), `accent_insensitive`, `case_sensitive`
+- `GET /search`: `query`, `video`, `limit` (1–100, default 20), `offset` (default 0), `channel`, `language`, `source_id`, `match` (`all`|`any`|`phrase`), `word_mode` (`exact`|`prefix`|`romanian`|`substring`), `accent_insensitive`, `case_sensitive`, `version` (`asr`|`youtube`|`best`)
 - `GET /context`: `source_id`, `start`, `end`, `limit` (1–100, default 100), `offset` (default 0)
 - `GET /evidence/{evidence_id}`
 
@@ -43,7 +43,7 @@ With or without a token, a `Host` other than `127.0.0.1` or `localhost` gets 400
 
 ## Docker
 
-The multi-stage [Dockerfile](../Dockerfile) builds the standalone Rust binaries (`yt-investigator`, including `yt-investigator mcp`, and `yt-investigator-mcp`) with `cargo build --release --locked --bins` and runs as non-root UID `10001`. The default core image (`WITH_MEDIA=0`) is minimal `debian:trixie-slim` with no Python runtime. Build with `--build-arg WITH_MEDIA=1` for FFmpeg and Faster-Whisper, mount authorized files read-only at `/imports` and a local model at `/model` (`WHISPER_MODEL=/model`), and use a separate `/data` volume per investigation. Run `yt-investigator worker` in the media image with the same workspace, roots and model settings as the submitting process. Only this image installs the optional inference binding dependencies from [locks/media.txt](../locks/media.txt).
+The multi-stage [Dockerfile](../Dockerfile) builds the standalone Rust binaries (`yt-investigator`, including `yt-investigator mcp`, and `yt-investigator-mcp`) with `cargo build --release --locked --bins` and runs as non-root UID `10001`. The default core image (`WITH_MEDIA=0`) is minimal `debian:trixie-slim` with no Python runtime. Build with `--build-arg WITH_MEDIA=1` for FFmpeg and Faster-Whisper, mount authorized files read-only at `/imports` and a local model at `/model` (`WHISPER_MODEL=/model`), and use a separate `/data` volume per investigation. Run `yt-investigator worker` in the media image with the same workspace, roots and model settings as the submitting process. Only this image installs the optional inference binding dependencies from [locks/media.txt](../locks/media.txt). Fetch a model on the host with `yt-investigator models fetch` and mount its directory. Neither image contains yt-dlp, so [URL audio](ingestion.md#url-audio-opt-in) needs an image you extend yourself, with a writable `/imports`.
 
 ```sh
 docker build -t youtube-investigator:local .
@@ -59,13 +59,13 @@ Settings are read from the process environment (see [.env.example](../.env.examp
 
 - Workspace: `YOUTUBE_PROVIDER=youtube` (`.env.example` sets `fixture` for offline trials), `EVIDENCE_DB=evidence.sqlite3`, `IMPORT_ROOT` unset (disabled in MCP; CLI defaults to CWD for `ingest` and `ingest-batch` only), `AGENT_NAME=local`, `MAX_ACTIVE_RUNS=16`
 - Transcripts: `MAX_TRANSCRIPT_BYTES=8388608` (8 MiB), `MAX_SEGMENTS=100000`
-- Media & worker: `WHISPER_MODEL=./models/tiny`, `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`, `MAX_QUEUED_JOBS=1000`
+- Media & worker: `WHISPER_MODEL=./models/tiny`, `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`, `MAX_QUEUED_JOBS=1000`, `MODEL_DIR=./models`, `WHISPER_DEVICE=cpu`, `WHISPER_VAD=true`, `CHUNK_SECONDS=600`, `CHUNK_OVERLAP_SECONDS=15`, `ALLOW_URL_AUDIO=0`, `KEEP_AUDIO=0`
 - Provider: `YOUTUBE_CACHE_SECONDS=300`, `YOUTUBE_REQUESTS_PER_MINUTE=30`, `YOUTUBE_DAILY_BUDGET=10000` units across all resources, `DISCOVERY_DAILY_BUDGET=100` search calls (OAuth responses bypass cache)
 - MCP, remote & audit: `MCP_PROFILE=complete`, `MCP_TEXT_CONTENT=compact`, `READER_POOL_SIZE=4` (`8` in remote mode), `READ_TIMEOUT=30` seconds per pooled read (`10` in remote mode), `REMOTE_PORT=8765`, `REMOTE_WAL=false`, `AUDIT_CALLS=false`, `ACTOR_REQUESTS_PER_MINUTE=0`
 
 On POSIX systems a database created by v1.2 or later is readable by its owner only (mode `0600`, including its journal and WAL files). An existing database keeps its mode, so tighten older files and the directory yourself (`chmod 600` and `chmod 700`). On Windows, access follows the directory's ACL.
 
-Back up existing databases with SQLite's backup API before upgrading. Drain queued jobs and stop all clients and workers before switching binaries or model settings. Opening a v1 schema-12 or schema-13 database upgrades it to schema 14 in one transaction. New databases start at 14. v1.4.0 and earlier binaries refuse a schema-14 database, so a rollback needs the backup. Older layouts and unexpected triggers or views are refused. Keep the backup until you have verified citations and [maintenance](maintenance.md) on the upgraded copy. Keep the matching executable and database together for archival access. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
+Back up existing databases with SQLite's backup API before upgrading. Drain queued jobs and stop all clients and workers before switching binaries or model settings. Opening a v1 schema-12, schema-13 or schema-14 database upgrades it to schema 15 in one transaction. New databases start at 15. v1.4.1 and earlier binaries refuse a schema-15 database, so a rollback needs the backup. Older layouts and unexpected triggers or views are refused. Keep the backup until you have verified citations and [maintenance](maintenance.md) on the upgraded copy. Keep the matching executable and database together for archival access. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
 
 ## Release checks
 

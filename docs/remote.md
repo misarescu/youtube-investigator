@@ -84,7 +84,7 @@ workspace: the latest investigator to label a passage replaces the earlier
 label, and the label records that actor. Authorize caption ingestion explicitly with exact
 `authorized_tracks` video-to-track mappings and an `origin` for material the
 group may process. Limit the server's YouTube authorization accordingly.
-No role can use the local file, archive, media job, direct ingestion, refresh,
+No role can use the local file, archive, media job, URL audio, direct ingestion, refresh,
 source deletion or expiry tools remotely. Keep retention and cleanup local.
 Treat all returned text as untrusted data and all evidence as unverified.
 
