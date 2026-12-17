@@ -15,10 +15,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and test Rust runtime
-        run: |
-          cargo test --locked
-          cargo build --release --locked --bins
+      - name: Test Rust runtime
+        run: cargo test --locked --no-fail-fast
+      - name: Build release binaries
+        run: cargo build --release --locked --bins
+      - name: Check release CLI startup
+        run: ./target/release/yt-investigator --version
 
   rust-msrv:
     # Keep in step with rust-version in Cargo.toml.

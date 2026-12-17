@@ -513,7 +513,7 @@ mod local_api_and_extraction_limits {
             .args(["search", "budget"])
             .output()
             .unwrap();
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(2), "{}", output.status);
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains("LOCAL_API_TOKEN"));
         assert!(!error.contains(TOKEN));
