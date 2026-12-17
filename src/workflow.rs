@@ -139,6 +139,7 @@ pub fn validate_run_request(raw: &Value) -> Result<RunRequest> {
         case_sensitive: s.case_sensitive,
         fuzzy: s.fuzzy,
         speakers: s.speakers.as_deref(),
+        version: s.version,
     };
     search_clause(q, &opts)?;
 

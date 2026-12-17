@@ -10,11 +10,17 @@ use uuid::Uuid;
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{
-    Provenance, set_id_re, validate_language, validate_limit, validate_offset, video_id,
+    ASR_METHOD, Provenance, set_id_re, validate_language, validate_limit, validate_offset,
+    video_id,
 };
 use crate::imports::{file_identity, is_media_ext, model_file_stamp, open_import};
 use crate::ingestion::authorize_archive;
 
+// Only the Linux and macOS worker calls these. Their tests run everywhere.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) mod chunks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod url_audio;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod worker;
 
@@ -29,6 +35,13 @@ const MODEL_FILES: &[&str] = &[
 
 pub const LEASE_SECONDS: f64 = 30.0;
 pub const MAX_SUBSCRIBERS: i64 = 1000;
+/// How long the finished windows and downloaded audio of a failed attempt wait for a retry.
+pub const RESUME_SECONDS: f64 = 7.0 * 86_400.0;
+/// Where the worker keeps audio it downloads, relative to `IMPORT_ROOT`.
+pub const URL_AUDIO_DIR: &str = "url-audio";
+pub const URL_AUDIO_DISABLED: &str = "URL audio acquisition is disabled. Only the operator can enable it, \
+     by setting ALLOW_URL_AUDIO=1 after accepting responsibility for the platform's terms. \
+     Otherwise import an authorized transcript or queue authorized local media with submit_job";
 
 const COLUMNS_SQL: &str = "SELECT * FROM (\
     SELECT s.id job_id,s.work_id,s.created,s.priority,w.video video_id,w.input_kind,\
@@ -36,7 +49,14 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled THEN w.model_revision END model_revision,\
         CASE WHEN s.cancelled THEN 'cancelled' ELSE w.state END state,\
         CASE WHEN NOT s.cancelled THEN w.error END error,\
-        CASE WHEN NOT s.cancelled THEN w.source_id END source_id \
+        CASE WHEN NOT s.cancelled THEN w.source_id END source_id,\
+        CASE WHEN NOT s.cancelled THEN w.audio_seconds END audio_seconds,\
+        CASE WHEN NOT s.cancelled THEN w.done_seconds END done_seconds,\
+        CASE WHEN NOT s.cancelled THEN w.resumed_seconds END resumed_seconds,\
+        CASE WHEN NOT s.cancelled THEN w.started END started,\
+        CASE WHEN NOT s.cancelled THEN w.updated END updated,\
+        CASE WHEN NOT s.cancelled THEN w.flagged END flagged,\
+        CASE WHEN NOT s.cancelled THEN w.device END device \
     FROM job_subscribers s JOIN media_jobs w ON w.id=s.work_id)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +73,57 @@ pub struct Job {
     pub error: Option<String>,
     pub created: f64,
     pub source_id: Option<String>,
+    /// Decoded audio length in seconds, known once the worker has the audio.
+    #[serde(default)]
+    pub audio_seconds: Option<f64>,
+    /// Percent of the audio transcribed so far, counting windows restored from an earlier attempt.
+    #[serde(default)]
+    pub progress: Option<f64>,
+    /// Seconds until a running job finishes at the speed measured so far.
+    #[serde(default)]
+    pub eta_seconds: Option<f64>,
+    /// Processing seconds per second of audio in this attempt. Below 1 is faster than real time.
+    #[serde(default)]
+    pub real_time_factor: Option<f64>,
+    /// Passages of the completed transcript that carry a quality flag.
+    #[serde(default)]
+    pub flagged_segments: Option<i64>,
+    /// Where inference ran: `cpu` or `cuda`. Known once a window has finished.
+    #[serde(default)]
+    pub device: Option<String>,
+}
+
+/// Progress, speed and remaining time from the values a worker records per window.
+fn progress(
+    state: &str,
+    now: f64,
+    audio: Option<f64>,
+    done: Option<f64>,
+    resumed: Option<f64>,
+    started: Option<f64>,
+    updated: Option<f64>,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let (Some(audio), Some(done)) = (audio.filter(|a| *a > 0.0), done) else {
+        return (None, None, None);
+    };
+    let done = done.clamp(0.0, audio);
+    let percent = (done / audio * 1000.0).round() / 10.0;
+    let fresh = done - resumed.unwrap_or(0.0);
+    let factor = match (started, updated) {
+        (Some(from), Some(to)) if fresh > 0.0 && to > from => Some((to - from) / fresh),
+        _ => None,
+    };
+    let eta = match (factor, updated) {
+        (Some(factor), Some(updated)) if state == "running" => {
+            Some(((audio - done) * factor - (now - updated)).max(0.0).round())
+        }
+        _ => None,
+    };
+    (
+        Some(percent),
+        eta,
+        factor.map(|f| (f * 1000.0).round() / 1000.0),
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,7 +134,13 @@ struct JobInput {
     language: Option<String>,
     file: Option<String>,
     origin: Option<String>,
+    /// Left out of the work key when false, so earlier keys stay the same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_expiry: bool,
 }
+
+const INPUT_SQL: &str = "SELECT video,input_kind,identity,language,file,origin,work_key,no_expiry \
+     FROM media_jobs";
 
 impl JobInput {
     fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Self, Option<String>)> {
@@ -75,6 +152,7 @@ impl JobInput {
                 language: r.get(3)?,
                 file: r.get(4)?,
                 origin: r.get(5)?,
+                no_expiry: r.get(7)?,
             },
             r.get(6)?,
         ))
@@ -111,6 +189,10 @@ impl Jobs {
                  WHERE state='running' AND (lease_until<=? OR deadline<=?)",
                 rusqlite::params![now, now, now],
             )?;
+            db.execute(
+                "DELETE FROM job_chunks WHERE created<=?",
+                [now - RESUME_SECONDS],
+            )?;
             f(&db)
         })();
         match res {
@@ -126,6 +208,17 @@ impl Jobs {
     }
 
     fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+        let state: String = r.get(8)?;
+        let audio_seconds: Option<f64> = r.get(11)?;
+        let (progress, eta_seconds, real_time_factor) = progress(
+            &state,
+            now_unix(),
+            audio_seconds,
+            r.get(12)?,
+            r.get(13)?,
+            r.get(14)?,
+            r.get(15)?,
+        );
         Ok(Job {
             job_id: r.get(0)?,
             work_id: r.get(1)?,
@@ -135,10 +228,16 @@ impl Jobs {
             input_kind: r.get(5)?,
             language: r.get(6)?,
             model_revision: r.get(7)?,
-            extraction_method: "faster-whisper".into(),
-            state: r.get(8)?,
+            extraction_method: ASR_METHOD.into(),
+            state,
             error: r.get(9)?,
             source_id: r.get(10)?,
+            audio_seconds,
+            progress,
+            eta_seconds,
+            real_time_factor,
+            flagged_segments: r.get(16)?,
+            device: r.get(17)?,
         })
     }
 
@@ -188,6 +287,15 @@ impl Jobs {
     }
 
     fn release_work(db: &Connection, work_id: &str) -> Result<()> {
+        // Finished windows leave with the last subscriber, unless a retry of the
+        // same work is already waiting to resume from them.
+        db.execute(
+            "DELETE FROM job_chunks WHERE work_key=(SELECT work_key FROM media_jobs WHERE id=?1 \
+                AND NOT EXISTS (SELECT 1 FROM job_subscribers WHERE work_id=?1 AND cancelled=0)) \
+             AND NOT EXISTS (SELECT 1 FROM media_jobs a WHERE a.work_key=job_chunks.work_key \
+                AND a.id<>?1 AND a.state IN ('queued','running'))",
+            [work_id],
+        )?;
         db.execute(
             "UPDATE media_jobs SET state='cancelled',lease=NULL,file=NULL,identity=NULL,\
              origin=NULL,work_key=NULL,error=NULL \
@@ -249,8 +357,8 @@ impl Jobs {
             }
             let wid = Uuid::new_v4().simple().to_string();
             db.execute(
-                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key) \
-                 VALUES(?,?,?,?,?,?,?,'queued',?,?)",
+                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry) \
+                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?)",
                 rusqlite::params![
                     &wid,
                     &req.video,
@@ -261,6 +369,7 @@ impl Jobs {
                     &req.origin,
                     now,
                     &key,
+                    req.no_expiry,
                 ],
             )?;
             wid
@@ -307,6 +416,14 @@ impl Jobs {
         if !is_media_ext(ext) {
             return Err(Error::validation("Expected a supported local media file"));
         }
+        // A kept download would otherwise come back as a local recording of any
+        // video, with a caller's origin and without its acquisition record.
+        let first = file.split(['/', '\\']).find(|part| !part.is_empty() && *part != ".");
+        if first.is_some_and(|part| part.eq_ignore_ascii_case(URL_AUDIO_DIR)) {
+            return Err(Error::validation(
+                "Files under url-audio belong to transcribe_url and cannot be submitted",
+            ));
+        }
         let media = open_import(
             self.store.settings.import_root.as_deref(),
             file,
@@ -320,6 +437,7 @@ impl Jobs {
             language: meta.language,
             file: Some(file.to_string()),
             origin: Some(meta.origin),
+            no_expiry: false,
         };
         self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
     }
@@ -353,6 +471,40 @@ impl Jobs {
             language: lang,
             file: None,
             origin: None,
+            no_expiry: false,
+        };
+        self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
+    }
+
+    /// Queue a download of one video's audio. The worker fetches it with yt-dlp,
+    /// and only where the operator set `ALLOW_URL_AUDIO`.
+    pub fn transcribe_url(
+        &self,
+        url: &str,
+        language: Option<&str>,
+        priority: i64,
+        no_expiry: bool,
+    ) -> Result<Job> {
+        let s = &self.store.settings;
+        if !s.allow_url_audio {
+            return Err(Error::validation(URL_AUDIO_DISABLED));
+        }
+        if s.import_root.is_none() {
+            return Err(Error::validation(
+                "URL audio needs IMPORT_ROOT. The worker stores downloads in its url-audio directory",
+            ));
+        }
+        // Only the validated ID is kept. The worker builds the address it fetches.
+        let video = video_id(url)?;
+        let language = language.map(validate_language).transpose()?;
+        let input = JobInput {
+            video,
+            input_kind: "url_audio".into(),
+            identity: String::new(),
+            language,
+            file: None,
+            origin: None,
+            no_expiry,
         };
         self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
     }
@@ -405,10 +557,13 @@ impl Jobs {
                 return Err(Error::validation("Only failed jobs can be retried"));
             }
             let (input, prev_key): (JobInput, Option<String>) = db.query_row(
-                "SELECT video,input_kind,identity,language,file,origin,work_key FROM media_jobs WHERE id=?",
+                &format!("{INPUT_SQL} WHERE id=?"),
                 [&job.work_id],
                 JobInput::from_row,
             )?;
+            if input.input_kind == "url_audio" && !self.store.settings.allow_url_audio {
+                return Err(Error::validation(URL_AUDIO_DISABLED));
+            }
             self.enqueue(db, &input, job.priority, Some(&job), prev_key.as_deref())
         })
     }

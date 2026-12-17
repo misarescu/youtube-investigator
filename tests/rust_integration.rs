@@ -52,7 +52,7 @@ fn schema_rollback_preserves_previous_version_on_corrupted_db() {
 }
 
 #[test]
-fn all_43_tools_advertised_and_end_to_end_workspace_flow() {
+fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("ws.sqlite3");
     let mut s = fixture_settings(db);
@@ -60,7 +60,7 @@ fn all_43_tools_advertised_and_end_to_end_workspace_flow() {
     let app = Investigator::new(s).unwrap();
 
     let tools = list_tools(None);
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 44);
     let names: HashSet<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -105,6 +105,7 @@ fn all_43_tools_advertised_and_end_to_end_workspace_flow() {
             channel: None,
             language: None,
             speakers: None,
+            version: None,
             sort: Default::default(),
             group_by: None,
             format: ResultFormat::Compact,
@@ -311,7 +312,7 @@ fn all_43_tools_advertised_and_end_to_end_workspace_flow() {
         },
     )
     .unwrap();
-    assert_eq!(maint["backup"]["schema"], 14);
+    assert_eq!(maint["backup"]["schema"], 15);
     assert_eq!(maint["backup"]["fts"], "ok");
 
     let _ = measured(&app.store, "get_evidence", || Ok(json!({"ok": true}))).unwrap();
@@ -1440,11 +1441,11 @@ fn analyze_compact_dedup_exact_casefold_audit_findings_sources_investigations_ex
 
     // P3.20: Schema refusal names versions
     let newer_db = Connection::open_in_memory().unwrap();
-    newer_db.pragma_update(None, "user_version", 15).unwrap();
-    let msg15 = migrate(&newer_db).unwrap_err().to_string();
+    newer_db.pragma_update(None, "user_version", 16).unwrap();
+    let msg16 = migrate(&newer_db).unwrap_err().to_string();
     assert!(
-        msg15.contains("database schema 15 is newer than this binary supports (14)"),
-        "{msg15}"
+        msg16.contains("database schema 16 is newer than this binary supports (15)"),
+        "{msg16}"
     );
     let older_db = Connection::open_in_memory().unwrap();
     older_db.pragma_update(None, "user_version", 11).unwrap();
@@ -1649,6 +1650,7 @@ fn tool_annotations_mark_reads_and_only_reads_as_read_only() {
         "start_investigation",
         "submit_finding",
         "submit_job",
+        "transcribe_url",
     ]
     .into();
     let destructive: HashSet<&str> = [
@@ -2068,4 +2070,187 @@ fn speaker_filter_falls_back_to_the_ingested_speaker_and_labels_leave_with_the_s
     let expired = tool(&app, "expire_sources", json!({"dry_run": false}));
     assert_eq!(expired["structuredContent"]["source_ids"], json!([sid]));
     assert_eq!(labels(&db), 0);
+}
+
+/// One video with captions and a speech-recognition run, one with captions only.
+fn versions_app(dir: &TempDir) -> (Investigator, [String; 3]) {
+    let app = Investigator::new(fixture_settings(dir.path().join("versions.sqlite3"))).unwrap();
+    let save = |video: &str, method: &str, text: &str| {
+        let mut meta = Provenance::new("Synthetic versions");
+        meta.extraction_method = method.into();
+        let segs = vec![Segment {
+            start: 0.0,
+            end: 4.0,
+            text: text.into(),
+            speaker: None,
+            confidence: None,
+            language: None,
+        }];
+        app.store.save(video, segs, meta, &[], false, false).unwrap().source_id
+    };
+    let captions = save("abcdefghijk", "vtt", "bugetul primariei fictive");
+    let other = save("bbbbbbbbbbb", "youtube_transcript", "bugetul altei primarii fictive");
+    let asr = save("abcdefghijk", "faster-whisper", "Bugetul primăriei fictive.");
+    (app, [captions, asr, other])
+}
+
+#[test]
+fn a_speech_recognition_run_is_a_separate_version_that_reads_can_choose() {
+    let dir = TempDir::new().unwrap();
+    let (app, [captions, asr, other]) = versions_app(&dir);
+    assert_ne!(captions, asr);
+    let found = |args: serde_json::Value| -> Vec<String> {
+        let reply = tool(&app, "find_evidence", args);
+        assert_eq!(reply["isError"], false, "{reply}");
+        let mut ids: Vec<String> = reply["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["source_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(reply["structuredContent"]["total"], ids.len());
+        ids.sort();
+        ids
+    };
+    let sorted = |ids: &[&String]| {
+        let mut ids: Vec<String> = ids.iter().map(|id| (*id).clone()).collect();
+        ids.sort();
+        ids
+    };
+    let query = |version: Option<&str>| {
+        let mut args = json!({"query": "bugetul", "format": "full"});
+        if let Some(version) = version {
+            args["version"] = json!(version);
+        }
+        args
+    };
+    // Leaving version out keeps the earlier behaviour: every stored version.
+    assert_eq!(found(query(None)), sorted(&[&captions, &asr, &other]));
+    assert_eq!(found(query(Some("asr"))), sorted(&[&asr]));
+    assert_eq!(found(query(Some("youtube"))), sorted(&[&captions, &other]));
+    assert_eq!(found(query(Some("best"))), sorted(&[&asr, &other]));
+    assert!(error_text(&tool(&app, "find_evidence", query(Some("whisper")))).contains("asr, youtube or best"));
+
+    // The same choice through a saved-set request and the CLI-facing store call.
+    let research = tool(
+        &app,
+        "research_results",
+        json!({"request": {"query": "bugetul", "version": "best", "format": "standard"}}),
+    );
+    assert_eq!(research["structuredContent"]["total"], 2, "{research}");
+    let refused = tool(
+        &app,
+        "research_results",
+        json!({"request": {"evidence_ids": [format!("{asr}:1")], "version": "asr"}}),
+    );
+    assert!(error_text(&refused).contains("require query"));
+
+    // A transcript can be read by video. Every item names the source it came from.
+    let transcript = |args: serde_json::Value| tool(&app, "get_transcript", args);
+    let source_of = |reply: serde_json::Value| -> String {
+        assert_eq!(reply["isError"], false, "{reply}");
+        reply["structuredContent"]["items"][0]["source_id"].as_str().unwrap().to_owned()
+    };
+    let by = |video: &str, version: Option<&str>| {
+        let mut args = json!({"video": video, "format": "full"});
+        if let Some(version) = version {
+            args["version"] = json!(version);
+        }
+        transcript(args)
+    };
+    assert_eq!(source_of(by("abcdefghijk", None)), asr);
+    assert_eq!(source_of(by("abcdefghijk", Some("best"))), asr);
+    assert_eq!(source_of(by("abcdefghijk", Some("asr"))), asr);
+    assert_eq!(source_of(by("abcdefghijk", Some("youtube"))), captions);
+    assert_eq!(source_of(by("https://youtu.be/bbbbbbbbbbb", Some("best"))), other);
+    assert!(error_text(&by("bbbbbbbbbbb", Some("asr"))).contains("No speech-recognition transcript"));
+    assert!(error_text(&by("ccccccccccc", None)).contains("No transcript is stored"));
+    for bad in [
+        json!({}),
+        json!({"source_id": asr, "video": "abcdefghijk"}),
+        json!({"source_id": asr, "version": "asr"}),
+    ] {
+        assert!(error_text(&transcript(bad)).contains("Supply source_id, or video"));
+    }
+    assert_eq!(source_of(transcript(json!({"source_id": captions, "format": "full"}))), captions);
+
+    // Citations made against the captions stay valid beside the new version.
+    let audit = tool(&app, "audit_citations", json!({"request": {"claims": [
+        {"text": "captions", "citations": [{"evidence_id": format!("{captions}:1"), "quote": "bugetul primariei"}]},
+        {"text": "asr", "citations": [{"evidence_id": format!("{asr}:1"), "quote": "Bugetul primăriei"}]},
+    ]}}));
+    assert_eq!(audit["structuredContent"]["counts"], json!({"quote_matched": 2}), "{audit}");
+
+    // An expired run no longer stands in for the captions.
+    let db = app.store.connect().unwrap();
+    db.execute(
+        "UPDATE sources SET expires_at='2000-01-01T00:00:00.000000+00:00' WHERE id=?",
+        [&asr],
+    )
+    .unwrap();
+    assert_eq!(found(query(Some("best"))), sorted(&[&captions, &other]));
+    assert_eq!(found(query(Some("asr"))), Vec::<String>::new());
+    assert_eq!(source_of(by("abcdefghijk", None)), captions);
+}
+
+#[test]
+fn quality_flags_travel_beside_the_record_and_stay_out_of_exports() {
+    let dir = TempDir::new().unwrap();
+    let (app, sid) = paging_app(&dir);
+    let before = tool(&app, "get_transcript", json!({"source_id": sid, "format": "full"}));
+    assert!(before["structuredContent"]["items"][1].get("quality_flags").is_none());
+    assert!(tool(&app, "get_transcript", json!({"source_id": sid}))["structuredContent"]
+        .get("quality_flags")
+        .is_none());
+    let db = app.store.connect().unwrap();
+    db.execute("INSERT INTO passage_flags VALUES(?,2,'repetition')", [&sid]).unwrap();
+    // A flag needs its passage.
+    assert!(db.execute("INSERT INTO passage_flags VALUES(?,99,'repetition')", [&sid]).is_err());
+
+    for format in ["full", "standard"] {
+        let page = tool(&app, "get_transcript", json!({"source_id": sid, "format": format}));
+        let items = page["structuredContent"]["items"].as_array().unwrap();
+        assert_eq!(items[1]["quality_flags"], json!(["repetition"]), "{format}");
+        assert!(items[0].get("quality_flags").is_none(), "{format}");
+    }
+    let compact = tool(&app, "find_evidence", json!({"query": "budget", "limit": 3}));
+    assert_eq!(
+        compact["structuredContent"]["quality_flags"],
+        json!([[], ["repetition"], []]),
+        "{compact}"
+    );
+    assert_eq!(compact["structuredContent"]["columns"].as_array().unwrap().len(), 6);
+    let one = tool(&app, "get_evidence", json!({"evidence_id": format!("{sid}:2")}));
+    assert_eq!(one["structuredContent"]["quality_flags"], json!(["repetition"]));
+
+    // The source record, its ID and its exports are unchanged by a flag.
+    let segs = (0..7)
+        .map(|i| Segment {
+            start: f64::from(i) * 10.0,
+            end: f64::from(i) * 10.0 + 10.0,
+            text: format!("Fictional hearing remark {i} about the budget."),
+            speaker: None,
+            confidence: None,
+            language: None,
+        })
+        .collect();
+    let again = app
+        .store
+        .save("abcdefghijk", segs, Provenance::new("Synthetic paging"), &[], false, false)
+        .unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.source_id, sid);
+    let export = tool(
+        &app,
+        "export_evidence",
+        json!({"request": {"confirm": true, "evidence_ids": [format!("{sid}:2")], "format": "json"}}),
+    );
+    assert_eq!(export["isError"], false, "{export}");
+    assert!(!export["structuredContent"].to_string().contains("quality_flags"));
+
+    // Removing the source removes its flags.
+    let removed = tool(&app, "delete_source", json!({"source_id": sid, "confirm": true}));
+    assert_eq!(removed["isError"], false, "{removed}");
+    let left: i64 = db.query_row("SELECT count(*) FROM passage_flags", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
 }

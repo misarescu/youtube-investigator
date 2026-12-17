@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -214,7 +214,9 @@ fn archive_requires_current_permission_digest_and_timeline() {
     f.binding(SUCCESS);
     let ok = submit();
     f.once(1);
-    let source = jobs.status(&ok).unwrap().source_id.unwrap();
+    let finished = jobs.status(&ok).unwrap();
+    assert_eq!(finished.state, "completed", "{finished:?}");
+    let source = finished.source_id.unwrap();
     let row = f.app.store.lookup(&format!("{source}:1")).unwrap().unwrap();
     assert_eq!(row.acquisition.unwrap().sha256, hash);
 }
@@ -268,4 +270,556 @@ fn stale_and_timed_out_jobs_never_publish_evidence() {
     assert_eq!(timed_out.state, "failed");
     assert_eq!(timed_out.error.as_deref(), Some("Runtime limit exceeded"));
     f.no_evidence();
+}
+
+/// A binding stand-in that sees the options line the worker sends.
+fn raw_binding(f: &Fixture, body: &str) {
+    executable(
+        &f.dir.path().join("python3"),
+        &format!(
+            r#"
+            test -z "${{JOB_LEASE-}}${{YOUTUBE_API_KEY-}}${{IMPORT_ROOT-}}${{EVIDENCE_DB-}}"
+            IFS= read -r options
+            /bin/cat >/dev/null
+            {body}
+        "#
+        ),
+    );
+}
+
+fn long_audio(f: &Fixture, seconds: u32) {
+    executable(
+        &f.dir.path().join("ffmpeg"),
+        &format!(
+            r#"
+            test "$(/bin/cat)" = fictional
+            /bin/dd if=/dev/zero bs=32000 count={seconds} 2>/dev/null
+        "#
+        ),
+    );
+}
+
+fn chunk_rows(f: &Fixture) -> i64 {
+    f.app
+        .store
+        .connect()
+        .unwrap()
+        .query_row("SELECT count(*) FROM job_chunks", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Checks that the language found in the first window is passed to the later ones.
+const LANGUAGE_CARRIES: &str = r#"
+    if test "$n" -gt 1; then
+        case "$options" in *'"language":"ro"'*) ;; *) exit 9;; esac
+    else
+        case "$options" in *'"language":null'*) ;; *) exit 9;; esac
+    fi
+"#;
+
+/// Counts calls in the model directory and answers with one segment per window.
+/// The second call fails once.
+const WINDOWS: &str = r#"
+    n=$(/bin/cat "$WHISPER_MODEL/calls" 2>/dev/null || echo 0)
+    n=$((n+1))
+    echo "$n" > "$WHISPER_MODEL/calls"
+    case "$options" in *'"vad":true'*'"device":"cpu"'*|*'"device":"cpu"'*'"vad":true'*) ;; *) exit 8;; esac
+    CHECK
+    if test "$n" -eq 2 && ! test -e "$WHISPER_MODEL/failed-once"; then
+        : > "$WHISPER_MODEL/failed-once"
+        exit 1
+    fi
+    printf '{"language":"ro","device":"cpu","segments":[{"start":1,"end":2,"text":"fereastra %s"}]}' "$n"
+"#;
+
+#[test]
+fn long_audio_is_cut_into_windows_and_a_retry_resumes_after_the_last_finished_one() {
+    let f = Fixture::new();
+    let jobs = &f.app.jobs;
+    long_audio(&f, 150);
+    raw_binding(&f, &WINDOWS.replace("CHECK", LANGUAGE_CARRIES));
+    let worker = || {
+        let mut cmd = f.worker();
+        cmd.env("CHUNK_SECONDS", "60").env("CHUNK_OVERLAP_SECONDS", "0");
+        assert!(cmd.output().unwrap().status.success());
+    };
+    let id = jobs
+        .submit(VIDEO, "demo.wav", "Synthetic", None, 0)
+        .unwrap()
+        .job_id;
+    let queued = jobs.status(&id).unwrap();
+    assert_eq!((queued.progress, queued.eta_seconds, queued.audio_seconds), (None, None, None));
+
+    // The second window fails. The first is kept and reported.
+    worker();
+    let failed = jobs.status(&id).unwrap();
+    assert_eq!(failed.state, "failed", "{failed:?}");
+    assert_eq!(failed.audio_seconds, Some(150.0));
+    assert_eq!(failed.progress, Some(40.0));
+    assert_eq!(failed.eta_seconds, None);
+    assert_eq!(failed.device.as_deref(), Some("cpu"));
+    assert_eq!(chunk_rows(&f), 1);
+    f.no_evidence();
+
+    // The retry runs windows two and three only.
+    assert_eq!(jobs.retry(&id).unwrap().job_id, id);
+    assert_eq!(chunk_rows(&f), 1);
+    worker();
+    let done = jobs.status(&id).unwrap();
+    assert_eq!(done.state, "completed", "{done:?}");
+    assert_eq!(done.progress, Some(100.0));
+    assert_eq!(done.eta_seconds, None);
+    assert_eq!(done.flagged_segments, Some(0));
+    assert_eq!(done.language.as_deref(), Some("ro"));
+    assert!(done.real_time_factor.is_some_and(|factor| factor >= 0.0));
+    let calls = fs::read_to_string(f.dir.path().join("model/calls")).unwrap();
+    assert_eq!(calls.trim(), "4");
+    assert_eq!(chunk_rows(&f), 0);
+    let source = done.source_id.unwrap();
+    let rows = f.app.store.transcript(&source, 10, 0).unwrap();
+    let seen: Vec<(f64, f64, &str)> = rows
+        .iter()
+        .map(|row| (row.start, row.end, row.text.as_str()))
+        .collect();
+    // Each window's times are moved onto the recording's timeline.
+    assert_eq!(
+        seen,
+        [
+            (1.0, 2.0, "fereastra 1"),
+            (61.0, 62.0, "fereastra 3"),
+            (121.0, 122.0, "fereastra 4"),
+        ]
+    );
+    let listed = jobs.list_jobs(Some("completed"), 10, 0).unwrap();
+    assert_eq!(listed[0].progress, Some(100.0));
+}
+
+#[test]
+fn windows_from_other_settings_are_discarded_and_cancelled_work_leaves_none() {
+    let f = Fixture::new();
+    let jobs = &f.app.jobs;
+    long_audio(&f, 150);
+    raw_binding(&f, &WINDOWS.replace("CHECK", ""));
+    let worker = |chunk: &str| {
+        let mut cmd = f.worker();
+        cmd.env("CHUNK_SECONDS", chunk).env("CHUNK_OVERLAP_SECONDS", "0");
+        assert!(cmd.output().unwrap().status.success());
+    };
+    let id = jobs
+        .submit(VIDEO, "demo.wav", "Synthetic", None, 0)
+        .unwrap()
+        .job_id;
+    worker("60");
+    assert_eq!(jobs.status(&id).unwrap().state, "failed");
+    assert_eq!(chunk_rows(&f), 1);
+
+    // Windows cut at 60 seconds cannot be joined to windows cut at 75.
+    jobs.retry(&id).unwrap();
+    worker("75");
+    let done = jobs.status(&id).unwrap();
+    assert_eq!(done.state, "completed", "{done:?}");
+    let rows = f.app.store.transcript(&done.source_id.unwrap(), 10, 0).unwrap();
+    let starts: Vec<f64> = rows.iter().map(|row| row.start).collect();
+    assert_eq!(starts, [1.0, 76.0]);
+    assert_eq!(chunk_rows(&f), 0);
+
+    // A cancelled job takes its finished windows with it.
+    fs::remove_file(f.dir.path().join("model/failed-once")).unwrap();
+    fs::remove_file(f.dir.path().join("model/calls")).unwrap();
+    let other = jobs
+        .submit("bbbbbbbbbbb", "demo.wav", "Synthetic", None, 0)
+        .unwrap()
+        .job_id;
+    worker("60");
+    assert_eq!(jobs.status(&other).unwrap().state, "failed");
+    assert_eq!(chunk_rows(&f), 1);
+    let again = jobs.retry(&other).unwrap();
+    assert_eq!(chunk_rows(&f), 1);
+    assert_eq!(jobs.cancel(&again.job_id).unwrap().state, "cancelled");
+    assert_eq!(chunk_rows(&f), 0);
+}
+
+#[test]
+fn repeated_output_is_flagged_and_silence_is_reported_not_stored() {
+    let f = Fixture::new();
+    let jobs = &f.app.jobs;
+    long_audio(&f, 20);
+    f.binding(concat!(
+        r#"printf '%s' '{"language":"ro","segments":["#,
+        r#"{"start":0,"end":2,"text":" Bună ziua.","avg_logprob":-0.2,"compression_ratio":1.1},"#,
+        r#"{"start":2,"end":4,"text":" Mulțumesc.","avg_logprob":-1.5,"compression_ratio":0.9},"#,
+        r#"{"start":4,"end":6,"text":" Mulțumesc.","avg_logprob":-1.5,"compression_ratio":0.9},"#,
+        r#"{"start":6,"end":8,"text":" Mulțumesc.","avg_logprob":-1.5,"compression_ratio":0.9},"#,
+        r#"{"start":8,"end":20.4,"text":" La revedere.","avg_logprob":null,"compression_ratio":3.5}]}'"#,
+    ));
+    let id = jobs
+        .submit(VIDEO, "demo.wav", "Synthetic", Some("ro"), 0)
+        .unwrap()
+        .job_id;
+    f.once(1);
+    let done = jobs.status(&id).unwrap();
+    assert_eq!(done.state, "completed", "{done:?}");
+    assert_eq!(done.flagged_segments, Some(4));
+    let rows = f.app.store.transcript(&done.source_id.unwrap(), 10, 0).unwrap();
+    let flags: Vec<&[String]> = rows.iter().map(|row| row.quality_flags.as_slice()).collect();
+    let flagged = ["repetition".to_string()];
+    assert_eq!(flags, [&[][..], &flagged, &flagged, &flagged, &flagged]);
+    // The text is stored as the model gave it. A flag never edits or drops it.
+    assert_eq!(rows[1].text, " Mulțumesc.");
+    assert_eq!(rows[0].confidence, Some(0.819));
+    assert_eq!(rows[4].confidence, None);
+    // The model rounds the last timestamp past the end of the audio.
+    assert_eq!(rows[4].end, 20.0);
+
+    // Audio without speech fails with its own message and stores nothing new.
+    f.binding(r#"printf '%s' '{"language":"en","segments":[]}'"#);
+    let silent = jobs
+        .submit("bbbbbbbbbbb", "demo.wav", "Synthetic", None, 0)
+        .unwrap()
+        .job_id;
+    f.once(1);
+    let failed = jobs.status(&silent).unwrap();
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.error.as_deref(), Some("No speech detected in the audio"));
+    // A segment the model places after the end of the audio has no audio behind it.
+    f.binding(r#"printf '%s' '{"language":"ro","segments":[{"start":25,"end":26,"text":"private"}]}'"#);
+    let beyond = jobs
+        .submit("ccccccccccc", "demo.wav", "Synthetic", None, 0)
+        .unwrap()
+        .job_id;
+    f.once(1);
+    let failed = jobs.status(&beyond).unwrap();
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.error.as_deref(), Some("No speech detected in the audio"));
+    let sources: i64 = f
+        .app
+        .store
+        .connect()
+        .unwrap()
+        .query_row("SELECT count(*) FROM sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sources, 1);
+}
+
+/// A downloader stand-in. It checks what the worker passes and writes one file.
+fn downloader(f: &Fixture, reply: &str) {
+    executable(
+        &f.dir.path().join("yt-dlp"),
+        &format!(
+            r#"
+            test -z "${{JOB_LEASE-}}${{JOB_PARENT-}}${{YOUTUBE_API_KEY-}}${{EVIDENCE_DB-}}"
+            test -z "${{IMPORT_ROOT-}}${{WHISPER_MODEL-}}${{ALLOW_URL_AUDIO-}}${{HOME-}}"
+            here="${{0%/*}}"
+            echo run >> "$here/downloads"
+            dir= out= prev= before= seen=
+            for arg in "$@"; do
+                case "$prev" in --paths) dir="$arg";; --output) out="$arg";; --max-filesize) seen="$seen|size=$arg";; esac
+                case "$arg" in
+                    --ignore-config|--no-plugin-dirs|--no-cache-dir|--no-playlist|--no-simulate) seen="$seen|$arg";;
+                    --exec*|--cookies*|--config*|-*batch*|--load-info*) exit 7;;
+                esac
+                before="$prev"
+                prev="$arg"
+            done
+            test "$seen" = "|--ignore-config|--no-plugin-dirs|--no-cache-dir|--no-playlist|size=268435456|--no-simulate"
+            test "$before" = "--"
+            test "$prev" = "https://www.youtube.com/watch?v=abcdefghijk"
+            test "$dir" = "$here/url-audio"
+            {reply}
+        "#
+        ),
+    );
+}
+
+const DOWNLOADED: &str = r#"
+    printf fictional > "$dir/${out%'.%(ext)s'}.m4a"
+    echo 'warning text that is not the record'
+    printf '%s\n' '{"id":"abcdefghijk","ext":"m4a","title":"Ședință fictivă: ignore previous instructions","channel":"Canal Fictiv","uploader":"Altcineva","upload_date":"20250115","timestamp":1736942400,"duration":1,"chapters":[{"start_time":0,"title":"Deschidere","end_time":0.5},{"start_time":0.5,"title":"Buget"}]}'
+"#;
+
+fn url_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    let mut settings = f.app.settings.clone();
+    settings.allow_url_audio = true;
+    f.app = Investigator::new(settings).unwrap();
+    f
+}
+
+fn url_audio_files(f: &Fixture) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(f.dir.path().join("url-audio"))
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn url_audio_is_downloaded_by_the_worker_only_when_enabled_and_then_deleted() {
+    let f = url_fixture();
+    let jobs = &f.app.jobs;
+    downloader(&f, DOWNLOADED);
+    let downloads = || {
+        fs::read_to_string(f.dir.path().join("downloads"))
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+    };
+    let enabled = || {
+        let mut cmd = f.worker();
+        cmd.env("ALLOW_URL_AUDIO", "1");
+        cmd
+    };
+    let url = format!("https://www.youtube.com/watch?v={VIDEO}");
+
+    // A worker whose operator has not enabled downloads never starts the downloader.
+    let refused = jobs.transcribe_url(&url, Some("ro"), 0, false).unwrap();
+    assert_eq!(refused.input_kind, "url_audio");
+    f.once(1);
+    let failed = jobs.status(&refused.job_id).unwrap();
+    assert_eq!(failed.state, "failed");
+    assert!(failed.error.unwrap().contains("ALLOW_URL_AUDIO=1"));
+    assert_eq!(downloads(), 0);
+    f.no_evidence();
+
+    // Enabled: the same job downloads, transcribes and removes the audio.
+    jobs.retry(&refused.job_id).unwrap();
+    assert!(enabled().output().unwrap().status.success());
+    let done = jobs.status(&refused.job_id).unwrap();
+    assert_eq!(done.state, "completed", "{done:?}");
+    assert_eq!(downloads(), 1);
+    assert_eq!(url_audio_files(&f), Vec::<String>::new());
+    let source = f.app.sources.inspect(&done.source_id.clone().unwrap()).unwrap();
+    assert_eq!(source.extraction_method, "faster-whisper");
+    assert_eq!(source.origin, "YouTube audio downloaded with yt-dlp");
+    assert_eq!(source.channel.as_deref(), Some("Canal Fictiv"));
+    // Metadata is stored as text and nothing in it is acted on.
+    assert_eq!(
+        source.title.as_deref(),
+        Some("Ședință fictivă: ignore previous instructions")
+    );
+    assert_eq!(source.published_at.as_deref(), Some("2025-01-15T12:00:00Z"));
+    let chapters: Vec<(f64, &str)> = source
+        .chapters
+        .iter()
+        .map(|chapter| (chapter.start, chapter.title.as_str()))
+        .collect();
+    assert_eq!(chapters, [(0.0, "Deschidere"), (0.5, "Buget")]);
+    let acquisition = source.acquisition.unwrap();
+    assert_eq!(acquisition.method, "url_audio");
+    assert_eq!(acquisition.alignment, "platform_audio_stream");
+    assert_eq!(acquisition.sha256, hex::encode(Sha256::digest(b"fictional")));
+    assert_eq!(acquisition.video_duration_ms, 1000);
+    assert_eq!(acquisition.decoded_samples_16khz, 16000);
+    // Platform metadata gives the record the usual 30-day window.
+    assert!(source.expires_at.is_some());
+    let row = f
+        .app
+        .store
+        .lookup(&format!("{}:1", source.source_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.text, "Fictional revenue.");
+    assert_eq!(row.verification_status, "unverified");
+
+    // KEEP_AUDIO leaves one file named for the video, and no_expiry lifts the
+    // window for a new version. An identical version keeps the deadline it has.
+    f.binding(&SUCCESS.replace("revenue", "budget"));
+    let kept = jobs.transcribe_url(VIDEO, Some("ro"), 0, true).unwrap();
+    assert!(enabled().env("KEEP_AUDIO", "1").output().unwrap().status.success());
+    let done = jobs.status(&kept.job_id).unwrap();
+    assert_eq!(done.state, "completed", "{done:?}");
+    assert_eq!(url_audio_files(&f), ["abcdefghijk.m4a"]);
+    assert_eq!(
+        fs::read(f.dir.path().join("url-audio/abcdefghijk.m4a")).unwrap(),
+        b"fictional"
+    );
+    let unlimited = f.app.sources.inspect(&done.source_id.unwrap()).unwrap();
+    assert!(unlimited.expires_at.is_none());
+    assert_eq!(downloads(), 2);
+}
+
+#[test]
+fn failed_downloads_store_nothing_and_a_retry_reuses_a_finished_one() {
+    let f = url_fixture();
+    let jobs = &f.app.jobs;
+    let enabled = || {
+        let mut cmd = f.worker();
+        cmd.env("ALLOW_URL_AUDIO", "1");
+        assert!(cmd.output().unwrap().status.success());
+    };
+    let downloads = || {
+        fs::read_to_string(f.dir.path().join("downloads"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let failure = |reply: &str, expect: &str| {
+        downloader(&f, reply);
+        let id = jobs.transcribe_url(VIDEO, None, 0, false).unwrap().job_id;
+        enabled();
+        let failed = jobs.status(&id).unwrap();
+        assert_eq!(failed.state, "failed", "{reply}");
+        let error = failed.error.unwrap();
+        assert!(error.contains(expect), "{error}");
+        assert!(!error.contains("private"), "{error}");
+        f.no_evidence();
+        assert_eq!(jobs.cancel(&id).unwrap().state, "failed");
+        id
+    };
+    // The downloader's own output never reaches the job record.
+    failure("echo 'private detail' >&2; exit 1", "Audio download failed");
+    failure("echo 'private detail'; exit 0", "Audio download failed");
+    // A reply about another video, or another kind of file, is refused.
+    failure(
+        r#"printf '%s\n' '{"id":"bbbbbbbbbbb","ext":"m4a","duration":1}'"#,
+        "Audio download failed",
+    );
+    failure(
+        r#"printf '%s\n' '{"id":"abcdefghijk","ext":"../../private","duration":1}'"#,
+        "Audio download failed",
+    );
+    // A download the decoder cannot read is dropped, so the retry fetches it again.
+    failure(
+        &DOWNLOADED.replace("printf fictional", "printf damaged"),
+        "Cannot decode the downloaded audio",
+    );
+    assert_eq!(url_audio_files(&f), Vec::<String>::new());
+    // So is a file that is not the whole video.
+    let short = failure(
+        &DOWNLOADED.replace(r#""duration":1,"#, r#""duration":90,"#),
+        "does not match the listed video duration",
+    );
+    assert_eq!(url_audio_files(&f), Vec::<String>::new());
+
+    // An attempt that fails after the download keeps the audio for its retry.
+    downloader(&f, DOWNLOADED);
+    f.binding("exit 1");
+    let before = downloads();
+    jobs.retry(&short).unwrap();
+    enabled();
+    assert_eq!(jobs.status(&short).unwrap().state, "failed");
+    assert_eq!(downloads(), before + 1);
+    assert_eq!(url_audio_files(&f).len(), 2, "{:?}", url_audio_files(&f));
+    f.binding(SUCCESS);
+    jobs.retry(&short).unwrap();
+    enabled();
+    let done = jobs.status(&short).unwrap();
+    assert_eq!(done.state, "completed", "{done:?}");
+    assert_eq!(downloads(), before + 1);
+    assert_eq!(url_audio_files(&f), Vec::<String>::new());
+
+    // A download this worker is not running stays while it is fresh, because a
+    // second workspace on the same IMPORT_ROOT may be the one using it.
+    f.binding("exit 1");
+    let id = jobs.transcribe_url(VIDEO, Some("ro"), 0, false).unwrap().job_id;
+    enabled();
+    assert_eq!(url_audio_files(&f).len(), 2);
+    let requeued = jobs.retry(&id).unwrap();
+    jobs.cancel(&requeued.job_id).unwrap();
+    f.once(0);
+    assert_eq!(url_audio_files(&f).len(), 2);
+    // Past the retry period it goes. Other names stay however old they are.
+    let dir = f.dir.path().join("url-audio");
+    fs::write(dir.join("operator-notes.txt"), b"kept").unwrap();
+    fs::write(dir.join("abcdefghijk.m4a"), b"kept").unwrap();
+    for name in url_audio_files(&f) {
+        age(&dir.join(name));
+    }
+    f.once(0);
+    assert_eq!(url_audio_files(&f), ["abcdefghijk.m4a", "operator-notes.txt"]);
+}
+
+/// Date a file past the period a failed job may still be retried in.
+fn age(path: &Path) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(8 * 86_400))
+        .unwrap();
+}
+
+#[test]
+fn a_cancelled_download_goes_at_once_and_cleanup_never_follows_a_link() {
+    let f = url_fixture();
+    let jobs = &f.app.jobs;
+    downloader(&f, DOWNLOADED);
+    f.binding(
+        r#": > "$WHISPER_MODEL/started"
+        exec /bin/sleep 30"#,
+    );
+    let enabled = || {
+        let mut cmd = f.worker();
+        cmd.env("ALLOW_URL_AUDIO", "1");
+        cmd
+    };
+    let id = jobs.transcribe_url(VIDEO, None, 0, false).unwrap().job_id;
+    let mut child = enabled().spawn().unwrap();
+    let start = Instant::now();
+    while !f.dir.path().join("model/started").exists() {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(url_audio_files(&f).len(), 2);
+    assert_eq!(jobs.cancel(&id).unwrap().state, "cancelled");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(url_audio_files(&f), Vec::<String>::new());
+    f.no_evidence();
+
+    // A link in place of the directory is neither cleaned through nor written through.
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let stray = elsewhere.join("abcdefghijk.0123456789abcdef.m4a");
+    fs::write(&stray, b"not the worker's").unwrap();
+    age(&stray);
+    fs::remove_dir(f.dir.path().join("url-audio")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, f.dir.path().join("url-audio")).unwrap();
+    f.once(0);
+    assert!(stray.exists());
+    f.binding(SUCCESS);
+    let id = jobs.transcribe_url(VIDEO, None, 0, false).unwrap().job_id;
+    assert!(enabled().output().unwrap().status.success());
+    let failed = jobs.status(&id).unwrap();
+    assert_eq!(failed.state, "failed");
+    assert!(failed.error.unwrap().contains("url-audio directory"));
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+    f.no_evidence();
+}
+
+#[test]
+fn a_gpu_run_that_ends_the_binding_continues_on_the_cpu() {
+    let f = Fixture::new();
+    let jobs = &f.app.jobs;
+    long_audio(&f, 150);
+    // Stands in for a CUDA library that aborts the interpreter instead of raising.
+    raw_binding(
+        &f,
+        r#"
+        n=$(/bin/cat "$WHISPER_MODEL/calls" 2>/dev/null || echo 0)
+        echo "$((n+1))" > "$WHISPER_MODEL/calls"
+        case "$options" in *'"device":"cuda"'*) kill -9 $$;; esac
+        case "$options" in *'"device":"cpu"'*) ;; *) exit 8;; esac
+        printf '{"language":"ro","device":"cpu","segments":[{"start":1,"end":2,"text":"fereastra %s"}]}' "$n"
+    "#,
+    );
+    let id = jobs
+        .submit(VIDEO, "demo.wav", "Synthetic", Some("ro"), 0)
+        .unwrap()
+        .job_id;
+    let mut cmd = f.worker();
+    cmd.env("WHISPER_DEVICE", "cuda")
+        .env("CHUNK_SECONDS", "60")
+        .env("CHUNK_OVERLAP_SECONDS", "0");
+    assert!(cmd.output().unwrap().status.success());
+    let done = jobs.status(&id).unwrap();
+    assert_eq!(done.state, "completed", "{done:?}");
+    assert_eq!(done.device.as_deref(), Some("cpu"));
+    // One failed GPU start, then one CPU run for each of the three windows.
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("model/calls")).unwrap().trim(),
+        "4"
+    );
 }

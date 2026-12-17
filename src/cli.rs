@@ -20,7 +20,7 @@ use crate::providers::Discovery;
 use crate::remote::serve_remote;
 use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_evidence};
 use crate::results::{ResultFormat, ResultRequest, render, research_results};
-use crate::search::{MatchMode, SearchAlternative, SearchOptions, WordMode};
+use crate::search::{MatchMode, SearchAlternative, SearchOptions, Version, WordMode};
 use crate::semantic::{SemanticRequest, semantic_search};
 use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
 use crate::workflow::investigate;
@@ -38,6 +38,37 @@ impl From<CliMatch> for MatchMode {
             CliMatch::All => MatchMode::All,
             CliMatch::Any => MatchMode::Any,
             CliMatch::Phrase => MatchMode::Phrase,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelsCommand {
+    /// Show the models this release can download, with size and license
+    List,
+    /// Download a model with SHA-256 verification, then print the WHISPER_MODEL path
+    Fetch {
+        /// Model name: large-v3, large-v3-turbo or tiny
+        name: String,
+        /// Parent directory for the model (default: MODEL_DIR, else ./models)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliVersion {
+    Asr,
+    Youtube,
+    Best,
+}
+
+impl From<CliVersion> for Version {
+    fn from(v: CliVersion) -> Self {
+        match v {
+            CliVersion::Asr => Version::Asr,
+            CliVersion::Youtube => Version::Youtube,
+            CliVersion::Best => Version::Best,
         }
     }
 }
@@ -298,6 +329,11 @@ pub enum Command {
         #[arg(long, default_value_t = 100)]
         limit: i64,
     },
+    /// List or download the pinned speech models for the worker
+    Models {
+        #[command(subcommand)]
+        action: ModelsCommand,
+    },
     /// Process queued transcription jobs on Linux or macOS
     Worker {
         /// Process at most one waiting job, then exit
@@ -337,7 +373,21 @@ pub enum Command {
         #[arg(long)]
         confirm: bool,
     },
-    /// Read a job's status, failure or completed source ID
+    /// Queue a download of one video's audio for transcription (needs ALLOW_URL_AUDIO=1)
+    TranscribeUrl {
+        /// 11-character YouTube video ID or URL
+        url: String,
+        /// Optional BCP-47 language hint for speech recognition
+        #[arg(long)]
+        language: Option<String>,
+        /// Queue priority (0-10)
+        #[arg(long, default_value_t = 0)]
+        priority: i64,
+        /// Keep the transcript past the 30-day window of platform metadata
+        #[arg(long)]
+        no_expiry: bool,
+    },
+    /// Read a job's status, progress, failure or completed source ID
     JobStatus {
         /// 32-hex transcription job identifier
         job_id: String,
@@ -401,6 +451,9 @@ pub enum Command {
         /// Restrict results to an exact speaker name: a manual label, else the ingested speaker (repeatable)
         #[arg(long = "speaker")]
         speakers: Vec<String>,
+        /// Read asr (local speech recognition), youtube (captions and imports) or best (asr where a video has it)
+        #[arg(long = "version", value_enum)]
+        transcript_version: Option<CliVersion>,
         /// Output format: full (array, default), standard, or compact
         #[arg(long, value_enum, default_value_t = CliFormat::Full)]
         format: CliFormat,
@@ -432,7 +485,14 @@ pub enum Command {
     /// Read a source's transcript in timestamp order
     Transcript {
         /// 64-hex source version ID
-        source_id: String,
+        #[arg(required_unless_present = "video", conflicts_with_all = ["video", "transcript_version"])]
+        source_id: Option<String>,
+        /// Read the newest transcript of this video ID or URL instead of naming a source
+        #[arg(long)]
+        video: Option<String>,
+        /// With --video: asr, youtube or best (default: asr where the video has it)
+        #[arg(long = "version", value_enum)]
+        transcript_version: Option<CliVersion>,
         /// Output format: full (array, default), standard, or compact
         #[arg(long, value_enum, default_value_t = CliFormat::Full)]
         format: CliFormat,
@@ -605,6 +665,29 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 let _ = once;
                 return Err(Error::validation("The worker requires Linux or macOS"));
             }
+        }
+        Command::Models { action } => {
+            return Ok(Some(match action {
+                ModelsCommand::List => crate::models::list(),
+                ModelsCommand::Fetch { name, dir } => {
+                    let root = match dir {
+                        Some(dir) => dir,
+                        None => Settings::from_env()?.model_dir,
+                    };
+                    // Progress goes to a terminal only. Standard output carries the result.
+                    let show = std::io::IsTerminal::is_terminal(&std::io::stderr());
+                    crate::models::fetch(
+                        &name,
+                        &root,
+                        &crate::models::Hub::new()?,
+                        &mut |line| {
+                            if show {
+                                eprintln!("{line}");
+                            }
+                        },
+                    )?
+                }
+            }));
         }
         Command::Mcp => {
             let settings = Settings::from_env()?;
@@ -831,6 +914,18 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             priority,
         )?)
         .unwrap(),
+        Command::TranscribeUrl {
+            url,
+            language,
+            priority,
+            no_expiry,
+        } => serde_json::to_value(app.jobs.transcribe_url(
+            &url,
+            language.as_deref(),
+            priority,
+            no_expiry,
+        )?)
+        .unwrap(),
         Command::JobStatus { job_id } => serde_json::to_value(app.jobs.status(&job_id)?).unwrap(),
         Command::CancelJob { job_id } => serde_json::to_value(app.jobs.cancel(&job_id)?).unwrap(),
         Command::RetryJob { job_id } => serde_json::to_value(app.jobs.retry(&job_id)?).unwrap(),
@@ -852,6 +947,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             channel,
             language,
             speakers,
+            transcript_version,
             format,
             limit,
             offset,
@@ -901,6 +997,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 } else {
                     Some(speakers.as_slice())
                 },
+                version: transcript_version.map(Into::into),
             };
             let rows = app.store.search(&query, &opts, lim, off)?;
             match format {
@@ -930,12 +1027,22 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         }
         Command::Transcript {
             source_id,
+            video,
+            transcript_version,
             format,
             limit,
             offset,
         } => {
             let lim = validate_limit(limit)?;
             let off = validate_offset(offset)?;
+            let source_id = match (source_id, video) {
+                (Some(source_id), _) => source_id,
+                (None, Some(video)) => app.store.version_source(
+                    &video,
+                    transcript_version.map_or(Version::Best, Into::into),
+                )?,
+                (None, None) => return Err(Error::validation("Supply a source ID or --video")),
+            };
             let rows = app.store.transcript(&source_id, lim, off)?;
             match format {
                 CliFormat::Full => serde_json::to_value(rows).unwrap(),
@@ -1035,7 +1142,11 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::WorkerChild => unreachable!(),
-        Command::Mcp | Command::Remote | Command::Api { .. } | Command::Worker { .. } => unreachable!(),
+        Command::Mcp
+        | Command::Remote
+        | Command::Api { .. }
+        | Command::Worker { .. }
+        | Command::Models { .. } => unreachable!(),
     };
     Ok(Some(out))
 }

@@ -10,16 +10,17 @@ use crate::db::migrate::migrate;
 use crate::db::readers::{PoolGuard, ReadConn, Readers, readers};
 use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{
-    Acquisition, Chapter, Evidence, Provenance, Receipt, Segment, id_re, validate_chapters,
+    ASR_METHOD, Acquisition, Chapter, Evidence, Provenance, Receipt, Segment, id_re, validate_chapters,
     validate_source_id, version_id, video_id,
 };
-use crate::search::{Matcher, SearchOptions, search_clause, search_clause_parts};
+use crate::search::{Matcher, SearchOptions, Version, search_clause, search_clause_parts};
 use crate::sources::{self, ACTIVE};
 
 const SELECT_SQL: &str = "SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,\
     coalesce(p.language,s.language) language,s.languages,s.video,s.origin,s.added,s.channel,\
     s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition,\
-    (SELECT l.speaker FROM speaker_labels l WHERE l.source_id=p.source_id AND l.ordinal=p.ordinal) \
+    (SELECT l.speaker FROM speaker_labels l WHERE l.source_id=p.source_id AND l.ordinal=p.ordinal),\
+    (SELECT group_concat(f.flag) FROM passage_flags f WHERE f.source_id=p.source_id AND f.ordinal=p.ordinal) \
     FROM passages p JOIN sources s ON s.id=p.source_id AND (s.expires_at IS NULL OR s.expires_at>?) ";
 
 /// Create a missing database file readable by its owner alone. SQLite gives the
@@ -337,6 +338,11 @@ impl Store {
         let model_revision: Option<String> = row.get(18)?;
         let raw_acq: Option<String> = row.get(19)?;
         let speaker_label: Option<String> = row.get(20)?;
+        // Flag names are fixed identifiers without commas, in primary key order.
+        let quality_flags: Vec<String> = row
+            .get::<_, Option<String>>(21)?
+            .map(|raw| raw.split(',').map(str::to_owned).collect())
+            .unwrap_or_default();
 
         let video = if id_re().is_match(&raw_video) {
             raw_video
@@ -368,6 +374,7 @@ impl Store {
             text,
             speaker,
             speaker_label,
+            quality_flags,
             confidence,
             evidence_id: format!("{source_id}:{ordinal}"),
             source_id,
@@ -795,6 +802,32 @@ impl Store {
             None,
             None,
         )
+    }
+
+    /// The source a transcript read by video uses: the newest of the chosen
+    /// version. `Best` takes the newest speech-recognition run, else the newest source.
+    pub fn version_source(&self, video: &str, version: Version) -> Result<String> {
+        let video = video_id(video)?;
+        let only = match version {
+            Version::Best => String::new(),
+            other => format!(" AND {}", other.condition()),
+        };
+        let sql = format!(
+            "SELECT s.id FROM sources s WHERE s.video=? AND {ACTIVE}{only} \
+             ORDER BY s.extraction_method='{ASR_METHOD}' DESC,s.added DESC,s.id LIMIT 1"
+        );
+        let stamp = sources::iso_micros(sources::now_utc());
+        let conn = self.read()?;
+        let mut query = conn.prepare_cached(&sql)?;
+        let mut rows = query.query(rusqlite::params![video, stamp])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Err(Error::source_unavailable(match version {
+                Version::Asr => "No speech-recognition transcript is stored for this video",
+                Version::Youtube => "No caption or imported transcript is stored for this video",
+                Version::Best => "No transcript is stored for this video",
+            })),
+        }
     }
 
     pub fn transcript(

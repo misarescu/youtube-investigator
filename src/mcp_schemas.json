@@ -2014,6 +2014,24 @@
               "default": null,
               "description": "Keep passages attributed to one of these exact names: the manual label from label_speaker, else the speaker tag ingested with the source.",
               "title": "Speakers"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "asr",
+                    "youtube",
+                    "best"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Which kind of transcript to search when a video has several: 'asr' (local speech recognition), 'youtube' (captions and imported transcripts), or 'best' (asr for videos that have it, otherwise the rest). Every source of the chosen kind is searched, so a video transcribed twice returns both runs. Omit to search every stored version. Requires query.",
+              "title": "Version"
             }
           },
           "title": "ResultRequest",
@@ -2739,6 +2757,24 @@
               "default": null,
               "description": "Keep passages attributed to one of these exact names: the manual label from label_speaker, else the speaker tag ingested with the source.",
               "title": "Speakers"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "asr",
+                    "youtube",
+                    "best"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Which kind of transcript to search when a video has several: 'asr' (local speech recognition), 'youtube' (captions and imported transcripts), or 'best' (asr for videos that have it, otherwise the rest). Every source of the chosen kind is searched, so a video transcribed twice returns both runs. Omit to search every stored version. Requires query.",
+              "title": "Version"
             }
           },
           "title": "ResultRequest",
@@ -5337,11 +5373,14 @@
       "$defs": {
         "Acquisition": {
           "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification.",
+          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file.",
           "properties": {
             "method": {
-              "const": "owner_archive",
               "default": "owner_archive",
+              "enum": [
+                "owner_archive",
+                "url_audio"
+              ],
               "title": "Method",
               "type": "string"
             },
@@ -5351,8 +5390,11 @@
               "type": "string"
             },
             "alignment": {
-              "const": "owner_attested_zero_offset",
               "default": "owner_attested_zero_offset",
+              "enum": [
+                "owner_attested_zero_offset",
+                "platform_audio_stream"
+              ],
               "title": "Alignment",
               "type": "string"
             },
@@ -5800,11 +5842,14 @@
       "$defs": {
         "Acquisition": {
           "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification.",
+          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file.",
           "properties": {
             "method": {
-              "const": "owner_archive",
               "default": "owner_archive",
+              "enum": [
+                "owner_archive",
+                "url_audio"
+              ],
               "title": "Method",
               "type": "string"
             },
@@ -5814,8 +5859,11 @@
               "type": "string"
             },
             "alignment": {
-              "const": "owner_attested_zero_offset",
               "default": "owner_attested_zero_offset",
+              "enum": [
+                "owner_attested_zero_offset",
+                "platform_audio_stream"
+              ],
               "title": "Alignment",
               "type": "string"
             },
@@ -6134,11 +6182,14 @@
       "$defs": {
         "Acquisition": {
           "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification.",
+          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file.",
           "properties": {
             "method": {
-              "const": "owner_archive",
               "default": "owner_archive",
+              "enum": [
+                "owner_archive",
+                "url_audio"
+              ],
               "title": "Method",
               "type": "string"
             },
@@ -6148,8 +6199,11 @@
               "type": "string"
             },
             "alignment": {
-              "const": "owner_attested_zero_offset",
               "default": "owner_attested_zero_offset",
+              "enum": [
+                "owner_attested_zero_offset",
+                "platform_audio_stream"
+              ],
               "title": "Alignment",
               "type": "string"
             },
@@ -6659,7 +6713,7 @@
   },
   {
     "name": "submit_job",
-    "description": "Queue authorized local media under IMPORT_ROOT. A separate local worker must be running.",
+    "description": "Queue authorized local media under IMPORT_ROOT. A separate local worker must be running. Files under url-audio belong to transcribe_url and are refused.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -6742,7 +6796,8 @@
         "input_kind": {
           "enum": [
             "local",
-            "owner_archive"
+            "owner_archive",
+            "url_audio"
           ],
           "title": "Input Kind",
           "type": "string"
@@ -6813,6 +6868,88 @@
             }
           ],
           "title": "Source Id"
+        },
+        "audio_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "title": "Audio Seconds"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "title": "Progress"
+        },
+        "eta_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "title": "Eta Seconds"
+        },
+        "real_time_factor": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "title": "Real Time Factor"
+        },
+        "flagged_segments": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Passages of the completed transcript that carry a quality flag such as repetition. Null until the job completes.",
+          "title": "Flagged Segments"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "enum": [
+                "cpu",
+                "cuda"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where inference ran. Null until a window has finished.",
+          "title": "Device"
         }
       },
       "required": [
@@ -6826,7 +6963,13 @@
         "state",
         "error",
         "created",
-        "source_id"
+        "source_id",
+        "audio_seconds",
+        "progress",
+        "eta_seconds",
+        "real_time_factor",
+        "flagged_segments",
+        "device"
       ],
       "title": "Job",
       "type": "object"
@@ -6834,7 +6977,7 @@
   },
   {
     "name": "acquire_audio",
-    "description": "Queue a matching owner archive recording for local transcription. Requires operator permission, confirm=true and a worker. No YouTube audio download.",
+    "description": "Queue a matching owner archive recording for local transcription. Requires operator permission, confirm=true and a worker. This tool never downloads audio.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -6907,7 +7050,8 @@
         "input_kind": {
           "enum": [
             "local",
-            "owner_archive"
+            "owner_archive",
+            "url_audio"
           ],
           "title": "Input Kind",
           "type": "string"
@@ -6978,6 +7122,88 @@
             }
           ],
           "title": "Source Id"
+        },
+        "audio_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "title": "Audio Seconds"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "title": "Progress"
+        },
+        "eta_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "title": "Eta Seconds"
+        },
+        "real_time_factor": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "title": "Real Time Factor"
+        },
+        "flagged_segments": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Passages of the completed transcript that carry a quality flag such as repetition. Null until the job completes.",
+          "title": "Flagged Segments"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "enum": [
+                "cpu",
+                "cuda"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where inference ran. Null until a window has finished.",
+          "title": "Device"
         }
       },
       "required": [
@@ -6991,7 +7217,270 @@
         "state",
         "error",
         "created",
-        "source_id"
+        "source_id",
+        "audio_seconds",
+        "progress",
+        "eta_seconds",
+        "real_time_factor",
+        "flagged_segments",
+        "device"
+      ],
+      "title": "Job",
+      "type": "object"
+    }
+  },
+  {
+    "name": "transcribe_url",
+    "description": "Queue a download of one YouTube video's audio track for local speech recognition. Disabled unless the operator set ALLOW_URL_AUDIO=1 and accepted responsibility for the platform's terms; while disabled it returns an error and nothing is fetched. A separate local worker downloads the audio with yt-dlp, transcribes it and deletes the audio. The result is stored as its own source version beside any captions (read it with version='asr'), with channel, title, publication time, duration and chapters from the video. It expires after 30 days unless no_expiry=true. Follow progress with job_status.",
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "inputSchema": {
+      "properties": {
+        "url": {
+          "description": "YouTube video URL or 11-character video ID. Only the video ID is kept.",
+          "maxLength": 2048,
+          "minLength": 1,
+          "title": "Url",
+          "type": "string"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Language",
+          "description": "BCP-47 language of the speech, such as 'ro'. Omit to let the model detect it."
+        },
+        "priority": {
+          "default": 0,
+          "maximum": 10,
+          "minimum": 0,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "no_expiry": {
+          "default": false,
+          "description": "Keep the transcript past the 30-day window that applies to platform metadata.",
+          "title": "No Expiry",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "title": "transcribe_urlArguments",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "properties": {
+        "job_id": {
+          "pattern": "^[a-f0-9]{32}$",
+          "title": "Job Id",
+          "type": "string"
+        },
+        "work_id": {
+          "pattern": "^[a-f0-9]{32}$",
+          "title": "Work Id",
+          "type": "string"
+        },
+        "priority": {
+          "maximum": 10,
+          "minimum": 0,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "video_id": {
+          "title": "Video Id",
+          "type": "string"
+        },
+        "input_kind": {
+          "enum": [
+            "local",
+            "owner_archive",
+            "url_audio"
+          ],
+          "title": "Input Kind",
+          "type": "string"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Language"
+        },
+        "model_revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Model Revision"
+        },
+        "extraction_method": {
+          "const": "faster-whisper",
+          "default": "faster-whisper",
+          "title": "Extraction Method",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "cancelled"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Error"
+        },
+        "created": {
+          "title": "Created",
+          "type": "number"
+        },
+        "source_id": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Id"
+        },
+        "audio_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "title": "Audio Seconds"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "title": "Progress"
+        },
+        "eta_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "title": "Eta Seconds"
+        },
+        "real_time_factor": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "title": "Real Time Factor"
+        },
+        "flagged_segments": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Passages of the completed transcript that carry a quality flag such as repetition. Null until the job completes.",
+          "title": "Flagged Segments"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "enum": [
+                "cpu",
+                "cuda"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where inference ran. Null until a window has finished.",
+          "title": "Device"
+        }
+      },
+      "required": [
+        "job_id",
+        "work_id",
+        "priority",
+        "video_id",
+        "input_kind",
+        "language",
+        "model_revision",
+        "state",
+        "error",
+        "created",
+        "source_id",
+        "audio_seconds",
+        "progress",
+        "eta_seconds",
+        "real_time_factor",
+        "flagged_segments",
+        "device"
       ],
       "title": "Job",
       "type": "object"
@@ -6999,7 +7488,7 @@
   },
   {
     "name": "job_status",
-    "description": "Read job status, sanitized failure or the completed source ID.",
+    "description": "Read job status, progress percent, estimated seconds remaining, real-time factor, sanitized failure or the completed source ID.",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,
@@ -7046,7 +7535,8 @@
         "input_kind": {
           "enum": [
             "local",
-            "owner_archive"
+            "owner_archive",
+            "url_audio"
           ],
           "title": "Input Kind",
           "type": "string"
@@ -7117,6 +7607,88 @@
             }
           ],
           "title": "Source Id"
+        },
+        "audio_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "title": "Audio Seconds"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "title": "Progress"
+        },
+        "eta_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "title": "Eta Seconds"
+        },
+        "real_time_factor": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "title": "Real Time Factor"
+        },
+        "flagged_segments": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Passages of the completed transcript that carry a quality flag such as repetition. Null until the job completes.",
+          "title": "Flagged Segments"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "enum": [
+                "cpu",
+                "cuda"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where inference ran. Null until a window has finished.",
+          "title": "Device"
         }
       },
       "required": [
@@ -7130,7 +7702,13 @@
         "state",
         "error",
         "created",
-        "source_id"
+        "source_id",
+        "audio_seconds",
+        "progress",
+        "eta_seconds",
+        "real_time_factor",
+        "flagged_segments",
+        "device"
       ],
       "title": "Job",
       "type": "object"
@@ -7138,7 +7716,7 @@
   },
   {
     "name": "list_jobs",
-    "description": "Page local transcription jobs newest first, optionally filtering by state.",
+    "description": "Page local transcription jobs newest first with progress, optionally filtering by state.",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,
@@ -7212,7 +7790,8 @@
             "input_kind": {
               "enum": [
                 "local",
-                "owner_archive"
+                "owner_archive",
+                "url_audio"
               ],
               "title": "Input Kind",
               "type": "string"
@@ -7283,6 +7862,88 @@
                 }
               ],
               "title": "Source Id"
+            },
+            "audio_seconds": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+              "title": "Audio Seconds"
+            },
+            "progress": {
+              "anyOf": [
+                {
+                  "maximum": 100,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+              "title": "Progress"
+            },
+            "eta_seconds": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+              "title": "Eta Seconds"
+            },
+            "real_time_factor": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+              "title": "Real Time Factor"
+            },
+            "flagged_segments": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Passages of the completed transcript that carry a quality flag such as repetition. Null until the job completes.",
+              "title": "Flagged Segments"
+            },
+            "device": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "cpu",
+                    "cuda"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where inference ran. Null until a window has finished.",
+              "title": "Device"
             }
           },
           "required": [
@@ -7296,7 +7957,13 @@
             "state",
             "error",
             "created",
-            "source_id"
+            "source_id",
+            "audio_seconds",
+            "progress",
+            "eta_seconds",
+            "real_time_factor",
+            "flagged_segments",
+            "device"
           ],
           "title": "Job",
           "type": "object"
@@ -7367,7 +8034,8 @@
         "input_kind": {
           "enum": [
             "local",
-            "owner_archive"
+            "owner_archive",
+            "url_audio"
           ],
           "title": "Input Kind",
           "type": "string"
@@ -7438,6 +8106,88 @@
             }
           ],
           "title": "Source Id"
+        },
+        "audio_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "title": "Audio Seconds"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "title": "Progress"
+        },
+        "eta_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "title": "Eta Seconds"
+        },
+        "real_time_factor": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "title": "Real Time Factor"
+        },
+        "flagged_segments": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Passages of the completed transcript that carry a quality flag such as repetition. Null until the job completes.",
+          "title": "Flagged Segments"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "enum": [
+                "cpu",
+                "cuda"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where inference ran. Null until a window has finished.",
+          "title": "Device"
         }
       },
       "required": [
@@ -7451,7 +8201,13 @@
         "state",
         "error",
         "created",
-        "source_id"
+        "source_id",
+        "audio_seconds",
+        "progress",
+        "eta_seconds",
+        "real_time_factor",
+        "flagged_segments",
+        "device"
       ],
       "title": "Job",
       "type": "object"
@@ -7459,7 +8215,7 @@
   },
   {
     "name": "retry_job",
-    "description": "Requeue a failed job with the original input. Never retries automatically.",
+    "description": "Requeue a failed job with the original input. Never retries automatically. Windows the failed attempt finished are kept for 7 days, so the retry resumes after the last one.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -7506,7 +8262,8 @@
         "input_kind": {
           "enum": [
             "local",
-            "owner_archive"
+            "owner_archive",
+            "url_audio"
           ],
           "title": "Input Kind",
           "type": "string"
@@ -7577,6 +8334,88 @@
             }
           ],
           "title": "Source Id"
+        },
+        "audio_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "title": "Audio Seconds"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "title": "Progress"
+        },
+        "eta_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "title": "Eta Seconds"
+        },
+        "real_time_factor": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "title": "Real Time Factor"
+        },
+        "flagged_segments": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Passages of the completed transcript that carry a quality flag such as repetition. Null until the job completes.",
+          "title": "Flagged Segments"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "enum": [
+                "cpu",
+                "cuda"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where inference ran. Null until a window has finished.",
+          "title": "Device"
         }
       },
       "required": [
@@ -7590,7 +8429,13 @@
         "state",
         "error",
         "created",
-        "source_id"
+        "source_id",
+        "audio_seconds",
+        "progress",
+        "eta_seconds",
+        "real_time_factor",
+        "flagged_segments",
+        "device"
       ],
       "title": "Job",
       "type": "object"
@@ -7598,7 +8443,7 @@
   },
   {
     "name": "get_transcript",
-    "description": "Read a transcript version in timestamp order. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item).",
+    "description": "Read a transcript version in timestamp order. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item). Supply source_id, or video with version='asr'|'youtube'|'best' to read the newest transcript of that kind; every item names its source_id, so pass that source_id to read further pages of the same version. Passages the transcription worker flagged carry quality_flags (compact: quality_flags, one list per item).",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,
@@ -7608,9 +8453,51 @@
     "inputSchema": {
       "properties": {
         "source_id": {
-          "pattern": "^[0-9a-f]{64}$",
-          "title": "Source Id",
-          "type": "string"
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Read exactly this source version. Supply this or video, not both.",
+          "title": "Source Id"
+        },
+        "video": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Video ID or URL. Reads the newest stored transcript of the chosen version.",
+          "title": "Video"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "enum": [
+                "asr",
+                "youtube",
+                "best"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With video: 'asr' (local speech recognition), 'youtube' (captions and imported transcripts), or 'best' (default: asr when the video has it, otherwise the newest other source).",
+          "title": "Version"
         },
         "limit": {
           "default": 100,
@@ -7638,9 +8525,6 @@
           "type": "string"
         }
       },
-      "required": [
-        "source_id"
-      ],
       "title": "get_transcriptArguments",
       "type": "object",
       "additionalProperties": false
@@ -7684,7 +8568,7 @@
   },
   {
     "name": "find_evidence",
-    "description": "Search original segments. Defaults to format='compact'. Supports videos[], source_ids[] and speakers[] filters, per-term case_sensitive alternatives, and optional fuzzy ASR-variant matching. Multi-word alternatives always match as phrases; with match='phrase' or with match='any' plus alternatives, the primary query also matches as a phrase. Do not write boolean OR in query. Set case_sensitive=true for short acronyms like AI or IA. For Romanian auto-captions or mixed diacritics, accent_insensitive=true with word_mode='romanian' is recommended. Unknown or expired source IDs fail. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item).",
+    "description": "Search original segments. Defaults to format='compact'. Supports videos[], source_ids[] and speakers[] filters, per-term case_sensitive alternatives, and optional fuzzy ASR-variant matching. Multi-word alternatives always match as phrases; with match='phrase' or with match='any' plus alternatives, the primary query also matches as a phrase. Do not write boolean OR in query. Set case_sensitive=true for short acronyms like AI or IA. For Romanian auto-captions or mixed diacritics, accent_insensitive=true with word_mode='romanian' is recommended. Unknown or expired source IDs fail. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item). A video can hold a caption version and a speech-recognition version side by side; version='asr'|'youtube'|'best' picks which kind to search, and omitting it searches all. Passages the transcription worker flagged carry quality_flags (compact: quality_flags, one list per item).",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,
@@ -7934,6 +8818,24 @@
           "default": null,
           "description": "Keep passages attributed to one of these exact names: the manual label from label_speaker, else the speaker tag ingested with the source.",
           "title": "Speakers"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "enum": [
+                "asr",
+                "youtube",
+                "best"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Which kind of transcript to search when a video has several: 'asr' (local speech recognition), 'youtube' (captions and imported transcripts), or 'best' (asr for videos that have it, otherwise the rest). Every source of the chosen kind is searched, so a video transcribed twice returns both runs. Omit to search every stored version.",
+          "title": "Version"
         }
       },
       "required": [
@@ -7982,7 +8884,7 @@
   },
   {
     "name": "get_context",
-    "description": "Retrieve segments overlapping [start,end) in seconds from one source version. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item).",
+    "description": "Retrieve segments overlapping [start,end) in seconds from one source version. Returns total (every match before limit and offset), truncated and next_offset: request offset=next_offset while truncated is true. Passages labeled with label_speaker carry speaker_label (compact: speaker_labels, one entry per item). Passages the transcription worker flagged carry quality_flags (compact: quality_flags, one list per item).",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,
@@ -8078,7 +8980,7 @@
   },
   {
     "name": "get_evidence",
-    "description": "Resolve a stable source_id:ordinal citation.",
+    "description": "Resolve a stable source_id:ordinal citation. Passages the transcription worker flagged carry quality_flags.",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,
@@ -8103,11 +9005,14 @@
       "$defs": {
         "Acquisition": {
           "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification.",
+          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file.",
           "properties": {
             "method": {
-              "const": "owner_archive",
               "default": "owner_archive",
+              "enum": [
+                "owner_archive",
+                "url_audio"
+              ],
               "title": "Method",
               "type": "string"
             },
@@ -8117,8 +9022,11 @@
               "type": "string"
             },
             "alignment": {
-              "const": "owner_attested_zero_offset",
               "default": "owner_attested_zero_offset",
+              "enum": [
+                "owner_attested_zero_offset",
+                "platform_audio_stream"
+              ],
               "title": "Alignment",
               "type": "string"
             },
@@ -8378,6 +9286,19 @@
           "maxLength": 256,
           "title": "Speaker Label",
           "type": "string"
+        },
+        "quality_flags": {
+          "description": "Warnings the transcription worker attached to this passage. repetition: the text looks like a decoding loop and may not have been spoken. overlap: an earlier passage covers part of the same audio, so some words may appear twice. Omitted while the passage has none.",
+          "items": {
+            "enum": [
+              "repetition",
+              "overlap"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Quality Flags",
+          "type": "array"
         }
       },
       "required": [

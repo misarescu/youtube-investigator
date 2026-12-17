@@ -6,7 +6,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use crate::error::{Error, Result};
 
 const BASELINE: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 const TABLES: &[&str] = &[
     "sources",
     "passages",
@@ -79,7 +79,7 @@ fn verify_workspace(db: &Connection) -> Result<()> {
 }
 
 /// Refuse unknown layouts without changing them. Fresh databases and upgrades
-/// from schema 12 or 13 apply the same deltas in a single immediate transaction.
+/// from schema 12, 13 or 14 apply the same deltas in a single immediate transaction.
 pub fn migrate(db: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -114,6 +114,9 @@ pub fn migrate(db: &Connection) -> Result<()> {
     if version < 14 {
         tx.execute_batch(include_str!("schema14.sql"))?;
     }
+    if version < 15 {
+        tx.execute_batch(include_str!("schema15.sql"))?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -121,6 +124,12 @@ pub fn migrate(db: &Connection) -> Result<()> {
     tx.prepare("SELECT actor FROM result_sets LIMIT 0")?;
     tx.prepare("SELECT units_spent,unit_budget FROM discovery_quota LIMIT 0")?;
     tx.prepare("SELECT source_id,ordinal,speaker,actor,created FROM speaker_labels LIMIT 0")?;
+    tx.prepare(
+        "SELECT no_expiry,audio_seconds,done_seconds,resumed_seconds,started,updated,flagged,device \
+         FROM media_jobs LIMIT 0",
+    )?;
+    tx.prepare("SELECT work_key,idx,plan,language,segments,created FROM job_chunks LIMIT 0")?;
+    tx.prepare("SELECT source_id,ordinal,flag FROM passage_flags LIMIT 0")?;
     tx.commit()?;
     Ok(())
 }

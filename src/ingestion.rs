@@ -915,7 +915,15 @@ impl Investigator {
             true,
             source.expires_at.is_none(),
             Some(source_id),
-            None::<fn(&rusqlite::Connection, &str) -> Result<()>>,
+            // The passages are the same, so their quality flags follow them.
+            Some(|db: &rusqlite::Connection, refreshed: &str| {
+                db.execute(
+                    "INSERT OR IGNORE INTO passage_flags(source_id,ordinal,flag) \
+                     SELECT ?1,ordinal,flag FROM passage_flags WHERE source_id=?2",
+                    rusqlite::params![refreshed, source_id],
+                )?;
+                Ok(())
+            }),
         )
     }
 }

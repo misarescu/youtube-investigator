@@ -17,7 +17,9 @@ use crate::operations::{DiagnosticsRequest, diagnostics, measured, refused};
 use crate::providers::Discovery;
 use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_evidence};
 use crate::results::{ResultFormat, ResultRequest, render, research_results};
-use crate::search::{MatchMode, SearchAlternative, SearchOptions, WordMode, acronym_warnings};
+use crate::search::{
+    MatchMode, SearchAlternative, SearchOptions, Version, WordMode, acronym_warnings,
+};
 use crate::semantic::{SemanticRequest, semantic_search};
 use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
 use crate::workflow::investigate;
@@ -262,6 +264,10 @@ fn parse_word_mode(args: &Map<String, Value>) -> Result<WordMode> {
             "Expected word_mode exact, prefix, romanian or substring",
         )),
     }
+}
+
+fn parse_version(args: &Map<String, Value>) -> Result<Option<Version>> {
+    opt_str(args, "version")?.map(Version::parse).transpose()
 }
 
 fn parse_result_format(args: &Map<String, Value>) -> Result<ResultFormat> {
@@ -702,6 +708,16 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             )?;
             Ok(serde_json::to_value(job).unwrap())
         }
+        "transcribe_url" => {
+            reject_unknown_keys(args, &["url", "language", "priority", "no_expiry"])?;
+            let job = app.jobs.transcribe_url(
+                req_str(args, "url")?,
+                opt_str(args, "language")?,
+                opt_i64(args, "priority", 0)?,
+                opt_bool(args, "no_expiry", false)?,
+            )?;
+            Ok(serde_json::to_value(job).unwrap())
+        }
         "job_status" => {
             reject_unknown_keys(args, &["job_id"])?;
             let job = app.jobs.status(req_str(args, "job_id")?)?;
@@ -727,13 +743,30 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(job).unwrap())
         }
         "get_transcript" => {
-            reject_unknown_keys(args, &["source_id", "limit", "offset", "format"])?;
+            reject_unknown_keys(
+                args,
+                &["source_id", "video", "version", "limit", "offset", "format"],
+            )?;
             let format = parse_result_format(args)?;
             let limit = crate::evidence::validate_limit(opt_i64(args, "limit", 100)?)?;
             let offset = crate::evidence::validate_offset(opt_i64(args, "offset", 0)?)?;
-            let (rows, total) =
-                app.store
-                    .transcript_page(req_str(args, "source_id")?, limit, offset)?;
+            let version = parse_version(args)?;
+            let chosen;
+            let source_id = match (opt_str(args, "source_id")?, opt_str(args, "video")?) {
+                (Some(source_id), None) if version.is_none() => source_id,
+                (None, Some(video)) => {
+                    chosen = app
+                        .store
+                        .version_source(video, version.unwrap_or(Version::Best))?;
+                    &chosen
+                }
+                _ => {
+                    return Err(Error::validation(
+                        "Supply source_id, or video with an optional version",
+                    ));
+                }
+            };
+            let (rows, total) = app.store.transcript_page(source_id, limit, offset)?;
             Ok(render_evidence_response(&rows, total, offset, format, Vec::new()))
         }
         "find_evidence" => {
@@ -748,6 +781,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                     "channel",
                     "language",
                     "speakers",
+                    "version",
                     "match",
                     "word_mode",
                     "alternatives",
@@ -795,6 +829,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                 case_sensitive,
                 fuzzy: opt_bool(args, "fuzzy", false)?,
                 speakers: speakers.as_deref(),
+                version: parse_version(args)?,
             };
             let (rows, total) = app.store.search_page(query, &opts, limit, offset)?;
             let warnings = acronym_warnings(query, alts.as_deref(), case_sensitive);

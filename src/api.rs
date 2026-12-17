@@ -16,7 +16,7 @@ use crate::evidence::{validate_limit, validate_offset};
 use crate::http::{from_another_site, protect_response, single_host};
 use crate::ingestion::Investigator;
 use crate::providers::Discovery;
-use crate::search::{MatchMode, SearchOptions, WordMode};
+use crate::search::{MatchMode, SearchOptions, Version, WordMode};
 
 /// Accept only a loopback name. A rebound DNS name arrives with its own `Host`.
 fn check_trusted_host(headers: &HeaderMap) -> bool {
@@ -166,6 +166,8 @@ struct SearchQuery {
     accent_insensitive: bool,
     #[serde(default)]
     case_sensitive: bool,
+    #[serde(default)]
+    version: Option<Version>,
 }
 fn default_search_limit() -> i64 {
     20
@@ -192,6 +194,7 @@ async fn search_handler(
             case_sensitive: q.case_sensitive,
             fuzzy: false,
             speakers: None,
+            version: q.version,
         };
         let rows = app.store.search(&q.query, &opts, limit, offset)?;
         Ok(serde_json::to_value(rows).unwrap())

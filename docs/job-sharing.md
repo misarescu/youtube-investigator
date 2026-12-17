@@ -39,6 +39,8 @@ other subscribers receive a source. Cancellation cannot undo committed evidence.
   recording or model file with a different file of the same size and timestamps
   creates separate work.
   Archive requests match the entire validated catalog fingerprint.
+  [URL audio](ingestion.md#url-audio-opt-in) requests match the video ID and
+  `no_expiry`, so two agents asking for the same video share one download.
 - Use identical settings, stable read-only inputs and the same immutable model on
   every process. Submission checks file metadata for configured model directories.
   The worker computes the
@@ -49,6 +51,10 @@ other subscribers receive a source. Cancellation cannot undo committed evidence.
   and leaves other failed handles alone. Workers still recheck the file or approved
   catalog entry. Changed inputs require fresh submissions. A later submission after
   success runs again and may resolve to the same evidence version.
+- A retry continues a long recording after its last finished
+  [window](ingestion.md#long-recordings) when the audio, model, language request
+  and window settings are unchanged. Otherwise it starts again. Progress, ETA and
+  real-time factor are the same for every subscriber of one attempt.
 
 ## Capacity and ordering
 
