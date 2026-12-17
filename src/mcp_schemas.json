@@ -30,7 +30,8 @@
         "request"
       ],
       "title": "diagnosticsArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -193,7 +194,8 @@
         "request"
       ],
       "title": "monitorArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -279,6 +281,12 @@
               "minimum": 512,
               "title": "Max Bytes",
               "type": "integer"
+            },
+            "include_provenance": {
+              "default": false,
+              "description": "Embed full provenance JSON per citation in markdown exports (default false).",
+              "title": "Include Provenance",
+              "type": "boolean"
             }
           },
           "required": [
@@ -297,7 +305,8 @@
         "request"
       ],
       "title": "export_evidenceArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -321,6 +330,12 @@
               "minItems": 1,
               "title": "Claims",
               "type": "array"
+            },
+            "accent_insensitive": {
+              "default": false,
+              "description": "Ignore diacritics when checking quote, context_before and context_after.",
+              "title": "Accent Insensitive",
+              "type": "boolean"
             }
           },
           "required": [
@@ -437,6 +452,18 @@
               "default": null,
               "description": "Excerpt of following cue.",
               "title": "Context After"
+            },
+            "accent_insensitive": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Accent Insensitive"
             }
           },
           "required": [
@@ -480,7 +507,8 @@
         "request"
       ],
       "title": "audit_citationsArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -531,7 +559,8 @@
         "request"
       ],
       "title": "eventsArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -649,7 +678,8 @@
         "request"
       ],
       "title": "semantic_searchArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -659,7 +689,7 @@
   },
   {
     "name": "analyze",
-    "description": "Analyze citations or a saved set for entities, statements, duplicates and possible conflicts. Heuristics are not verification.",
+    "description": "Analyze citations or a saved set for entities, statements, duplicates and possible conflicts. Compact mode uses source_index:ordinal IDs, dedupes overlapping entity mentions, omits zero-mention claims and publication-only timelines. Heuristics are not verification.",
     "inputSchema": {
       "$defs": {
         "AnalysisRequest": {
@@ -836,7 +866,8 @@
         "request"
       ],
       "title": "analyzeArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -1005,7 +1036,8 @@
         "request"
       ],
       "title": "speaker_turnsArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -1015,7 +1047,7 @@
   },
   {
     "name": "submit_finding",
-    "description": "Append a sourced interpretation or graph edge. Specify model, method and version. Never modifies source evidence.",
+    "description": "Append a sourced interpretation or graph edge and echo cited evidence passages. Specify model, method and version. Never modifies source evidence.",
     "inputSchema": {
       "$defs": {
         "Finding": {
@@ -1216,7 +1248,8 @@
         "request"
       ],
       "title": "submit_findingArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -1226,7 +1259,7 @@
   },
   {
     "name": "review_finding",
-    "description": "Append an independent, attributed review or withdrawal on one axis. Records the reviewer's verdict without verifying that cited passages semantically support the finding; source verification remains unchanged.",
+    "description": "Append an independent, attributed review or author withdrawal (verdict='withdrawn') on one axis. Records the reviewer's verdict without verifying that cited passages semantically support the finding; source verification remains unchanged.",
     "inputSchema": {
       "$defs": {
         "Review": {
@@ -1285,7 +1318,8 @@
         "request"
       ],
       "title": "review_findingArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -1408,7 +1442,8 @@
         "request"
       ],
       "title": "findingsArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -1440,10 +1475,53 @@
             "alternatives": {
               "anyOf": [
                 {
-                  "description": "Other complete queries or phrases, e.g. translations or spelling variants. Multi-word alternatives always match as phrases. Share 30 words and 1024 characters across all queries.",
+                  "description": "Other complete queries or phrases, or {\"term\", \"case_sensitive\", \"accent_insensitive\"} objects. Multi-word alternatives always match as phrases. Share 30 words and 1024 characters across all queries.",
                   "items": {
-                    "maxLength": 1024,
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "maxLength": 1024,
+                        "type": "string"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "term": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "case_sensitive": {
+                            "anyOf": [
+                              {
+                                "type": "boolean"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Case Sensitive"
+                          },
+                          "accent_insensitive": {
+                            "anyOf": [
+                              {
+                                "type": "boolean"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Accent Insensitive"
+                          }
+                        },
+                        "required": [
+                          "term"
+                        ],
+                        "title": "AlternativeTerm",
+                        "type": "object"
+                      }
+                    ]
                   },
                   "maxItems": 29,
                   "type": "array"
@@ -1680,6 +1758,49 @@
               ],
               "default": null,
               "title": "Max Tokens"
+            },
+            "videos": {
+              "anyOf": [
+                {
+                  "items": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Videos"
+            },
+            "source_ids": {
+              "anyOf": [
+                {
+                  "items": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Ids"
+            },
+            "fuzzy": {
+              "default": false,
+              "description": "Match split/joined tokens and bounded edit distance 1–2 / ASR variants (default false).",
+              "title": "Fuzzy",
+              "type": "boolean"
             }
           },
           "title": "ResultRequest",
@@ -1852,7 +1973,8 @@
         "request"
       ],
       "title": "investigateArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -2013,7 +2135,8 @@
         "request"
       ],
       "title": "coordinateArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -2045,10 +2168,53 @@
             "alternatives": {
               "anyOf": [
                 {
-                  "description": "Other complete queries or phrases, e.g. translations or spelling variants. Multi-word alternatives always match as phrases. Share 30 words and 1024 characters across all queries.",
+                  "description": "Other complete queries or phrases, or {\"term\", \"case_sensitive\", \"accent_insensitive\"} objects. Multi-word alternatives always match as phrases. Share 30 words and 1024 characters across all queries.",
                   "items": {
-                    "maxLength": 1024,
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "maxLength": 1024,
+                        "type": "string"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "term": {
+                            "maxLength": 1024,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "case_sensitive": {
+                            "anyOf": [
+                              {
+                                "type": "boolean"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Case Sensitive"
+                          },
+                          "accent_insensitive": {
+                            "anyOf": [
+                              {
+                                "type": "boolean"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "default": null,
+                            "title": "Accent Insensitive"
+                          }
+                        },
+                        "required": [
+                          "term"
+                        ],
+                        "title": "AlternativeTerm",
+                        "type": "object"
+                      }
+                    ]
                   },
                   "maxItems": 29,
                   "type": "array"
@@ -2285,6 +2451,49 @@
               ],
               "default": null,
               "title": "Max Tokens"
+            },
+            "videos": {
+              "anyOf": [
+                {
+                  "items": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Videos"
+            },
+            "source_ids": {
+              "anyOf": [
+                {
+                  "items": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Source Ids"
+            },
+            "fuzzy": {
+              "default": false,
+              "description": "Match split/joined tokens and bounded edit distance 1–2 / ASR variants (default false).",
+              "title": "Fuzzy",
+              "type": "boolean"
             }
           },
           "title": "ResultRequest",
@@ -2300,7 +2509,8 @@
         "request"
       ],
       "title": "research_resultsArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -2327,9 +2537,10 @@
         "daily_budget": {
           "default": 10,
           "maximum": 1000000,
-          "minimum": 1,
+          "minimum": 0,
           "title": "Daily Budget",
-          "type": "integer"
+          "type": "integer",
+          "description": "Per-investigation daily page allowance in Pacific time (0 = save plan only without dispatching)."
         },
         "page_size": {
           "default": 10,
@@ -2595,6 +2806,10 @@
           },
           "title": "Videos",
           "type": "array"
+        },
+        "day_timezone": {
+          "title": "Day Timezone",
+          "type": "string"
         }
       },
       "required": [
@@ -2609,7 +2824,8 @@
         "shared_spent",
         "queries",
         "total_videos",
-        "videos"
+        "videos",
+        "day_timezone"
       ],
       "title": "Investigation",
       "type": "object"
@@ -2630,7 +2846,8 @@
         "investigation_id"
       ],
       "title": "resume_investigationArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -2841,6 +3058,10 @@
           },
           "title": "Videos",
           "type": "array"
+        },
+        "day_timezone": {
+          "title": "Day Timezone",
+          "type": "string"
         }
       },
       "required": [
@@ -2855,7 +3076,8 @@
         "shared_spent",
         "queries",
         "total_videos",
-        "videos"
+        "videos",
+        "day_timezone"
       ],
       "title": "Investigation",
       "type": "object"
@@ -2890,7 +3112,8 @@
         "investigation_id"
       ],
       "title": "investigation_statusArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -3101,6 +3324,10 @@
           },
           "title": "Videos",
           "type": "array"
+        },
+        "day_timezone": {
+          "title": "Day Timezone",
+          "type": "string"
         }
       },
       "required": [
@@ -3115,7 +3342,8 @@
         "shared_spent",
         "queries",
         "total_videos",
-        "videos"
+        "videos",
+        "day_timezone"
       ],
       "title": "Investigation",
       "type": "object"
@@ -3197,7 +3425,8 @@
         "query"
       ],
       "title": "search_videosArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -3342,7 +3571,8 @@
         "channel_id"
       ],
       "title": "get_channel_videosArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -3439,7 +3669,8 @@
         "video"
       ],
       "title": "get_video_metadataArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -3484,7 +3715,8 @@
         "video"
       ],
       "title": "get_commentsArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -3532,7 +3764,8 @@
         "video"
       ],
       "title": "list_caption_tracksArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -3764,7 +3997,8 @@
         "origin"
       ],
       "title": "ingest_videoArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -3848,6 +4082,14 @@
           "default": null,
           "description": "UTC time when this version becomes unavailable",
           "title": "Expires At"
+        },
+        "warnings": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
         }
       },
       "required": [
@@ -4194,7 +4436,8 @@
         "request"
       ],
       "title": "ingest_batchArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "additionalProperties": true,
@@ -4204,7 +4447,7 @@
   },
   {
     "name": "ingest_transcript",
-    "description": "Index authorized segments in seconds with end > start. Repeated starts preserve input order and are counted in duplicate_starts. Supply languages for mixed-language sources, channel/title/published_at directly without 30-day expiry, or enrich=true (with optional no_expiry=true).",
+    "description": "Index authorized segments or raw_text (YouTube panel copy, SRT, VTT, or plain text with duration). Supply exactly one of segments or raw_text. Repeated starts preserve input order and are counted in duplicate_starts. Supply languages for mixed-language sources, channel/title/published_at directly without 30-day expiry, or enrich=true (with optional no_expiry=true).",
     "inputSchema": {
       "$defs": {
         "Chapter": {
@@ -4311,13 +4554,21 @@
           "type": "string"
         },
         "segments": {
-          "items": {
-            "$ref": "#/$defs/Segment"
-          },
-          "maxItems": 100000,
-          "minItems": 1,
-          "title": "Segments",
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Segment"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Segments"
         },
         "origin": {
           "maxLength": 1024,
@@ -4423,15 +4674,43 @@
           ],
           "default": null,
           "title": "Published At"
+        },
+        "raw_text": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Raw transcript text (YouTube panel copy, SRT, VTT, or plain text with duration).",
+          "title": "Raw Text"
+        },
+        "duration": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Video duration in seconds (required for plain text; optional final cue bound for panel copies).",
+          "title": "Duration"
         }
       },
       "required": [
         "video",
-        "segments",
         "origin"
       ],
       "title": "ingest_transcriptArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -4515,6 +4794,14 @@
           "default": null,
           "description": "UTC time when this version becomes unavailable",
           "title": "Expires At"
+        },
+        "warnings": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
         }
       },
       "required": [
@@ -4574,7 +4861,8 @@
         }
       },
       "title": "list_languagesArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -4709,7 +4997,7 @@
         },
         "view": {
           "default": "full",
-          "description": "'full' (default) returns provenance, chapters and deadlines. 'summary' returns only source_id, video_id, title, channel, language, languages and segments.",
+          "description": "'full' (default) returns provenance, chapters and deadlines. 'summary' returns source_id, video_id, title, channel, language, languages, segments, added_at and last_end.",
           "enum": [
             "full",
             "summary"
@@ -4719,7 +5007,8 @@
         }
       },
       "title": "list_sourcesArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -4996,7 +5285,7 @@
           "type": "object"
         },
         "SourceSummary": {
-          "description": "The slim list_sources view: identity, display labels, language tags and size only.",
+          "description": "The slim list_sources view: identity, display labels, language tags, segment count, added_at and last_end.",
           "properties": {
             "source_id": {
               "pattern": "^[0-9a-f]{64}$",
@@ -5061,6 +5350,21 @@
             "segments": {
               "title": "Segments",
               "type": "integer"
+            },
+            "added_at": {
+              "title": "Added At",
+              "type": "string"
+            },
+            "last_end": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last End"
             }
           },
           "required": [
@@ -5070,7 +5374,9 @@
             "channel",
             "language",
             "languages",
-            "segments"
+            "segments",
+            "added_at",
+            "last_end"
           ],
           "title": "SourceSummary",
           "type": "object"
@@ -5093,10 +5399,27 @@
             }
           ],
           "title": "Result"
+        },
+        "total": {
+          "title": "Total",
+          "type": "integer"
+        },
+        "next_offset": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Next Offset"
         }
       },
       "required": [
-        "result"
+        "result",
+        "total"
       ],
       "title": "list_sourcesOutput",
       "type": "object"
@@ -5117,7 +5440,8 @@
         "source_id"
       ],
       "title": "get_sourceArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -5420,7 +5744,8 @@
         "languages"
       ],
       "title": "set_source_languagesArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -5712,7 +6037,8 @@
         "source_id"
       ],
       "title": "refresh_sourceArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -5796,6 +6122,14 @@
           "default": null,
           "description": "UTC time when this version becomes unavailable",
           "title": "Expires At"
+        },
+        "warnings": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
         }
       },
       "required": [
@@ -5827,7 +6161,8 @@
         "source_id"
       ],
       "title": "delete_sourceArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -5871,7 +6206,8 @@
         }
       },
       "title": "expire_sourcesArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -5947,7 +6283,8 @@
         "origin"
       ],
       "title": "submit_jobArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -6105,7 +6442,8 @@
         "video"
       ],
       "title": "acquire_audioArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -6237,7 +6575,8 @@
         "job_id"
       ],
       "title": "job_statusArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -6394,7 +6733,8 @@
         }
       },
       "title": "list_jobsArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {
@@ -6544,7 +6884,8 @@
         "job_id"
       ],
       "title": "cancel_jobArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -6676,7 +7017,8 @@
         "job_id"
       ],
       "title": "retry_jobArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "properties": {
@@ -6816,326 +7158,35 @@
           "minimum": 0,
           "title": "Offset",
           "type": "integer"
+        },
+        "format": {
+          "default": "compact",
+          "description": "Result format: 'compact' (default), 'standard', or 'full'.",
+          "enum": [
+            "compact",
+            "standard",
+            "full"
+          ],
+          "title": "Format",
+          "type": "string"
         }
       },
       "required": [
         "source_id"
       ],
       "title": "get_transcriptArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
-      "$defs": {
-        "Acquisition": {
-          "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification.",
-          "properties": {
-            "method": {
-              "const": "owner_archive",
-              "default": "owner_archive",
-              "title": "Method",
-              "type": "string"
-            },
-            "sha256": {
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Sha256",
-              "type": "string"
-            },
-            "alignment": {
-              "const": "owner_attested_zero_offset",
-              "default": "owner_attested_zero_offset",
-              "title": "Alignment",
-              "type": "string"
-            },
-            "video_duration_ms": {
-              "exclusiveMinimum": 0,
-              "title": "Video Duration Ms",
-              "type": "integer"
-            },
-            "decoded_samples_16khz": {
-              "exclusiveMinimum": 0,
-              "title": "Decoded Samples 16Khz",
-              "type": "integer"
-            }
-          },
-          "required": [
-            "sha256",
-            "video_duration_ms",
-            "decoded_samples_16khz"
-          ],
-          "title": "Acquisition",
-          "type": "object"
-        },
-        "Evidence": {
-          "additionalProperties": false,
-          "properties": {
-            "origin": {
-              "maxLength": 1024,
-              "minLength": 1,
-              "pattern": "\\S",
-              "title": "Origin",
-              "type": "string"
-            },
-            "channel": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Channel"
-            },
-            "title": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Title"
-            },
-            "published_at": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Published At"
-            },
-            "language": {
-              "anyOf": [
-                {
-                  "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Language"
-            },
-            "languages": {
-              "anyOf": [
-                {
-                  "items": {
-                    "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
-                    "type": "string"
-                  },
-                  "maxItems": 16,
-                  "minItems": 1,
-                  "type": "array"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Languages"
-            },
-            "extraction_method": {
-              "default": "import",
-              "title": "Extraction Method",
-              "type": "string"
-            },
-            "track_id": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Track Id"
-            },
-            "model": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Model"
-            },
-            "model_revision": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Model Revision"
-            },
-            "acquisition": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Acquisition"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
-            "start": {
-              "maximum": 1000000000.0,
-              "minimum": 0,
-              "title": "Start",
-              "type": "number"
-            },
-            "end": {
-              "description": "Seconds, strictly greater than start",
-              "maximum": 1000000000.0,
-              "title": "End",
-              "type": "number"
-            },
-            "text": {
-              "maxLength": 20000,
-              "minLength": 1,
-              "title": "Text",
-              "type": "string"
-            },
-            "speaker": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Speaker"
-            },
-            "confidence": {
-              "anyOf": [
-                {
-                  "maximum": 1,
-                  "minimum": 0,
-                  "type": "number"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Confidence"
-            },
-            "evidence_id": {
-              "title": "Evidence Id",
-              "type": "string"
-            },
-            "source_id": {
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Source Id",
-              "type": "string"
-            },
-            "video": {
-              "title": "Video",
-              "type": "string"
-            },
-            "video_id": {
-              "title": "Video Id",
-              "type": "string"
-            },
-            "source_url": {
-              "title": "Source Url",
-              "type": "string"
-            },
-            "timestamp_url": {
-              "title": "Timestamp Url",
-              "type": "string"
-            },
-            "added": {
-              "title": "Added",
-              "type": "string"
-            },
-            "extracted_at": {
-              "title": "Extracted At",
-              "type": "string"
-            },
-            "verification_status": {
-              "const": "unverified",
-              "default": "unverified",
-              "title": "Verification Status",
-              "type": "string"
-            },
-            "related_entities": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Related Entities",
-              "type": "array"
-            },
-            "related_claims": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Related Claims",
-              "type": "array"
-            }
-          },
-          "required": [
-            "origin",
-            "start",
-            "end",
-            "text",
-            "evidence_id",
-            "source_id",
-            "video",
-            "video_id",
-            "source_url",
-            "timestamp_url",
-            "added",
-            "extracted_at"
-          ],
-          "title": "Evidence",
-          "type": "object"
-        }
-      },
-      "properties": {
-        "result": {
-          "items": {
-            "$ref": "#/$defs/Evidence"
-          },
-          "title": "Result",
-          "type": "array"
-        }
-      },
-      "required": [
-        "result"
-      ],
-      "title": "get_transcriptOutput",
+      "additionalProperties": true,
+      "title": "get_transcriptDictOutput",
       "type": "object"
     }
   },
   {
     "name": "find_evidence",
-    "description": "Search original segments. Multi-word alternatives always match as phrases; with match='phrase' or with match='any' plus alternatives, the primary query also matches as a phrase. Do not write boolean OR in query. Set case_sensitive=true for short acronyms like AI or IA. For Romanian auto-captions or mixed diacritics, accent_insensitive=true with word_mode='romanian' is recommended. Unknown or expired source IDs fail.",
+    "description": "Search original segments. Defaults to format='compact'. Supports videos[] and source_ids[] filters, per-term case_sensitive alternatives, and optional fuzzy ASR-variant matching. Multi-word alternatives always match as phrases; with match='phrase' or with match='any' plus alternatives, the primary query also matches as a phrase. Do not write boolean OR in query. Set case_sensitive=true for short acronyms like AI or IA. For Romanian auto-captions or mixed diacritics, accent_insensitive=true with word_mode='romanian' is recommended. Unknown or expired source IDs fail.",
     "inputSchema": {
       "properties": {
         "query": {
@@ -7236,10 +7287,53 @@
         "alternatives": {
           "anyOf": [
             {
-              "description": "Other complete queries or phrases, e.g. translations or spelling variants. Multi-word alternatives always match as phrases. Share 30 words and 1024 characters across all queries.",
+              "description": "Other complete queries or phrases, or {\"term\", \"case_sensitive\", \"accent_insensitive\"} objects. Multi-word alternatives always match as phrases. Share 30 words and 1024 characters across all queries.",
               "items": {
-                "maxLength": 1024,
-                "type": "string"
+                "anyOf": [
+                  {
+                    "maxLength": 1024,
+                    "type": "string"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "term": {
+                        "maxLength": 1024,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "case_sensitive": {
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "title": "Case Sensitive"
+                      },
+                      "accent_insensitive": {
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "title": "Accent Insensitive"
+                      }
+                    },
+                    "required": [
+                      "term"
+                    ],
+                    "title": "AlternativeTerm",
+                    "type": "object"
+                  }
+                ]
               },
               "maxItems": 29,
               "type": "array"
@@ -7262,320 +7356,72 @@
           "description": "Match exact letter case (default false). Recommended true for short all-caps acronyms like AI or IA to avoid matching lowercase words (e.g. French j'ai, Romanian ai).",
           "title": "Case Sensitive",
           "type": "boolean"
+        },
+        "videos": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 100,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Videos"
+        },
+        "source_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "maxItems": 100,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Ids"
+        },
+        "fuzzy": {
+          "default": false,
+          "description": "Match split/joined tokens and bounded edit distance 1–2 / ASR variants (default false).",
+          "title": "Fuzzy",
+          "type": "boolean"
+        },
+        "format": {
+          "default": "compact",
+          "description": "Result format: 'compact' (default), 'standard', or 'full'.",
+          "enum": [
+            "compact",
+            "standard",
+            "full"
+          ],
+          "title": "Format",
+          "type": "string"
         }
       },
       "required": [
         "query"
       ],
       "title": "find_evidenceArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
-      "$defs": {
-        "Acquisition": {
-          "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification.",
-          "properties": {
-            "method": {
-              "const": "owner_archive",
-              "default": "owner_archive",
-              "title": "Method",
-              "type": "string"
-            },
-            "sha256": {
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Sha256",
-              "type": "string"
-            },
-            "alignment": {
-              "const": "owner_attested_zero_offset",
-              "default": "owner_attested_zero_offset",
-              "title": "Alignment",
-              "type": "string"
-            },
-            "video_duration_ms": {
-              "exclusiveMinimum": 0,
-              "title": "Video Duration Ms",
-              "type": "integer"
-            },
-            "decoded_samples_16khz": {
-              "exclusiveMinimum": 0,
-              "title": "Decoded Samples 16Khz",
-              "type": "integer"
-            }
-          },
-          "required": [
-            "sha256",
-            "video_duration_ms",
-            "decoded_samples_16khz"
-          ],
-          "title": "Acquisition",
-          "type": "object"
-        },
-        "Evidence": {
-          "additionalProperties": false,
-          "properties": {
-            "origin": {
-              "maxLength": 1024,
-              "minLength": 1,
-              "pattern": "\\S",
-              "title": "Origin",
-              "type": "string"
-            },
-            "channel": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Channel"
-            },
-            "title": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Title"
-            },
-            "published_at": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Published At"
-            },
-            "language": {
-              "anyOf": [
-                {
-                  "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Language"
-            },
-            "languages": {
-              "anyOf": [
-                {
-                  "items": {
-                    "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
-                    "type": "string"
-                  },
-                  "maxItems": 16,
-                  "minItems": 1,
-                  "type": "array"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Languages"
-            },
-            "extraction_method": {
-              "default": "import",
-              "title": "Extraction Method",
-              "type": "string"
-            },
-            "track_id": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Track Id"
-            },
-            "model": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Model"
-            },
-            "model_revision": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Model Revision"
-            },
-            "acquisition": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Acquisition"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
-            "start": {
-              "maximum": 1000000000.0,
-              "minimum": 0,
-              "title": "Start",
-              "type": "number"
-            },
-            "end": {
-              "description": "Seconds, strictly greater than start",
-              "maximum": 1000000000.0,
-              "title": "End",
-              "type": "number"
-            },
-            "text": {
-              "maxLength": 20000,
-              "minLength": 1,
-              "title": "Text",
-              "type": "string"
-            },
-            "speaker": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Speaker"
-            },
-            "confidence": {
-              "anyOf": [
-                {
-                  "maximum": 1,
-                  "minimum": 0,
-                  "type": "number"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Confidence"
-            },
-            "evidence_id": {
-              "title": "Evidence Id",
-              "type": "string"
-            },
-            "source_id": {
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Source Id",
-              "type": "string"
-            },
-            "video": {
-              "title": "Video",
-              "type": "string"
-            },
-            "video_id": {
-              "title": "Video Id",
-              "type": "string"
-            },
-            "source_url": {
-              "title": "Source Url",
-              "type": "string"
-            },
-            "timestamp_url": {
-              "title": "Timestamp Url",
-              "type": "string"
-            },
-            "added": {
-              "title": "Added",
-              "type": "string"
-            },
-            "extracted_at": {
-              "title": "Extracted At",
-              "type": "string"
-            },
-            "verification_status": {
-              "const": "unverified",
-              "default": "unverified",
-              "title": "Verification Status",
-              "type": "string"
-            },
-            "related_entities": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Related Entities",
-              "type": "array"
-            },
-            "related_claims": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Related Claims",
-              "type": "array"
-            }
-          },
-          "required": [
-            "origin",
-            "start",
-            "end",
-            "text",
-            "evidence_id",
-            "source_id",
-            "video",
-            "video_id",
-            "source_url",
-            "timestamp_url",
-            "added",
-            "extracted_at"
-          ],
-          "title": "Evidence",
-          "type": "object"
-        }
-      },
-      "properties": {
-        "result": {
-          "items": {
-            "$ref": "#/$defs/Evidence"
-          },
-          "title": "Result",
-          "type": "array"
-        }
-      },
-      "required": [
-        "result"
-      ],
-      "title": "find_evidenceOutput",
+      "additionalProperties": true,
+      "title": "find_evidenceDictOutput",
       "type": "object"
     }
   },
@@ -7610,6 +7456,17 @@
           "minimum": 0,
           "title": "Offset",
           "type": "integer"
+        },
+        "format": {
+          "default": "compact",
+          "description": "Result format: 'compact' (default), 'standard', or 'full'.",
+          "enum": [
+            "compact",
+            "standard",
+            "full"
+          ],
+          "title": "Format",
+          "type": "string"
         }
       },
       "required": [
@@ -7618,314 +7475,12 @@
         "end"
       ],
       "title": "get_contextArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
-      "$defs": {
-        "Acquisition": {
-          "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification.",
-          "properties": {
-            "method": {
-              "const": "owner_archive",
-              "default": "owner_archive",
-              "title": "Method",
-              "type": "string"
-            },
-            "sha256": {
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Sha256",
-              "type": "string"
-            },
-            "alignment": {
-              "const": "owner_attested_zero_offset",
-              "default": "owner_attested_zero_offset",
-              "title": "Alignment",
-              "type": "string"
-            },
-            "video_duration_ms": {
-              "exclusiveMinimum": 0,
-              "title": "Video Duration Ms",
-              "type": "integer"
-            },
-            "decoded_samples_16khz": {
-              "exclusiveMinimum": 0,
-              "title": "Decoded Samples 16Khz",
-              "type": "integer"
-            }
-          },
-          "required": [
-            "sha256",
-            "video_duration_ms",
-            "decoded_samples_16khz"
-          ],
-          "title": "Acquisition",
-          "type": "object"
-        },
-        "Evidence": {
-          "additionalProperties": false,
-          "properties": {
-            "origin": {
-              "maxLength": 1024,
-              "minLength": 1,
-              "pattern": "\\S",
-              "title": "Origin",
-              "type": "string"
-            },
-            "channel": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Channel"
-            },
-            "title": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Title"
-            },
-            "published_at": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Published At"
-            },
-            "language": {
-              "anyOf": [
-                {
-                  "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Language"
-            },
-            "languages": {
-              "anyOf": [
-                {
-                  "items": {
-                    "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
-                    "type": "string"
-                  },
-                  "maxItems": 16,
-                  "minItems": 1,
-                  "type": "array"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Languages"
-            },
-            "extraction_method": {
-              "default": "import",
-              "title": "Extraction Method",
-              "type": "string"
-            },
-            "track_id": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Track Id"
-            },
-            "model": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Model"
-            },
-            "model_revision": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Model Revision"
-            },
-            "acquisition": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Acquisition"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
-            "start": {
-              "maximum": 1000000000.0,
-              "minimum": 0,
-              "title": "Start",
-              "type": "number"
-            },
-            "end": {
-              "description": "Seconds, strictly greater than start",
-              "maximum": 1000000000.0,
-              "title": "End",
-              "type": "number"
-            },
-            "text": {
-              "maxLength": 20000,
-              "minLength": 1,
-              "title": "Text",
-              "type": "string"
-            },
-            "speaker": {
-              "anyOf": [
-                {
-                  "maxLength": 256,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Speaker"
-            },
-            "confidence": {
-              "anyOf": [
-                {
-                  "maximum": 1,
-                  "minimum": 0,
-                  "type": "number"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Confidence"
-            },
-            "evidence_id": {
-              "title": "Evidence Id",
-              "type": "string"
-            },
-            "source_id": {
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Source Id",
-              "type": "string"
-            },
-            "video": {
-              "title": "Video",
-              "type": "string"
-            },
-            "video_id": {
-              "title": "Video Id",
-              "type": "string"
-            },
-            "source_url": {
-              "title": "Source Url",
-              "type": "string"
-            },
-            "timestamp_url": {
-              "title": "Timestamp Url",
-              "type": "string"
-            },
-            "added": {
-              "title": "Added",
-              "type": "string"
-            },
-            "extracted_at": {
-              "title": "Extracted At",
-              "type": "string"
-            },
-            "verification_status": {
-              "const": "unverified",
-              "default": "unverified",
-              "title": "Verification Status",
-              "type": "string"
-            },
-            "related_entities": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Related Entities",
-              "type": "array"
-            },
-            "related_claims": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Related Claims",
-              "type": "array"
-            }
-          },
-          "required": [
-            "origin",
-            "start",
-            "end",
-            "text",
-            "evidence_id",
-            "source_id",
-            "video",
-            "video_id",
-            "source_url",
-            "timestamp_url",
-            "added",
-            "extracted_at"
-          ],
-          "title": "Evidence",
-          "type": "object"
-        }
-      },
-      "properties": {
-        "result": {
-          "items": {
-            "$ref": "#/$defs/Evidence"
-          },
-          "title": "Result",
-          "type": "array"
-        }
-      },
-      "required": [
-        "result"
-      ],
-      "title": "get_contextOutput",
+      "additionalProperties": true,
+      "title": "get_contextDictOutput",
       "type": "object"
     }
   },
@@ -7943,7 +7498,8 @@
         "evidence_id"
       ],
       "title": "get_evidenceArguments",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "outputSchema": {
       "$defs": {

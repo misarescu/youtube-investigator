@@ -435,6 +435,8 @@ pub struct Receipt {
     pub published_at: Option<String>,
     pub refresh_after: Option<String>,
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

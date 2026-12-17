@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
@@ -7,7 +7,59 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::error::{Error, Result};
-use crate::evidence::{validate_language, video_id};
+use crate::evidence::{validate_language, validate_source_id, video_id};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlternativeTerm {
+    pub term: String,
+    #[serde(default)]
+    pub case_sensitive: Option<bool>,
+    #[serde(default)]
+    pub accent_insensitive: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SearchAlternative {
+    Text(String),
+    Detailed(AlternativeTerm),
+}
+
+impl SearchAlternative {
+    pub fn term(&self) -> &str {
+        match self {
+            Self::Text(s) => s.as_str(),
+            Self::Detailed(d) => d.term.as_str(),
+        }
+    }
+
+    pub fn case_sensitive(&self, default: bool) -> bool {
+        match self {
+            Self::Text(_) => default,
+            Self::Detailed(d) => d.case_sensitive.unwrap_or(default),
+        }
+    }
+
+    pub fn accent_insensitive(&self, default: bool) -> bool {
+        match self {
+            Self::Text(_) => default,
+            Self::Detailed(d) => d.accent_insensitive.unwrap_or(default),
+        }
+    }
+}
+
+impl From<&str> for SearchAlternative {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_string())
+    }
+}
+
+impl From<String> for SearchAlternative {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -241,7 +293,14 @@ pub fn romanian_forms(word: &str, accent_insensitive: bool) -> Vec<String> {
     forms
 }
 
-fn check_boolean_or(raw_queries: &[String]) -> Result<()> {
+#[derive(Debug, Clone)]
+struct TermGroup {
+    words: Vec<String>,
+    case_sensitive: bool,
+    accent_insensitive: bool,
+}
+
+fn check_boolean_or(raw_queries: &[&str]) -> Result<()> {
     for item in raw_queries {
         let toks = words(item);
         if toks.len() > 1 && toks.iter().any(|t| t == "OR") {
@@ -256,50 +315,65 @@ fn check_boolean_or(raw_queries: &[String]) -> Result<()> {
 
 fn parse_groups(
     query: &str,
-    alternatives: Option<&[String]>,
+    alternatives: Option<&[SearchAlternative]>,
     _match_mode: MatchMode,
-) -> Result<Vec<Vec<String>>> {
+    accent_insensitive: bool,
+    case_sensitive: bool,
+) -> Result<Vec<TermGroup>> {
     if query.trim().is_empty() {
         return Err(Error::validation(
             "Search query cannot be empty. Provide at least one word to search.",
         ));
     }
-    let mut queries = vec![query.to_string()];
+    let mut raw_terms = vec![(query, case_sensitive, accent_insensitive)];
     if let Some(alts) = alternatives {
         if alts.len() > 29 {
             return Err(Error::validation("At most 29 search alternatives allowed"));
         }
         for item in alts {
-            if item.chars().count() > 1024 {
+            let term = item.term();
+            if term.chars().count() > 1024 {
                 return Err(Error::validation("Search alternative exceeds 1024 characters"));
             }
-            if item.trim().is_empty() {
+            if term.trim().is_empty() {
                 return Err(Error::validation(
                     "Each search alternative must contain at least one word.",
                 ));
             }
-            queries.push(item.clone());
+            raw_terms.push((
+                term,
+                item.case_sensitive(case_sensitive),
+                item.accent_insensitive(accent_insensitive),
+            ));
         }
     }
-    let total_chars: usize = queries.iter().map(|q| q.chars().count()).sum();
+    let total_chars: usize = raw_terms.iter().map(|(q, _, _)| q.chars().count()).sum();
     if total_chars > 1024 {
         return Err(Error::validation(
             "Search queries exceed 1024 characters in total",
         ));
     }
-    check_boolean_or(&queries)?;
-    let groups: Vec<Vec<String>> = queries.iter().map(|q| query_words(q)).collect();
-    if groups[0].is_empty() {
+    let just_terms: Vec<&str> = raw_terms.iter().map(|(q, _, _)| *q).collect();
+    check_boolean_or(&just_terms)?;
+    let groups: Vec<TermGroup> = raw_terms
+        .into_iter()
+        .map(|(q, cs, ai)| TermGroup {
+            words: query_words(q),
+            case_sensitive: cs,
+            accent_insensitive: ai,
+        })
+        .collect();
+    if groups[0].words.is_empty() {
         return Err(Error::validation(
             "Search query must contain at least one letter or digit.",
         ));
     }
-    if groups.iter().any(|g| g.is_empty()) {
+    if groups.iter().any(|g| g.words.is_empty()) {
         return Err(Error::validation(
             "Each search alternative must contain at least one word.",
         ));
     }
-    let total_words: usize = groups.iter().map(Vec::len).sum();
+    let total_words: usize = groups.iter().map(|g| g.words.len()).sum();
     if total_words > 30 {
         return Err(Error::validation("Search requires 1–30 words in total"));
     }
@@ -308,17 +382,15 @@ fn parse_groups(
 
 pub fn acronym_warnings(
     query: &str,
-    alternatives: Option<&[String]>,
+    alternatives: Option<&[SearchAlternative]>,
     case_sensitive: bool,
 ) -> Vec<String> {
-    if case_sensitive {
-        return Vec::new();
-    }
     let mut seen = HashSet::new();
     let mut acronyms = Vec::new();
-    let iter = std::iter::once(query)
-        .chain(alternatives.into_iter().flat_map(|a| a.iter().map(String::as_str)));
-    for text in iter {
+    let mut check = |text: &str, cs: bool| {
+        if cs {
+            return;
+        }
         for token in query_words(text) {
             let n = token.chars().count();
             if (2..=3).contains(&n)
@@ -328,6 +400,12 @@ pub fn acronym_warnings(
             {
                 acronyms.push(token);
             }
+        }
+    };
+    check(query, case_sensitive);
+    if let Some(alts) = alternatives {
+        for alt in alts {
+            check(alt.term(), alt.case_sensitive(case_sensitive));
         }
     }
     if acronyms.is_empty() {
@@ -413,11 +491,9 @@ fn phrase_expr(toks: &[String], suffix: &str) -> String {
 }
 
 fn build_fts(
-    groups: &[Vec<String>],
+    groups: &[TermGroup],
     match_mode: MatchMode,
     mode: WordMode,
-    accent_insensitive: bool,
-    case_sensitive: bool,
 ) -> Result<(String, Option<Matcher>)> {
     let primary_phrase =
         match_mode == MatchMode::Phrase || (match_mode == MatchMode::Any && groups.len() > 1);
@@ -432,8 +508,9 @@ fn build_fts(
             let variants: Vec<Vec<Vec<String>>> = groups
                 .iter()
                 .map(|g| {
-                    g.iter()
-                        .map(|w| romanian_forms(w, accent_insensitive))
+                    g.words
+                        .iter()
+                        .map(|w| romanian_forms(w, g.accent_insensitive))
                         .collect()
                 })
                 .collect();
@@ -459,62 +536,90 @@ fn build_fts(
             }
 
             // Fast-path: SQLite FTS5 unicode61 already folds Romanian diacritics, cedillas, and case.
-            // Only bypass UDF when no phrase adjacency or exact-accent/case check is needed.
+            // Bypass UDF only when all groups are accent-insensitive and case-insensitive without phrases.
             let needs_phrase =
-                (primary_phrase && groups[0].len() > 1) || groups[1..].iter().any(|a| a.len() > 1);
-            let matcher: Option<Matcher> = if accent_insensitive && !case_sensitive && !needs_phrase
-            {
+                (primary_phrase && groups[0].words.len() > 1) || groups[1..].iter().any(|a| a.words.len() > 1);
+            let all_fast = groups.iter().all(|g| g.accent_insensitive && !g.case_sensitive);
+            let matcher: Option<Matcher> = if all_fast && !needs_phrase {
                 None
             } else {
-                let check_sets: Vec<Vec<HashSet<String>>> = if case_sensitive {
-                    groups
-                        .iter()
-                        .zip(variants.iter())
-                        .map(|(raw_g, var_g)| {
-                            raw_g
+                struct RoGroup {
+                    cs: bool,
+                    ai: bool,
+                    sets: Vec<HashSet<String>>,
+                }
+                let check_groups: Vec<RoGroup> = groups
+                    .iter()
+                    .zip(variants.into_iter())
+                    .map(|(g, var_g)| {
+                        let sets = if g.case_sensitive {
+                            g.words
                                 .iter()
                                 .zip(var_g.iter())
                                 .map(|(raw, forms)| {
                                     forms.iter().map(|f| apply_case_pattern(raw, f)).collect()
                                 })
                                 .collect()
-                        })
-                        .collect()
-                } else {
-                    variants
-                        .into_iter()
-                        .map(|g| g.into_iter().map(|f| f.into_iter().collect()).collect())
-                        .collect()
-                };
-                let all_match = match_mode == MatchMode::All;
-                Some(Arc::new(move |text: &str| {
-                    let norm = if case_sensitive {
-                        if accent_insensitive {
-                            strip_accents(text, true)
-                        } else if text.is_ascii() {
-                            text.to_string()
                         } else {
-                            let nfc: String = text.nfc().collect();
-                            translate_cedillas_case(&nfc)
+                            var_g.into_iter().map(|f| f.into_iter().collect()).collect()
+                        };
+                        RoGroup {
+                            cs: g.case_sensitive,
+                            ai: g.accent_insensitive,
+                            sets,
                         }
-                    } else if accent_insensitive {
-                        strip_accents(text, false)
-                    } else {
-                        romanian_text(text)
+                    })
+                    .collect();
+                let all_match = match_mode == MatchMode::All;
+                fn ro_toks_for<'a>(
+                    cache: &'a mut HashMap<(bool, bool), Vec<String>>,
+                    text: &str,
+                    cs: bool,
+                    ai: bool,
+                ) -> &'a [String] {
+                    cache.entry((cs, ai)).or_insert_with(|| {
+                        let norm = if cs {
+                            if ai {
+                                strip_accents(text, true)
+                            } else if text.is_ascii() {
+                                text.to_string()
+                            } else {
+                                let nfc: String = text.nfc().collect();
+                                translate_cedillas_case(&nfc)
+                            }
+                        } else if ai {
+                            strip_accents(text, false)
+                        } else {
+                            romanian_text(text)
+                        };
+                        words(&norm)
+                    })
+                }
+                Some(Arc::new(move |text: &str| {
+                    let mut cache: HashMap<(bool, bool), Vec<String>> = HashMap::new();
+                    let g0 = &check_groups[0];
+                    let g0_cs = g0.cs;
+                    let g0_ai = g0.ai;
+                    let hit0 = {
+                        let toks0 = ro_toks_for(&mut cache, text, g0_cs, g0_ai);
+                        if primary_phrase {
+                            has_phrase(toks0, &g0.sets)
+                        } else if all_match {
+                            g0.sets.iter().all(|s| toks0.iter().any(|w| s.contains(w)))
+                        } else {
+                            g0.sets.iter().any(|s| toks0.iter().any(|w| s.contains(w)))
+                        }
                     };
-                    let toks = words(&norm);
-                    if primary_phrase {
-                        if has_phrase(&toks, &check_sets[0]) {
-                            return true;
-                        }
-                    } else if all_match {
-                        if check_sets[0].iter().all(|s| toks.iter().any(|w| s.contains(w))) {
-                            return true;
-                        }
-                    } else if check_sets[0].iter().any(|s| toks.iter().any(|w| s.contains(w))) {
+                    if hit0 {
                         return true;
                     }
-                    check_sets[1..].iter().any(|alt| has_phrase(&toks, alt))
+                    for g in &check_groups[1..] {
+                        let toks = ro_toks_for(&mut cache, text, g.cs, g.ai);
+                        if has_phrase(toks, &g.sets) {
+                            return true;
+                        }
+                    }
+                    false
                 }))
             };
             (exprs, matcher)
@@ -522,9 +627,10 @@ fn build_fts(
         WordMode::Exact | WordMode::Prefix => {
             let suffix = if mode == WordMode::Prefix { "*" } else { "" };
             let primary = if primary_phrase {
-                phrase_expr(&groups[0], suffix)
+                phrase_expr(&groups[0].words, suffix)
             } else {
                 groups[0]
+                    .words
                     .iter()
                     .map(|w| format!("\"{w}\"{suffix}"))
                     .collect::<Vec<_>>()
@@ -533,77 +639,108 @@ fn build_fts(
             let mut exprs = Vec::with_capacity(groups.len());
             exprs.push(primary);
             for alt in &groups[1..] {
-                exprs.push(phrase_expr(alt, suffix));
+                exprs.push(phrase_expr(&alt.words, suffix));
             }
-            let matcher: Option<Matcher> = if case_sensitive {
-                let norm_case = move |text: &str| -> String {
-                    if accent_insensitive {
-                        strip_accents(text, true)
-                    } else if text.is_ascii() {
-                        text.to_string()
-                    } else {
-                        text.nfc().collect()
+            let any_case_sensitive = groups.iter().any(|g| g.case_sensitive);
+            let matcher: Option<Matcher> = if any_case_sensitive {
+                #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+                enum NormKind {
+                    Folded,
+                    CsAccentFolded,
+                    CsExact,
+                }
+                fn norm_text_exact(kind: NormKind, text: &str) -> String {
+                    match kind {
+                        NormKind::Folded => strip_accents(text, false),
+                        NormKind::CsAccentFolded => strip_accents(text, true),
+                        NormKind::CsExact => {
+                            if text.is_ascii() {
+                                text.to_string()
+                            } else {
+                                text.nfc().collect()
+                            }
+                        }
                     }
-                };
-                let norm_groups: Vec<Vec<String>> = groups
-                    .iter()
-                    .map(|g| g.iter().map(|w| norm_case(w)).collect())
-                    .collect();
-                let phrase_sets: Vec<Vec<HashSet<String>>> = norm_groups
+                }
+                fn exact_toks_for<'a>(
+                    cache: &'a mut [Option<Vec<String>>; 3],
+                    text: &str,
+                    kind: NormKind,
+                ) -> &'a [String] {
+                    let slot = match kind {
+                        NormKind::Folded => 0,
+                        NormKind::CsAccentFolded => 1,
+                        NormKind::CsExact => 2,
+                    };
+                    cache[slot].get_or_insert_with(|| words(&norm_text_exact(kind, text)))
+                }
+                struct CompiledGroup {
+                    kind: NormKind,
+                    terms: Vec<String>,
+                    sets: Vec<HashSet<String>>,
+                }
+                let compiled: Vec<CompiledGroup> = groups
                     .iter()
                     .map(|g| {
-                        g.iter()
+                        let kind = if !g.case_sensitive {
+                            NormKind::Folded
+                        } else if g.accent_insensitive {
+                            NormKind::CsAccentFolded
+                        } else {
+                            NormKind::CsExact
+                        };
+                        let terms: Vec<String> =
+                            g.words.iter().map(|w| norm_text_exact(kind, w)).collect();
+                        let sets: Vec<HashSet<String>> = terms
+                            .iter()
                             .map(|w| {
                                 let mut s = HashSet::with_capacity(1);
                                 s.insert(w.clone());
                                 s
                             })
-                            .collect()
+                            .collect();
+                        CompiledGroup { kind, terms, sets }
                     })
                     .collect();
                 let is_prefix = mode == WordMode::Prefix;
                 let all_match = match_mode == MatchMode::All;
                 Some(Arc::new(move |text: &str| {
-                    let norm = norm_case(text);
-                    let toks = words(&norm);
-                    if primary_phrase {
-                        let ok = if is_prefix {
-                            has_prefix_phrase(&toks, &norm_groups[0])
+                    let mut cache: [Option<Vec<String>>; 3] = [None, None, None];
+                    let g0 = &compiled[0];
+                    let hit0 = {
+                        let toks0 = exact_toks_for(&mut cache, text, g0.kind);
+                        if primary_phrase {
+                            if is_prefix {
+                                has_prefix_phrase(toks0, &g0.terms)
+                            } else {
+                                has_phrase(toks0, &g0.sets)
+                            }
+                        } else if is_prefix {
+                            if all_match {
+                                g0.terms
+                                    .iter()
+                                    .all(|t| toks0.iter().any(|w| w.starts_with(t.as_str())))
+                            } else {
+                                g0.terms
+                                    .iter()
+                                    .any(|t| toks0.iter().any(|w| w.starts_with(t.as_str())))
+                            }
+                        } else if all_match {
+                            g0.terms.iter().all(|t| toks0.iter().any(|w| w == t))
                         } else {
-                            has_phrase(&toks, &phrase_sets[0])
-                        };
-                        if ok {
-                            return true;
+                            g0.terms.iter().any(|t| toks0.iter().any(|w| w == t))
                         }
-                    } else if is_prefix {
-                        let ok = if all_match {
-                            norm_groups[0]
-                                .iter()
-                                .all(|t| toks.iter().any(|w| w.starts_with(t.as_str())))
-                        } else {
-                            norm_groups[0]
-                                .iter()
-                                .any(|t| toks.iter().any(|w| w.starts_with(t.as_str())))
-                        };
-                        if ok {
-                            return true;
-                        }
-                    } else {
-                        let ok = if all_match {
-                            norm_groups[0].iter().all(|t| toks.iter().any(|w| w == t))
-                        } else {
-                            norm_groups[0].iter().any(|t| toks.iter().any(|w| w == t))
-                        };
-                        if ok {
-                            return true;
-                        }
+                    };
+                    if hit0 {
+                        return true;
                     }
-                    for (idx, alt) in norm_groups[1..].iter().enumerate() {
+                    for g in &compiled[1..] {
+                        let toks = exact_toks_for(&mut cache, text, g.kind);
                         if is_prefix {
-                            if has_prefix_phrase(&toks, alt) {
+                            if has_prefix_phrase(toks, &g.terms) {
                                 return true;
                             }
-                        } else if has_phrase(&toks, &phrase_sets[idx + 1]) {
+                        } else if has_phrase(toks, &g.sets) {
                             return true;
                         }
                     }
@@ -633,29 +770,43 @@ fn build_fts(
     Ok((expr, matcher))
 }
 
-fn build_substring_matcher(
-    groups: &[Vec<String>],
-    match_mode: MatchMode,
-    accent_insensitive: bool,
-    case_sensitive: bool,
-) -> Result<Matcher> {
+fn normalize_sub(text: &str, ai: bool, cs: bool) -> String {
+    if ai {
+        strip_accents(text, cs)
+    } else if cs {
+        if text.is_ascii() {
+            text.to_string()
+        } else {
+            text.nfc().collect()
+        }
+    } else {
+        fold_nfc(text)
+    }
+}
+
+fn sub_norm_for<'a>(
+    cache: &'a mut HashMap<(bool, bool), String>,
+    text: &str,
+    ai: bool,
+    cs: bool,
+) -> &'a str {
+    cache
+        .entry((ai, cs))
+        .or_insert_with(|| normalize_sub(text, ai, cs))
+        .as_str()
+}
+
+fn build_substring_matcher(groups: &[TermGroup], match_mode: MatchMode) -> Result<Matcher> {
     let primary_phrase =
         match_mode == MatchMode::Phrase || (match_mode == MatchMode::Any && groups.len() > 1);
-    let normalize = move |text: &str| -> String {
-        if accent_insensitive {
-            strip_accents(text, case_sensitive)
-        } else if case_sensitive {
-            if text.is_ascii() {
-                text.to_string()
-            } else {
-                text.nfc().collect()
-            }
-        } else {
-            fold_nfc(text)
-        }
-    };
 
-    let primary: Vec<String> = groups[0].iter().map(|w| normalize(w)).collect();
+    let primary: Vec<String> = groups[0]
+        .words
+        .iter()
+        .map(|w| normalize_sub(w, groups[0].accent_insensitive, groups[0].case_sensitive))
+        .collect();
+    let p0_ai = groups[0].accent_insensitive;
+    let p0_cs = groups[0].case_sensitive;
     let all_match = match_mode == MatchMode::All;
     let primary_regex = if primary_phrase && primary.len() > 1 {
         let pat = primary
@@ -668,18 +819,37 @@ fn build_substring_matcher(
         None
     };
 
-    let mut alt_single = Vec::new();
-    let mut alt_phrases = Vec::new();
+    enum SubAlt {
+        Single { term: String, ai: bool, cs: bool },
+        Phrase { re: Regex, ai: bool, cs: bool },
+    }
+    let mut alts = Vec::with_capacity(groups.len().saturating_sub(1));
+    let mut alts_non_ascii = true;
     for alt in &groups[1..] {
-        if alt.len() == 1 {
-            alt_single.push(normalize(&alt[0]));
+        let norm_words: Vec<String> = alt
+            .words
+            .iter()
+            .map(|w| normalize_sub(w, alt.accent_insensitive, alt.case_sensitive))
+            .collect();
+        if alt.words.len() == 1 {
+            alts_non_ascii &= !norm_words[0].is_ascii();
+            alts.push(SubAlt::Single {
+                term: norm_words.into_iter().next().unwrap(),
+                ai: alt.accent_insensitive,
+                cs: alt.case_sensitive,
+            });
         } else {
-            let pat = alt
+            alts_non_ascii &= norm_words.iter().any(|w| !w.is_ascii());
+            let pat = norm_words
                 .iter()
-                .map(|w| regex::escape(&normalize(w)))
+                .map(|w| regex::escape(w))
                 .collect::<Vec<_>>()
                 .join(r"[^\w]+");
-            alt_phrases.push(Regex::new(&pat).map_err(|e| Error::validation(e.to_string()))?);
+            alts.push(SubAlt::Phrase {
+                re: Regex::new(&pat).map_err(|e| Error::validation(e.to_string()))?,
+                ai: alt.accent_insensitive,
+                cs: alt.case_sensitive,
+            });
         }
     }
 
@@ -690,11 +860,6 @@ fn build_substring_matcher(
         } else {
             primary.iter().all(|w| !w.is_ascii())
         };
-        let alts_non_ascii = alt_single.iter().all(|w| !w.is_ascii())
-            && groups[1..]
-                .iter()
-                .filter(|a| a.len() > 1)
-                .all(|a| a.iter().any(|w| !normalize(w).is_ascii()));
         primary_non_ascii && alts_non_ascii
     };
 
@@ -702,22 +867,492 @@ fn build_substring_matcher(
         if all_terms_non_ascii && text.is_ascii() {
             return false;
         }
-        let folded = normalize(text);
-        if let Some(ref re) = primary_regex {
-            if re.is_match(&folded) {
-                return true;
+        let mut cache: HashMap<(bool, bool), String> = HashMap::new();
+        let hit0 = {
+            let folded0 = sub_norm_for(&mut cache, text, p0_ai, p0_cs);
+            if let Some(ref re) = primary_regex {
+                re.is_match(folded0)
+            } else if all_match {
+                primary.iter().all(|w| folded0.contains(w.as_str()))
+            } else {
+                primary.iter().any(|w| folded0.contains(w.as_str()))
             }
-        } else if all_match {
-            if primary.iter().all(|w| folded.contains(w.as_str())) {
-                return true;
-            }
-        } else if primary.iter().any(|w| folded.contains(w.as_str())) {
+        };
+        if hit0 {
             return true;
         }
-        if alt_single.iter().any(|w| folded.contains(w.as_str())) {
+        for alt in &alts {
+            match alt {
+                SubAlt::Single { term, ai, cs } => {
+                    if sub_norm_for(&mut cache, text, *ai, *cs).contains(term.as_str()) {
+                        return true;
+                    }
+                }
+                SubAlt::Phrase { re, ai, cs } => {
+                    if re.is_match(sub_norm_for(&mut cache, text, *ai, *cs)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }))
+}
+
+/// Optimal String Alignment / Damerau-Levenshtein bounded by `max_dist`.
+fn damerau_levenshtein_bounded(a: &[char], b: &[char], max_dist: usize) -> usize {
+    let m = a.len();
+    let n = b.len();
+    if m.abs_diff(n) > max_dist {
+        return max_dist + 1;
+    }
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let width = n + 1;
+    let mut prev2 = vec![0usize; width];
+    let mut prev1: Vec<usize> = (0..width).collect();
+    let mut curr = vec![0usize; width];
+    for i in 1..=m {
+        curr[0] = i;
+        let mut row_min = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut d = (prev1[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(prev2[j - 2] + 1);
+            }
+            curr[j] = d;
+            if d < row_min {
+                row_min = d;
+            }
+        }
+        if row_min > max_dist {
+            return max_dist + 1;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[n]
+}
+
+fn asr_key(folded: &str) -> Vec<char> {
+    let chars: Vec<char> = folded.chars().collect();
+    let mut raw: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match (c, next) {
+            ('p', Some('h')) => {
+                raw.push('f');
+                i += 2;
+                continue;
+            }
+            ('c', Some('k')) => {
+                raw.push('k');
+                i += 2;
+                continue;
+            }
+            ('q', Some('u')) => {
+                raw.push('k');
+                raw.push('w');
+                i += 2;
+                continue;
+            }
+            ('e', Some('e')) | ('e', Some('a')) | ('i', Some('e')) | ('e', Some('i')) => {
+                raw.push('i');
+                i += 2;
+                continue;
+            }
+            ('o', Some('o')) => {
+                raw.push('u');
+                i += 2;
+                continue;
+            }
+            ('c', _) => {
+                let is_end = i + 1 == chars.len();
+                let prev_consonant = i > 0
+                    && !matches!(chars[i - 1], 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+                if is_end && prev_consonant {
+                    raw.push('s');
+                    raw.push('i');
+                } else if matches!(next, Some('e' | 'i' | 'y')) {
+                    raw.push('s');
+                } else {
+                    raw.push('k');
+                }
+            }
+            _ => raw.push(c),
+        }
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for ch in raw {
+        if out.last().copied() != Some(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn fuzzy_token_matches(
+    q_chars: &[char],
+    q_asr: &[char],
+    cand_chars: &[char],
+    cand_str: &str,
+    case_sensitive: bool,
+    prefix_mode: bool,
+    extra_exact: Option<&HashSet<String>>,
+) -> bool {
+    if q_chars == cand_chars {
+        return true;
+    }
+    if prefix_mode && cand_chars.starts_with(q_chars) {
+        return true;
+    }
+    if let Some(forms) = extra_exact {
+        if forms.contains(cand_str) {
             return true;
         }
-        alt_phrases.iter().any(|re| re.is_match(&folded))
+    }
+    if case_sensitive && q_chars.len() <= 3 {
+        return false;
+    }
+    let min_len = q_chars.len().min(cand_chars.len());
+    let max_d = if min_len <= 3 {
+        0
+    } else if min_len <= 5 {
+        1
+    } else {
+        2
+    };
+    if max_d > 0 && damerau_levenshtein_bounded(q_chars, cand_chars, max_d) <= max_d {
+        return true;
+    }
+    if !case_sensitive
+        && q_chars.len() >= 5
+        && cand_chars.len() >= 5
+        && q_chars.len().abs_diff(cand_chars.len()) <= 4
+    {
+        let cand_asr = asr_key(cand_str);
+        if q_asr.len().min(cand_asr.len()) >= 5
+            && damerau_levenshtein_bounded(q_asr, &cand_asr, 1) <= 1
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct FuzzyWord {
+    chars: Vec<char>,
+    asr: Vec<char>,
+    ro_forms: Option<HashSet<String>>,
+}
+
+struct FuzzyGroup {
+    cs: bool,
+    ai: bool,
+    words: Vec<FuzzyWord>,
+    joined_chars: Vec<char>,
+    joined_asr: Vec<char>,
+    pair_joins: Vec<(Vec<char>, Vec<char>)>,
+}
+
+fn norm_for_fuzzy(s: &str, cs: bool, ai: bool) -> String {
+    if cs {
+        if ai {
+            strip_accents(s, true)
+        } else if s.is_ascii() {
+            s.to_string()
+        } else {
+            s.nfc().collect()
+        }
+    } else {
+        strip_accents(s, false)
+    }
+}
+
+fn fuzzy_toks_for<'a>(
+    cache: &'a mut HashMap<(bool, bool), (Vec<String>, Vec<Vec<char>>)>,
+    text: &str,
+    cs: bool,
+    ai: bool,
+) -> &'a (Vec<String>, Vec<Vec<char>>) {
+    let key = if cs { (true, ai) } else { (false, true) };
+    cache.entry(key).or_insert_with(|| {
+        let toks = words(&norm_for_fuzzy(text, key.0, key.1));
+        let tok_chars = toks.iter().map(|t| t.chars().collect()).collect();
+        (toks, tok_chars)
+    })
+}
+
+fn fuzzy_match_word_anywhere(
+    fw: &FuzzyWord,
+    cs: bool,
+    prefix_mode: bool,
+    toks: &[String],
+    tok_chars: &[Vec<char>],
+) -> bool {
+    for (i, tc) in tok_chars.iter().enumerate() {
+        if fuzzy_token_matches(
+            &fw.chars,
+            &fw.asr,
+            tc,
+            &toks[i],
+            cs,
+            prefix_mode,
+            fw.ro_forms.as_ref(),
+        ) {
+            return true;
+        }
+    }
+    if fw.chars.len() >= 4 {
+        for i in 0..toks.len().saturating_sub(1) {
+            let sum_len = tok_chars[i].len() + tok_chars[i + 1].len();
+            if sum_len.abs_diff(fw.chars.len()) > 4 {
+                continue;
+            }
+            let joined = format!("{}{}", toks[i], toks[i + 1]);
+            let jc: Vec<char> = joined.chars().collect();
+            if fuzzy_token_matches(&fw.chars, &fw.asr, &jc, &joined, cs, prefix_mode, None) {
+                return true;
+            }
+        }
+        if fw.chars.len() >= 9 {
+            for i in 0..toks.len().saturating_sub(2) {
+                let sum_len =
+                    tok_chars[i].len() + tok_chars[i + 1].len() + tok_chars[i + 2].len();
+                if sum_len.abs_diff(fw.chars.len()) > 4 {
+                    continue;
+                }
+                let joined = format!("{}{}{}", toks[i], toks[i + 1], toks[i + 2]);
+                let jc: Vec<char> = joined.chars().collect();
+                if fuzzy_token_matches(&fw.chars, &fw.asr, &jc, &joined, cs, prefix_mode, None) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn fuzzy_match_joined_window(
+    g: &FuzzyGroup,
+    prefix_mode: bool,
+    toks: &[String],
+    tok_chars: &[Vec<char>],
+) -> bool {
+    let k = g.words.len();
+    if k <= 1 || k > 4 || g.joined_chars.len() < 4 || toks.is_empty() {
+        return false;
+    }
+    let max_w = (k + 1).min(toks.len());
+    for w in 1..=max_w {
+        for start in 0..=(toks.len() - w) {
+            let sum_len: usize = tok_chars[start..start + w].iter().map(Vec::len).sum();
+            if sum_len.abs_diff(g.joined_chars.len()) > 4 {
+                continue;
+            }
+            if w == 1 {
+                if fuzzy_token_matches(
+                    &g.joined_chars,
+                    &g.joined_asr,
+                    &tok_chars[start],
+                    &toks[start],
+                    g.cs,
+                    prefix_mode,
+                    None,
+                ) {
+                    return true;
+                }
+            } else {
+                let joined = toks[start..start + w].concat();
+                let jc: Vec<char> = joined.chars().collect();
+                if fuzzy_token_matches(
+                    &g.joined_chars,
+                    &g.joined_asr,
+                    &jc,
+                    &joined,
+                    g.cs,
+                    prefix_mode,
+                    None,
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn fuzzy_match_group_phrase(
+    g: &FuzzyGroup,
+    prefix_mode: bool,
+    toks: &[String],
+    tok_chars: &[Vec<char>],
+) -> bool {
+    let k = g.words.len();
+    if k == 1 {
+        return fuzzy_match_word_anywhere(&g.words[0], g.cs, prefix_mode, toks, tok_chars);
+    }
+    if fuzzy_match_joined_window(g, prefix_mode, toks, tok_chars) {
+        return true;
+    }
+    if toks.len() < k {
+        return false;
+    }
+    for start in 0..=(toks.len() - k) {
+        if (0..k).all(|off| {
+            let fw = &g.words[off];
+            fuzzy_token_matches(
+                &fw.chars,
+                &fw.asr,
+                &tok_chars[start + off],
+                &toks[start + off],
+                g.cs,
+                prefix_mode,
+                fw.ro_forms.as_ref(),
+            )
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_fuzzy_matcher(
+    groups: &[TermGroup],
+    match_mode: MatchMode,
+    word_mode: WordMode,
+) -> Result<Matcher> {
+    let primary_phrase =
+        match_mode == MatchMode::Phrase || (match_mode == MatchMode::Any && groups.len() > 1);
+    let prefix_mode = word_mode == WordMode::Prefix;
+    let romanian_mode = word_mode == WordMode::Romanian;
+    let compiled: Vec<FuzzyGroup> = groups
+        .iter()
+        .map(|g| {
+            let norm_words: Vec<String> = g
+                .words
+                .iter()
+                .map(|w| norm_for_fuzzy(w, g.case_sensitive, g.accent_insensitive))
+                .collect();
+            let fwords: Vec<FuzzyWord> = g
+                .words
+                .iter()
+                .zip(norm_words.iter())
+                .map(|(raw, nw)| {
+                    let chars: Vec<char> = nw.chars().collect();
+                    let asr = if g.case_sensitive {
+                        Vec::new()
+                    } else {
+                        asr_key(nw)
+                    };
+                    let ro_forms = if romanian_mode {
+                        let forms = romanian_forms(raw, !g.case_sensitive || g.accent_insensitive);
+                        Some(if g.case_sensitive {
+                            forms.into_iter().map(|f| apply_case_pattern(raw, &f)).collect()
+                        } else {
+                            forms.into_iter().collect()
+                        })
+                    } else {
+                        None
+                    };
+                    FuzzyWord {
+                        chars,
+                        asr,
+                        ro_forms,
+                    }
+                })
+                .collect();
+            let joined = norm_words.concat();
+            let joined_chars: Vec<char> = joined.chars().collect();
+            let joined_asr = if g.case_sensitive {
+                Vec::new()
+            } else {
+                asr_key(&joined)
+            };
+            let pair_joins: Vec<(Vec<char>, Vec<char>)> = norm_words
+                .windows(2)
+                .map(|w| {
+                    let j = format!("{}{}", w[0], w[1]);
+                    let jc: Vec<char> = j.chars().collect();
+                    let ja = if g.case_sensitive { Vec::new() } else { asr_key(&j) };
+                    (jc, ja)
+                })
+                .collect();
+            FuzzyGroup {
+                cs: g.case_sensitive,
+                ai: g.accent_insensitive,
+                words: fwords,
+                joined_chars,
+                joined_asr,
+                pair_joins,
+            }
+        })
+        .collect();
+
+    let all_match = match_mode == MatchMode::All;
+    Ok(Arc::new(move |text: &str| {
+        let mut cache: HashMap<(bool, bool), (Vec<String>, Vec<Vec<char>>)> = HashMap::new();
+        let g0 = &compiled[0];
+        let hit0 = {
+            let (toks0, tc0) = fuzzy_toks_for(&mut cache, text, g0.cs, g0.ai);
+            if primary_phrase {
+                fuzzy_match_group_phrase(g0, prefix_mode, toks0, tc0)
+            } else if g0.words.len() == 1 {
+                fuzzy_match_word_anywhere(&g0.words[0], g0.cs, prefix_mode, toks0, tc0)
+            } else if all_match {
+                if fuzzy_match_joined_window(g0, prefix_mode, toks0, tc0) {
+                    true
+                } else {
+                    let mut idx = 0;
+                    let mut ok = true;
+                    while idx < g0.words.len() {
+                        if fuzzy_match_word_anywhere(&g0.words[idx], g0.cs, prefix_mode, toks0, tc0)
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        if idx + 1 < g0.words.len() {
+                            let (ref pc, ref pa) = g0.pair_joins[idx];
+                            if toks0.iter().zip(tc0.iter()).any(|(t, tc)| {
+                                fuzzy_token_matches(pc, pa, tc, t, g0.cs, prefix_mode, None)
+                            }) {
+                                idx += 2;
+                                continue;
+                            }
+                        }
+                        ok = false;
+                        break;
+                    }
+                    ok
+                }
+            } else {
+                fuzzy_match_joined_window(g0, prefix_mode, toks0, tc0)
+                    || g0
+                        .words
+                        .iter()
+                        .any(|fw| fuzzy_match_word_anywhere(fw, g0.cs, prefix_mode, toks0, tc0))
+            }
+        };
+        if hit0 {
+            return true;
+        }
+        for g in &compiled[1..] {
+            let (toks, tc) = fuzzy_toks_for(&mut cache, text, g.cs, g.ai);
+            if fuzzy_match_group_phrase(g, prefix_mode, toks, tc) {
+                return true;
+            }
+        }
+        false
     }))
 }
 
@@ -725,12 +1360,18 @@ pub fn keywords(
     query: &str,
     match_mode: MatchMode,
     word_mode: WordMode,
-    alternatives: Option<&[String]>,
+    alternatives: Option<&[SearchAlternative]>,
     accent_insensitive: bool,
     case_sensitive: bool,
 ) -> Result<String> {
-    let groups = parse_groups(query, alternatives, match_mode)?;
-    let (expr, _) = build_fts(&groups, match_mode, word_mode, accent_insensitive, case_sensitive)?;
+    let groups = parse_groups(
+        query,
+        alternatives,
+        match_mode,
+        accent_insensitive,
+        case_sensitive,
+    )?;
+    let (expr, _) = build_fts(&groups, match_mode, word_mode)?;
     Ok(expr)
 }
 
@@ -752,15 +1393,25 @@ pub struct SearchOptions<'a> {
     pub channel: Option<&'a str>,
     pub language: Option<&'a str>,
     pub source_id: Option<&'a str>,
+    pub source_ids: Option<&'a [String]>,
     pub match_mode: MatchMode,
     pub word_mode: WordMode,
-    pub alternatives: Option<&'a [String]>,
+    pub alternatives: Option<&'a [SearchAlternative]>,
     pub videos: Option<&'a [String]>,
     pub accent_insensitive: bool,
     pub case_sensitive: bool,
+    pub fuzzy: bool,
 }
 
-pub fn search_clause(query: &str, opts: &SearchOptions<'_>) -> Result<(String, Vec<String>, Option<Matcher>)> {
+pub struct SearchClause {
+    pub join: &'static str,
+    pub where_sql: String,
+    pub order_sql: &'static str,
+    pub params: Vec<String>,
+    pub matcher: Option<Matcher>,
+}
+
+pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<SearchClause> {
     let mut conditions: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
 
@@ -789,9 +1440,23 @@ pub fn search_clause(query: &str, opts: &SearchOptions<'_>) -> Result<(String, V
         conditions.push("s.channel=?".into());
         params.push(ch.to_string());
     }
+    if let Some(sids) = opts.source_ids {
+        if sids.len() > 100 {
+            return Err(Error::validation("At most 100 source_ids allowed"));
+        }
+        if sids.is_empty() {
+            conditions.push("0".into());
+        } else {
+            let marks = vec!["?"; sids.len()].join(",");
+            conditions.push(format!("s.id IN ({marks})"));
+            for sid in sids {
+                params.push(validate_source_id(sid)?);
+            }
+        }
+    }
     if let Some(sid) = opts.source_id {
         conditions.push("s.id=?".into());
-        params.push(sid.to_string());
+        params.push(validate_source_id(sid)?);
     }
     if let Some(lang) = opts.language {
         let (lsql, lparams) = language_condition(lang)?;
@@ -799,24 +1464,22 @@ pub fn search_clause(query: &str, opts: &SearchOptions<'_>) -> Result<(String, V
         params.extend(lparams);
     }
 
-    let groups = parse_groups(query, opts.alternatives, opts.match_mode)?;
-    let (join, order, matcher) = if opts.word_mode == WordMode::Substring {
-        let m = build_substring_matcher(
-            &groups,
-            opts.match_mode,
-            opts.accent_insensitive,
-            opts.case_sensitive,
-        )?;
+    let groups = parse_groups(
+        query,
+        opts.alternatives,
+        opts.match_mode,
+        opts.accent_insensitive,
+        opts.case_sensitive,
+    )?;
+    let (join, order_sql, matcher) = if opts.fuzzy {
+        let m = build_fuzzy_matcher(&groups, opts.match_mode, opts.word_mode)?;
+        ("", "p.id", Some(m))
+    } else if opts.word_mode == WordMode::Substring {
+        let m = build_substring_matcher(&groups, opts.match_mode)?;
         ("", "p.id", Some(m))
     } else {
         conditions.push("transcript_fts MATCH ?".into());
-        let (expr, m) = build_fts(
-            &groups,
-            opts.match_mode,
-            opts.word_mode,
-            opts.accent_insensitive,
-            opts.case_sensitive,
-        )?;
+        let (expr, m) = build_fts(&groups, opts.match_mode, opts.word_mode)?;
         params.push(expr);
         (
             "JOIN transcript_fts ON transcript_fts.rowid=p.id ",
@@ -827,8 +1490,20 @@ pub fn search_clause(query: &str, opts: &SearchOptions<'_>) -> Result<(String, V
     if matcher.is_some() {
         conditions.push("matches_query(p.text)".into());
     }
-    let clause = format!("{join}WHERE {} ORDER BY {order}", conditions.join(" AND "));
-    Ok((clause, params, matcher))
+    let where_sql = conditions.join(" AND ");
+    Ok(SearchClause {
+        join,
+        where_sql,
+        order_sql,
+        params,
+        matcher,
+    })
+}
+
+pub fn search_clause(query: &str, opts: &SearchOptions<'_>) -> Result<(String, Vec<String>, Option<Matcher>)> {
+    let parts = search_clause_parts(query, opts)?;
+    let clause = format!("{}WHERE {} ORDER BY {}", parts.join, parts.where_sql, parts.order_sql);
+    Ok((clause, parts.params, parts.matcher))
 }
 
 pub fn _word_re() -> &'static Regex {

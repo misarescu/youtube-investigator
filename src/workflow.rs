@@ -130,12 +130,14 @@ pub fn validate_run_request(raw: &Value) -> Result<RunRequest> {
         channel: s.channel.as_deref(),
         language: s.language.as_deref(),
         source_id: s.source_id.as_deref(),
+        source_ids: s.source_ids.as_deref(),
         match_mode: s.match_mode,
         word_mode: s.word_mode,
         alternatives: s.alternatives.as_deref(),
-        videos: None,
+        videos: s.videos.as_deref(),
         accent_insensitive: s.accent_insensitive,
         case_sensitive: s.case_sensitive,
+        fuzzy: s.fuzzy,
     };
     search_clause(q, &opts)?;
 
@@ -193,16 +195,30 @@ fn local_videos(store: &Store, search: &ResultRequest) -> Result<Vec<String>> {
         conds.push("s.video=?".into());
         params.push(v.clone());
     }
+    if let Some(ref vs) = search.videos {
+        let marks = vec!["?"; vs.len()].join(",");
+        conds.push(format!("s.video IN ({marks})"));
+        params.extend(vs.iter().cloned());
+    }
     if let Some(ref sid) = search.source_id {
         conds.push("s.id=?".into());
         params.push(sid.clone());
+    }
+    if let Some(ref sids) = search.source_ids {
+        let marks = vec!["?"; sids.len()].join(",");
+        conds.push(format!("s.id IN ({marks})"));
+        params.extend(sids.iter().cloned());
     }
     if let Some(ref ch) = search.channel {
         conds.push("s.channel=?".into());
         params.push(ch.clone());
     }
     let db = store.connect()?;
-    let stamp = sources::read_snapshot(&db, search.source_id.as_deref())?;
+    let stamp = sources::read_snapshot_sources(
+        &db,
+        search.source_id.as_deref(),
+        search.source_ids.as_deref(),
+    )?;
     let mut all_p: Vec<String> = Vec::with_capacity(params.len() + 1);
     all_p.push(stamp);
     all_p.extend(params);

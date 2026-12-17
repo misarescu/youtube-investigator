@@ -168,24 +168,40 @@ pub fn submit_finding(store: &Store, req: Finding, actor: &str) -> Result<Value>
                 &payload
             ],
         )?;
-        let ref_sql = format!(
-            "INSERT INTO finding_refs \
-             SELECT ?,p.source_id,p.ordinal FROM passages p JOIN sources s ON p.source_id=s.id \
-             WHERE p.source_id=? AND p.ordinal=? AND {}",
-            sources::ACTIVE
-        );
-        for cid in &req.evidence_ids {
-            let (src, ord_s) = cid.split_once(':').unwrap();
-            let ord: i64 = ord_s.parse().unwrap_or(0);
-            let inserted = db.execute(&ref_sql, rusqlite::params![&key, src, ord, &stamp])?;
-            if inserted == 0 {
-                return Err(Error::validation("Citation unavailable or expired"));
+        let citations = {
+            let lookup_sql = format!(
+                "SELECT p.start,p.text FROM passages p JOIN sources s ON p.source_id=s.id \
+                 WHERE p.source_id=? AND p.ordinal=? AND {}",
+                sources::ACTIVE
+            );
+            let mut lookup_stmt = db.prepare(&lookup_sql)?;
+            let mut ref_stmt = db.prepare("INSERT INTO finding_refs VALUES(?,?,?)")?;
+            let mut citations = Vec::with_capacity(req.evidence_ids.len());
+            for cid in &req.evidence_ids {
+                let (src, ord_s) = cid.split_once(':').unwrap();
+                let ord: i64 = ord_s.parse().unwrap_or(0);
+                let found: Option<(f64, String)> = lookup_stmt
+                    .query_row(rusqlite::params![src, ord, &stamp], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .ok();
+                let Some((start, text)) = found else {
+                    return Err(Error::validation("Citation unavailable or expired"));
+                };
+                ref_stmt.execute(rusqlite::params![&key, src, ord])?;
+                citations.push(json!({
+                    "evidence_id": cid,
+                    "start": start,
+                    "text": text,
+                }));
             }
-        }
+            citations
+        };
         Ok(json!({
             "finding_id": key,
             "actor": actor,
             "created": stamp,
+            "citations": citations,
             "verification_status": "unverified",
         }))
     })();
@@ -230,8 +246,10 @@ pub fn review_finding(store: &Store, req: Review, actor: &str) -> Result<Value> 
         let Some(orig) = orig_actor else {
             return Err(Error::validation("Finding unavailable"));
         };
-        if orig == actor {
-            return Err(Error::validation("An independent reviewer is required"));
+        if orig == actor && req.verdict != "withdrawn" {
+            return Err(Error::validation(
+                "An independent reviewer is required; authors may only withdraw their own finding with verdict='withdrawn'",
+            ));
         }
         check_actor_limit(
             &db,

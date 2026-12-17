@@ -38,6 +38,7 @@ pub struct Investigation {
     pub message: String,
     pub retry_after: Option<i64>,
     pub day: String,
+    pub day_timezone: String,
     pub daily_budget: i64,
     pub spent: i64,
     pub shared_daily_budget: i64,
@@ -175,8 +176,8 @@ impl Investigations {
         if queries.is_empty() || queries.len() > 20 {
             return Err(Error::validation("Expected 1–20 queries"));
         }
-        if !(1..=1_000_000).contains(&daily_budget) {
-            return Err(Error::out_of_range("daily_budget", 1, 1_000_000));
+        if !(0..=1_000_000).contains(&daily_budget) {
+            return Err(Error::out_of_range("daily_budget", 0, 1_000_000));
         }
         if !(1..=50).contains(&page_size) {
             return Err(Error::out_of_range("page_size", 1, 50));
@@ -306,7 +307,11 @@ impl Investigations {
                     retry = Some((midnight - now).max(1));
                 }
             }
-            let message = state_message(&state).to_string();
+            let message = if row.budget == 0 && state == "ready" {
+                "Saved plan only (daily_budget=0); no discovery pages will be dispatched.".to_string()
+            } else {
+                state_message(&state).to_string()
+            };
             Ok(Investigation {
                 investigation_id: investigation_id.to_string(),
                 provider: self.name.to_string(),
@@ -314,6 +319,7 @@ impl Investigations {
                 message,
                 retry_after: retry,
                 day: day.to_string(),
+                day_timezone: "America/Los_Angeles (Pacific)".to_string(),
                 daily_budget: row.budget,
                 spent: row.spent,
                 shared_daily_budget: row.shared_budget,

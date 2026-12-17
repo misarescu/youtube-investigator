@@ -12,7 +12,7 @@ use crate::evidence::{
     Evidence, citation_re, set_id_re, validate_language, validate_source_id, video_id,
 };
 use crate::operations::record_savings;
-use crate::search::{MatchMode, SearchOptions, WordMode, acronym_warnings};
+use crate::search::{MatchMode, SearchAlternative, SearchOptions, WordMode, acronym_warnings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,7 +55,7 @@ pub struct ResultRequest {
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
-    pub alternatives: Option<Vec<String>>,
+    pub alternatives: Option<Vec<SearchAlternative>>,
     #[serde(default)]
     pub word_mode: WordMode,
     #[serde(default, rename = "match")]
@@ -64,6 +64,8 @@ pub struct ResultRequest {
     pub accent_insensitive: bool,
     #[serde(default)]
     pub case_sensitive: bool,
+    #[serde(default)]
+    pub fuzzy: bool,
     #[serde(default)]
     pub evidence_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -75,7 +77,11 @@ pub struct ResultRequest {
     #[serde(default)]
     pub video: Option<String>,
     #[serde(default)]
+    pub videos: Option<Vec<String>>,
+    #[serde(default)]
     pub source_id: Option<String>,
+    #[serde(default)]
+    pub source_ids: Option<Vec<String>>,
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
@@ -121,7 +127,8 @@ impl ResultRequest {
                 || self.word_mode != WordMode::Exact
                 || self.match_mode != MatchMode::All
                 || self.accent_insensitive
-                || self.case_sensitive)
+                || self.case_sensitive
+                || self.fuzzy)
         {
             return Err(Error::validation("Search controls require query"));
         }
@@ -153,8 +160,24 @@ impl ResultRequest {
         if let Some(v) = &self.video {
             self.video = Some(video_id(v)?);
         }
+        if let Some(vs) = &mut self.videos {
+            if vs.is_empty() || vs.len() > 100 {
+                return Err(Error::validation("Expected 1–100 videos"));
+            }
+            for item in vs.iter_mut() {
+                *item = video_id(item)?;
+            }
+        }
         if let Some(sid) = &self.source_id {
             validate_source_id(sid)?;
+        }
+        if let Some(sids) = &self.source_ids {
+            if sids.is_empty() || sids.len() > 100 {
+                return Err(Error::validation("Expected 1–100 source_ids"));
+            }
+            for sid in sids {
+                validate_source_id(sid)?;
+            }
         }
         if let Some(ch) = &self.channel {
             if ch.chars().count() > 256 {
@@ -351,6 +374,7 @@ pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
 
 fn page_slice(
     candidates: &[Evidence],
+    window_len: usize,
     total: usize,
     request: &ResultRequest,
     truncated: bool,
@@ -390,7 +414,7 @@ fn page_slice(
     let start = request.offset;
     let build = |count: usize| -> Map<String, Value> {
         let end = start + count;
-        let next_offset = if end < total { Some(end) } else { None };
+        let next_offset = if end < window_len { Some(end) } else { None };
         let mut obj = meta.clone();
         obj.insert(
             "partial".into(),
@@ -483,6 +507,21 @@ pub(crate) fn research_results_with_lease(
     lease: Option<&str>,
 ) -> Result<Value> {
     request.validate()?;
+    let effective_videos: Option<Vec<String>> = match (videos, request.videos.as_ref()) {
+        (Some(scope), Some(req_v)) => {
+            let allow: HashSet<&str> = req_v.iter().map(String::as_str).collect();
+            Some(
+                scope
+                    .iter()
+                    .filter(|v| allow.contains(v.as_str()))
+                    .cloned()
+                    .collect(),
+            )
+        }
+        (Some(scope), None) => Some(scope.to_vec()),
+        (None, Some(req_v)) => Some(req_v.clone()),
+        (None, None) => None,
+    };
     let mut truncated = false;
     let mut warnings = Vec::new();
     let is_query_only = request.query.is_some() && request.other_id.is_none();
@@ -504,23 +543,35 @@ pub(crate) fn research_results_with_lease(
             channel: request.channel.as_deref(),
             language: request.language.as_deref(),
             source_id: request.source_id.as_deref(),
+            source_ids: request.source_ids.as_deref(),
             match_mode: request.match_mode,
             word_mode: request.word_mode,
             alternatives: request.alternatives.as_deref(),
-            videos,
+            videos: effective_videos.as_deref(),
             accent_insensitive: request.accent_insensitive,
             case_sensitive: request.case_sensitive,
+            fuzzy: request.fuzzy,
         };
-        let (page_rows, total, trunc) =
+        let (page_rows, window_len, total, trunc) =
             store.search_window_fast(q, &opts, request.limit, request.offset)?;
         warnings = acronym_warnings(q, request.alternatives.as_deref(), request.case_sensitive);
-        let mut out = page_slice(&page_rows, total, &request, trunc, None, None, true)?;
+        let mut out = page_slice(
+            &page_rows,
+            window_len,
+            total,
+            &request,
+            trunc,
+            None,
+            None,
+            true,
+        )?;
         if !warnings.is_empty() {
             out.insert("warnings".into(), json!(warnings));
         }
         return Ok(Value::Object(out));
     }
 
+    let mut query_total: Option<usize> = None;
     let mut rows: Vec<Evidence> = if let Some(q) = &request.query {
         if q.trim().is_empty() {
             return Err(Error::validation(
@@ -532,18 +583,21 @@ pub(crate) fn research_results_with_lease(
             channel: request.channel.as_deref(),
             language: request.language.as_deref(),
             source_id: request.source_id.as_deref(),
+            source_ids: request.source_ids.as_deref(),
             match_mode: request.match_mode,
             word_mode: request.word_mode,
             alternatives: request.alternatives.as_deref(),
-            videos,
+            videos: effective_videos.as_deref(),
             accent_insensitive: request.accent_insensitive,
             case_sensitive: request.case_sensitive,
+            fuzzy: request.fuzzy,
         };
-        let mut hits = store.search_window(q, &opts)?;
-        truncated = hits.len() > 100;
-        hits.truncate(100);
+        let (hits, total_hits, trunc) =
+            store.search_window_with_total(q, &opts, request.other_id.is_none())?;
+        truncated = trunc;
         warnings = acronym_warnings(q, request.alternatives.as_deref(), request.case_sensitive);
         if request.other_id.is_none() {
+            query_total = Some(total_hits);
             hits
         } else {
             let ids: Vec<String> = hits.into_iter().map(|r| r.evidence_id).collect();
@@ -571,8 +625,16 @@ pub(crate) fn research_results_with_lease(
         if let Some(v) = &request.video {
             rows.retain(|r| &r.video == v);
         }
+        if let Some(vs) = &effective_videos {
+            let set: HashSet<&str> = vs.iter().map(String::as_str).collect();
+            rows.retain(|r| set.contains(r.video.as_str()));
+        }
         if let Some(sid) = &request.source_id {
             rows.retain(|r| &r.source_id == sid);
+        }
+        if let Some(sids) = &request.source_ids {
+            let set: HashSet<&str> = sids.iter().map(String::as_str).collect();
+            rows.retain(|r| set.contains(r.source_id.as_str()));
         }
         if let Some(ch) = &request.channel {
             rows.retain(|r| r.channel.as_deref() == Some(ch.as_str()));
@@ -637,9 +699,10 @@ pub(crate) fn research_results_with_lease(
         counts.into_iter().map(|(k, c)| json!([k, c])).collect()
     });
 
-    let total = rows.len();
-    let start = request.offset.min(total);
-    let end = (start + request.limit).min(total);
+    let window_len = rows.len();
+    let total = query_total.unwrap_or(window_len);
+    let start = request.offset.min(window_len);
+    let end = (start + request.limit).min(window_len);
     let placeholder = if request.save {
         Some("00000000000000000000000000000000")
     } else {
@@ -647,6 +710,7 @@ pub(crate) fn research_results_with_lease(
     };
     let mut out = page_slice(
         &rows[start..end],
+        window_len,
         total,
         &request,
         truncated,

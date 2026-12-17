@@ -33,6 +33,8 @@ pub struct ExportRequest {
     pub offset: i64,
     #[serde(default = "default_max_bytes")]
     pub max_bytes: usize,
+    #[serde(default)]
+    pub include_provenance: bool,
 }
 
 fn default_format() -> String {
@@ -63,6 +65,8 @@ pub struct ReportCitation {
     pub context_before: Option<String>,
     #[serde(default)]
     pub context_after: Option<String>,
+    #[serde(default)]
+    pub accent_insensitive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +81,8 @@ pub struct ReportClaim {
 #[serde(deny_unknown_fields)]
 pub struct AuditRequest {
     pub claims: Vec<ReportClaim>,
+    #[serde(default)]
+    pub accent_insensitive: bool,
 }
 
 fn canonical_value(v: &Value) -> Value {
@@ -234,7 +240,12 @@ fn render_graphml(rows: &[Evidence], row_vals: &[Value]) -> String {
     out
 }
 
-fn render_report(rows: &[Evidence], row_vals: &[Value], web: bool) -> String {
+fn render_report(
+    rows: &[Evidence],
+    row_vals: &[Value],
+    web: bool,
+    include_provenance: bool,
+) -> String {
     let title = "Unverified evidence";
     let mut output: Vec<String> = if web {
         vec![
@@ -253,10 +264,10 @@ fn render_report(rows: &[Evidence], row_vals: &[Value], web: bool) -> String {
             format_decimal(row.end)
         );
         let url = &row.timestamp_url;
-        let mut details_map = rv.as_object().cloned().unwrap_or_default();
-        details_map.remove("text");
-        let details = compact_sorted_json(&Value::Object(details_map));
         if web {
+            let mut details_map = rv.as_object().cloned().unwrap_or_default();
+            details_map.remove("text");
+            let details = compact_sorted_json(&Value::Object(details_map));
             output.push(format!(
                 "<h2><a href=\"{}\">{heading}</a></h2><pre>{}</pre><pre>{}</pre>",
                 html_escape(url),
@@ -264,9 +275,15 @@ fn render_report(rows: &[Evidence], row_vals: &[Value], web: bool) -> String {
                 html_escape(&details)
             ));
         } else {
-            let literal = format!("{}\n\n{details}", row.text)
-                .replace("\r\n", "\n")
-                .replace('\r', "\n");
+            let body = if include_provenance {
+                let mut details_map = rv.as_object().cloned().unwrap_or_default();
+                details_map.remove("text");
+                let details = compact_sorted_json(&Value::Object(details_map));
+                format!("{}\n\n{details}", row.text)
+            } else {
+                row.text.clone()
+            };
+            let literal = body.replace("\r\n", "\n").replace('\r', "\n");
             output.push(format!(
                 "## [{heading}]({url})\n\n    {}\n",
                 literal.replace('\n', "\n    ")
@@ -366,8 +383,8 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
         "json" => compact_sorted_json(&Value::Array(row_vals.clone())),
         "csv" => render_csv(&row_vals)?,
         "graphml" => render_graphml(&rows, &row_vals),
-        "markdown" => render_report(&rows, &row_vals, false),
-        "html" => render_report(&rows, &row_vals, true),
+        "markdown" => render_report(&rows, &row_vals, false, req.include_provenance),
+        "html" => render_report(&rows, &row_vals, true, true),
         "jsonl" => row_vals
             .iter()
             .map(|r| format!("{}\n", compact_sorted_json(r)))
@@ -421,6 +438,15 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
         ));
     }
     Ok(result)
+}
+
+fn quote_matches(haystack: &str, needle: &str, accent_insensitive: bool) -> bool {
+    if accent_insensitive {
+        crate::search::strip_accents(haystack, true)
+            .contains(&crate::search::strip_accents(needle, true))
+    } else {
+        haystack.contains(needle)
+    }
 }
 
 fn validate_text(s: &str) -> Result<()> {
@@ -523,54 +549,81 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
             };
             let ts_url = format!("{}&t={}s", source_url(vid)?, st.floor() as i64);
             let mut checked: Vec<&'static str> = Vec::new();
-            let mut mismatches: Vec<&'static str> = Vec::new();
+            let mut mismatches: Vec<Value> = Vec::new();
+            let fold = cit.accent_insensitive.unwrap_or(req.accent_insensitive);
 
             if let Some(ref c_sid) = cit.source_id {
                 checked.push("source_id");
                 if c_sid != sid {
-                    mismatches.push("source_id");
+                    mismatches.push(json!({
+                        "field": "source_id",
+                        "expected": sid,
+                        "supplied": c_sid,
+                    }));
                 }
             }
             if let Some(c_st) = cit.start {
                 checked.push("start");
                 if c_st != *st {
-                    mismatches.push("start");
+                    mismatches.push(json!({
+                        "field": "start",
+                        "expected": st,
+                        "supplied": c_st,
+                    }));
                 }
             }
             if let Some(c_en) = cit.end {
                 checked.push("end");
                 if c_en != *en {
-                    mismatches.push("end");
+                    mismatches.push(json!({
+                        "field": "end",
+                        "expected": en,
+                        "supplied": c_en,
+                    }));
                 }
             }
             if let Some(ref c_url) = cit.timestamp_url {
                 checked.push("timestamp_url");
                 if c_url != &ts_url {
-                    mismatches.push("timestamp_url");
+                    mismatches.push(json!({
+                        "field": "timestamp_url",
+                        "expected": ts_url,
+                        "supplied": c_url,
+                    }));
                 }
             }
             if let Some(ref q) = cit.quote {
                 checked.push("quote");
-                if !txt.contains(q.as_str()) {
-                    mismatches.push("quote");
+                if !quote_matches(txt, q.as_str(), fold) {
+                    mismatches.push(json!({
+                        "field": "quote",
+                        "expected": txt,
+                        "supplied": q,
+                    }));
                 }
             }
             if let Some(ref cb) = cit.context_before {
                 checked.push("context_before");
-                let ok = cues
-                    .get(&(number - 1))
-                    .is_some_and(|n| n.2.contains(cb.as_str()));
+                let prev = cues.get(&(number - 1)).map(|n| n.2.as_str());
+                let ok = prev.is_some_and(|p| quote_matches(p, cb.as_str(), fold));
                 if !ok {
-                    mismatches.push("context_before");
+                    mismatches.push(json!({
+                        "field": "context_before",
+                        "expected": prev,
+                        "supplied": cb,
+                    }));
                 }
             }
             if let Some(ref ca) = cit.context_after {
                 checked.push("context_after");
-                let ok = cues
-                    .get(&(number + 1))
-                    .is_some_and(|n| n.2.contains(ca.as_str()));
+                let next = cues.get(&(number + 1)).map(|n| n.2.as_str());
+                let ok = next.is_some_and(|n| quote_matches(n, ca.as_str(), fold));
                 if !ok {
-                    mismatches.push("context_after");
+                    mismatches.push(json!({
+                        "field": "context_after",
+                        "expected": next,
+                        "supplied": ca,
+                    }));
                 }
             }
             let status = if !mismatches.is_empty() {
@@ -581,12 +634,16 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
                 "unverifiable"
             };
             statuses.insert(status);
-            cit_results.push(json!({
+            let mut entry = json!({
                 "evidence_id": cit.evidence_id,
                 "status": status,
                 "checked": checked,
                 "mismatches": mismatches,
-            }));
+            });
+            if status == "mismatch" {
+                entry["text"] = Value::String(txt.clone());
+            }
+            cit_results.push(entry);
         }
         let claim_status = ["unavailable", "mismatch", "unverifiable", "quote_matched"]
             .into_iter()

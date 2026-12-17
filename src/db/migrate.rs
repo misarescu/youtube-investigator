@@ -90,17 +90,22 @@ pub fn migrate(db: &Connection) -> Result<()> {
                     row.get(0)
                 })?;
             if occupied {
-                return Err(Error::runtime(
-                    "Expected an empty database or a v1 workspace",
-                ));
+                return Err(Error::runtime(format!(
+                    "Expected an empty database or a v1 workspace (schema 12 or {SCHEMA_VERSION}); found unversioned schema 0"
+                )));
             }
             tx.execute_batch(BASELINE)?;
         }
         12 | SCHEMA_VERSION => verify_workspace(&tx)?,
-        _ => {
-            return Err(Error::runtime(
-                "Unsupported evidence database schema. Expected schema 12 or 13",
-            ));
+        v if v > SCHEMA_VERSION => {
+            return Err(Error::runtime(format!(
+                "database schema {v} is newer than this binary supports ({SCHEMA_VERSION})"
+            )));
+        }
+        v => {
+            return Err(Error::runtime(format!(
+                "database schema {v} is older than this binary supports (expected schema 12 or {SCHEMA_VERSION})"
+            )));
         }
     }
     if version < SCHEMA_VERSION {

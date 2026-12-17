@@ -183,12 +183,14 @@ async fn search_handler(
             channel: q.channel.as_deref(),
             language: q.language.as_deref(),
             source_id: q.source_id.as_deref(),
+            source_ids: None,
             match_mode: q.match_mode,
             word_mode: q.word_mode,
             alternatives: None,
             videos: None,
             accent_insensitive: q.accent_insensitive,
             case_sensitive: q.case_sensitive,
+            fuzzy: false,
         };
         let rows = app.store.search(&q.query, &opts, limit, offset)?;
         Ok(serde_json::to_value(rows).unwrap())

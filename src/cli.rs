@@ -19,8 +19,8 @@ use crate::operations::{DiagnosticsRequest, diagnostics, measured};
 use crate::providers::Discovery;
 use crate::remote::serve_remote;
 use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_evidence};
-use crate::results::{ResultRequest, research_results};
-use crate::search::{MatchMode, SearchOptions, WordMode};
+use crate::results::{ResultFormat, ResultRequest, render, research_results};
+use crate::search::{MatchMode, SearchAlternative, SearchOptions, WordMode};
 use crate::semantic::{SemanticRequest, semantic_search};
 use crate::speakers::{SpeakerRequest, speaker_turns};
 use crate::workflow::investigate;
@@ -67,6 +67,23 @@ impl From<CliWordMode> for WordMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliFormat {
+    Compact,
+    Standard,
+    Full,
+}
+
+impl From<CliFormat> for ResultFormat {
+    fn from(f: CliFormat) -> Self {
+        match f {
+            CliFormat::Compact => ResultFormat::Compact,
+            CliFormat::Standard => ResultFormat::Standard,
+            CliFormat::Full => ResultFormat::Full,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "yt-investigator", about = "Local YouTube evidence index", version)]
 pub struct Cli {
@@ -82,146 +99,202 @@ pub enum Command {
     Remote,
     /// Start the local read-only HTTP API server
     Api {
+        /// Loopback TCP port to listen on
         #[arg(long, default_value_t = 8000)]
         port: u16,
     },
     /// Discover videos by keyword and/or channel (uses provider quota)
     Discover {
+        /// Search query string
         query: Option<String>,
+        /// Filter to a UC... channel ID or @handle
         #[arg(long)]
         channel_id: Option<String>,
+        /// Include videos published at or after this RFC3339 timestamp
         #[arg(long)]
         published_after: Option<String>,
+        /// Include videos published before this RFC3339 timestamp
         #[arg(long)]
         published_before: Option<String>,
+        /// Provider pagination token from a previous page
         #[arg(long)]
         page_token: Option<String>,
+        /// Maximum videos to return (1-50)
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
     /// Save 1–20 queries without dispatch
     StartInvestigation {
+        /// One to twenty distinct search queries
         #[arg(required = true)]
         queries: Vec<String>,
+        /// Per-investigation daily page allowance in Pacific time (0 = save only)
         #[arg(long, default_value_t = 10)]
         daily_budget: i64,
+        /// Videos requested per discovery page (1-50)
         #[arg(long, default_value_t = 10)]
         page_size: usize,
+        /// Optional UC... channel ID or @handle filter
         #[arg(long)]
         channel_id: Option<String>,
+        /// Include videos published at or after this RFC3339 timestamp
         #[arg(long)]
         published_after: Option<String>,
+        /// Include videos published before this RFC3339 timestamp
         #[arg(long)]
         published_before: Option<String>,
     },
     /// Attempt one discovery page
     ResumeInvestigation {
+        /// 32-hex investigation identifier
         investigation_id: String,
     },
     /// Inspect progress and matching IDs
     InvestigationStatus {
+        /// 32-hex investigation identifier
         investigation_id: String,
+        /// Maximum matched videos to return (1-100)
         #[arg(long, default_value_t = 20)]
         limit: i64,
+        /// Number of matched videos to skip
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
     /// Fetch untrusted public metadata for a video URL or ID
     Metadata {
+        /// 11-character YouTube video ID or URL
         video: String,
     },
     /// List caption tracks available with the configured authorization
     Tracks {
+        /// 11-character YouTube video ID or URL
         video: String,
     },
     /// Read a page of untrusted public top-level comments
     Comments {
+        /// 11-character YouTube video ID or URL
         video: String,
+        /// Provider pagination token from a previous page
         #[arg(long)]
         page_token: Option<String>,
+        /// Maximum top-level comments to return (1-100)
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// Index one authorized local file (under IMPORT_ROOT) or caption track
+    /// Index one authorized local file (under IMPORT_ROOT), raw text or caption track
     Ingest {
+        /// 11-character YouTube video ID or URL
         video: String,
+        /// Local transcript file path under IMPORT_ROOT (.json, .srt, .vtt, .txt)
         file: Option<String>,
+        /// Raw transcript text (YouTube panel copy, SRT, VTT or plain text)
+        #[arg(long)]
+        raw_text: Option<String>,
+        /// Authorized YouTube caption track ID from the tracks command
         #[arg(long)]
         track_id: Option<String>,
+        /// Caller-supplied provenance label for this import
         #[arg(long, required = true)]
         origin: String,
+        /// Primary BCP-47 language tag (e.g. en, ro, fr)
         #[arg(long)]
         language: Option<String>,
+        /// Comma-separated BCP-47 language tags for multilingual sources
         #[arg(long)]
         languages: Option<String>,
+        /// Known video duration in seconds (for plain .txt or final cue end)
         #[arg(long)]
         duration: Option<f64>,
+        /// Channel display name for local imports (incompatible with --enrich)
         #[arg(long)]
         channel: Option<String>,
+        /// Video title for local imports (incompatible with --enrich)
         #[arg(long)]
         title: Option<String>,
+        /// ISO-8601 publication date or timestamp (incompatible with --enrich)
         #[arg(long)]
         published_at: Option<String>,
+        /// Fetch channel, title and published_at from the configured provider
         #[arg(long)]
         enrich: bool,
+        /// Omit the 30-day retention deadline on enriched local imports
         #[arg(long)]
         no_expiry: bool,
     },
     /// List active source versions (--view summary for a compact inventory)
     Sources {
+        /// Filter to one video ID or URL
         #[arg(long)]
         video: Option<String>,
+        /// Filter to one 64-hex source version ID
         #[arg(long)]
         source_id: Option<String>,
+        /// Filter by extraction method (e.g. import, vtt, srt, youtube_transcript)
         #[arg(long)]
         extraction_method: Option<String>,
+        /// Include sources added at or after this RFC3339 timestamp
         #[arg(long)]
         added_after: Option<String>,
+        /// Include sources added before this RFC3339 timestamp
         #[arg(long)]
         added_before: Option<String>,
+        /// Maximum source versions to return (1-100)
         #[arg(long, default_value_t = 20)]
         limit: i64,
+        /// Number of source versions to skip
         #[arg(long, default_value_t = 0)]
         offset: i64,
-        /// summary lists only IDs, title, channel, language tags and segment counts
+        /// summary lists only IDs, title, channel, language tags, segment counts, added_at and last_end
         #[arg(long, value_enum, default_value_t = SourceView::Full)]
         view: SourceView,
     },
     /// Count active segments by language tag
     Languages {
+        /// Filter counts to one video ID or URL
         #[arg(long)]
         video: Option<String>,
+        /// Filter counts to one 64-hex source version ID
         #[arg(long)]
         source_id: Option<String>,
+        /// Maximum language rows to return (1-100)
         #[arg(long, default_value_t = 20)]
         limit: i64,
+        /// Number of language rows to skip
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
     /// Inspect one active source version
     Source {
+        /// 64-hex source version ID
         source_id: String,
     },
     /// Set multi-language BCP-47 tags on an existing source
     SetLanguages {
+        /// 64-hex source version ID
         source_id: String,
+        /// One or more BCP-47 language tags
         #[arg(required = true)]
         languages: Vec<String>,
     },
     /// Refresh a source before it expires
     RefreshSource {
+        /// 64-hex source version ID
         source_id: String,
     },
     /// Permanently delete one source version (requires --confirm)
     DeleteSource {
+        /// 64-hex source version ID
         source_id: String,
+        /// Confirm permanent deletion of the source and derived records
         #[arg(long)]
         confirm: bool,
     },
     /// Preview expired IDs unless --apply is given
     ExpireSources {
+        /// Delete expired sources instead of previewing
         #[arg(long)]
         apply: bool,
+        /// Maximum expired sources to inspect or remove (1-100)
         #[arg(long, default_value_t = 100)]
         limit: i64,
     },
@@ -236,161 +309,225 @@ pub enum Command {
     WorkerChild,
     /// Queue authorized local media for transcription
     SubmitJob {
+        /// 11-character YouTube video ID or URL
         video: String,
+        /// Local media path under IMPORT_ROOT
         file: String,
+        /// Caller-supplied provenance label for the resulting source
         #[arg(long, required = true)]
         origin: String,
+        /// Optional BCP-47 language hint for speech recognition
         #[arg(long)]
         language: Option<String>,
+        /// Queue priority (0-10)
         #[arg(long, default_value_t = 0)]
         priority: i64,
     },
     /// Queue a rights-holder archive recording
     AcquireAudio {
+        /// 11-character YouTube video ID or URL
         video: String,
+        /// Optional BCP-47 language hint for speech recognition
         #[arg(long)]
         language: Option<String>,
+        /// Queue priority (0-10)
         #[arg(long, default_value_t = 0)]
         priority: i64,
+        /// Confirm rights-holder authorization from AUDIO_ARCHIVE_ROOT
         #[arg(long)]
         confirm: bool,
     },
     /// Read a job's status, failure or completed source ID
     JobStatus {
+        /// 32-hex transcription job identifier
         job_id: String,
     },
     /// Cancel queued or running work
     CancelJob {
+        /// 32-hex transcription job identifier
         job_id: String,
     },
     /// Requeue a failed job with its original input
     RetryJob {
+        /// 32-hex transcription job identifier
         job_id: String,
     },
     /// Page transcription jobs newest first
     Jobs {
+        /// Filter by job state (queued, running, completed, failed, cancelled)
         #[arg(long)]
         state: Option<String>,
+        /// Maximum jobs to return (1-100)
         #[arg(long, default_value_t = 20)]
         limit: i64,
+        /// Number of jobs to skip
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
     /// Search indexed transcripts for timestamped evidence
     Search {
+        /// Primary search query (no boolean OR; use --alternative or --match any)
         query: String,
+        /// Alternative query or phrase (repeatable; multi-word alternatives match as phrases)
         #[arg(long = "alternative")]
         alternatives: Vec<String>,
+        /// How to match primary query words: all, any, or phrase
         #[arg(long = "match", value_enum, default_value_t = CliMatch::All)]
         match_mode: CliMatch,
+        /// Token matching mode: exact, prefix, romanian, or substring
         #[arg(long, value_enum, default_value_t = CliWordMode::Exact)]
         word_mode: CliWordMode,
         /// Fold diacritics in romanian or substring word modes
         #[arg(long)]
         accent_insensitive: bool,
+        /// Require exact letter case (recommended for short acronyms like AI or SRI)
         #[arg(long)]
         case_sensitive: bool,
+        /// Enable bounded fuzzy and ASR-variant matching (split/joined tokens, edit distance 1-2)
         #[arg(long)]
-        video: Option<String>,
-        #[arg(long)]
-        source_id: Option<String>,
+        fuzzy: bool,
+        /// Restrict results to one or more video IDs or URLs (repeatable)
+        #[arg(long = "video")]
+        videos: Vec<String>,
+        /// Restrict results to one or more 64-hex source version IDs (repeatable)
+        #[arg(long = "source-id")]
+        source_ids: Vec<String>,
+        /// Restrict results to an exact channel name
         #[arg(long)]
         channel: Option<String>,
+        /// Restrict results to a BCP-47 language tag or prefix
         #[arg(long)]
         language: Option<String>,
+        /// Output format: full (array, default), standard, or compact
+        #[arg(long, value_enum, default_value_t = CliFormat::Full)]
+        format: CliFormat,
+        /// Maximum passages to return (1-100)
         #[arg(long, default_value_t = 20)]
         limit: i64,
+        /// Number of matching passages to skip
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
     /// Read segments overlapping [start, end) seconds in one source
     Context {
+        /// 64-hex source version ID
         source_id: String,
+        /// Interval start in seconds (inclusive)
         start: f64,
+        /// Interval end in seconds (exclusive, > start)
         end: f64,
+        /// Output format: full (array, default), standard, or compact
+        #[arg(long, value_enum, default_value_t = CliFormat::Full)]
+        format: CliFormat,
+        /// Maximum segments to return (1-100)
         #[arg(long, default_value_t = 100)]
         limit: i64,
+        /// Number of overlapping segments to skip
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
     /// Read a source's transcript in timestamp order
     Transcript {
+        /// 64-hex source version ID
         source_id: String,
+        /// Output format: full (array, default), standard, or compact
+        #[arg(long, value_enum, default_value_t = CliFormat::Full)]
+        format: CliFormat,
+        /// Maximum segments to return (1-100)
         #[arg(long, default_value_t = 100)]
         limit: i64,
+        /// Number of segments to skip
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
     /// Resolve a source_id:ordinal citation with full provenance
     Evidence {
+        /// Citation identifier in source_id:ordinal format
         evidence_id: String,
     },
     /// Run operator checks and bounded retention (JSON request)
     Maintenance {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Report workspace counters and instrumented operations (JSON request)
     Diagnostics {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Create, inspect, tick or stop an opt-in monitor (JSON request)
     Monitor {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Export citations or a saved set as a report (JSON request)
     ExportEvidence {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Check citation IDs, quotes, timestamps and context (JSON request)
     AuditCitations {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Read metadata changes after a cursor (JSON request)
     Events {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Send pending events to NOTIFICATION_URL (JSON request)
     Notify {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Retrieve by local vector similarity or hybrid rank (JSON request)
     SemanticSearch {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Find entities, statements, duplicates and conflicts in citations (JSON request)
     Analyze {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Align supplied diarization turns with one source (JSON request)
     SpeakerTurns {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Append a sourced interpretation to the findings ledger (JSON request)
     SubmitFinding {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Append an attributed review or withdrawal of a finding (JSON request)
     ReviewFinding {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Page findings and review history (JSON request)
     Findings {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Search, resolve IDs or page a saved result set (JSON request)
     ResearchResults {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Run, resume or cancel a bounded investigation (JSON request)
     Investigate {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Index 1–100 authorized local files under IMPORT_ROOT (JSON request)
     IngestBatch {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
     /// Create, claim, checkpoint or finish workspace tasks (JSON request)
     Coordinate {
+        /// JSON request payload or '-' for stdin
         request: String,
     },
 }
@@ -563,6 +700,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         Command::Ingest {
             video,
             file,
+            raw_text,
             track_id,
             origin,
             language,
@@ -586,6 +724,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 &origin,
                 IngestArgs {
                     file: file.as_deref(),
+                    raw_text: raw_text.as_deref(),
                     track_id: track_id.as_deref(),
                     language,
                     languages: langs,
@@ -610,7 +749,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             offset,
             view,
         } => {
-            let rows = app.sources.list_sources(
+            let (rows, total) = app.sources.list_sources_page(
                 video.as_deref(),
                 source_id.as_deref(),
                 extraction_method.as_deref(),
@@ -619,10 +758,16 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 limit,
                 offset,
             )?;
-            match view {
+            let next_offset = if offset + (rows.len() as i64) < total {
+                Some(offset + (rows.len() as i64))
+            } else {
+                None
+            };
+            let result = match view {
                 SourceView::Full => serde_json::to_value(rows).unwrap(),
                 SourceView::Summary => Value::Array(rows.iter().map(|s| s.summary()).collect()),
-            }
+            };
+            json!({"result": result, "total": total, "next_offset": next_offset})
         }
         Command::Languages {
             video,
@@ -693,53 +838,97 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             word_mode,
             accent_insensitive,
             case_sensitive,
-            video,
-            source_id,
+            fuzzy,
+            videos,
+            source_ids,
             channel,
             language,
+            format,
             limit,
             offset,
         } => {
             let lim = validate_limit(limit)?;
             let off = validate_offset(offset)?;
-            let alts = if alternatives.is_empty() {
+            if videos.len() > 100 {
+                return Err(Error::validation("Expected 1–100 videos"));
+            }
+            if source_ids.len() > 100 {
+                return Err(Error::validation("Expected 1–100 source_ids"));
+            }
+            let alt_vec: Vec<SearchAlternative> = alternatives
+                .into_iter()
+                .map(SearchAlternative::Text)
+                .collect();
+            let alts = if alt_vec.is_empty() {
                 None
             } else {
-                Some(alternatives.as_slice())
+                Some(alt_vec.as_slice())
+            };
+            let (video, videos_opt) = match videos.len() {
+                0 => (None, None),
+                1 => (Some(videos[0].as_str()), None),
+                _ => (None, Some(videos.as_slice())),
+            };
+            let (source_id, source_ids_opt) = match source_ids.len() {
+                0 => (None, None),
+                1 => (Some(source_ids[0].as_str()), None),
+                _ => (None, Some(source_ids.as_slice())),
             };
             let opts = SearchOptions {
-                video: video.as_deref(),
+                video,
                 channel: channel.as_deref(),
                 language: language.as_deref(),
-                source_id: source_id.as_deref(),
+                source_id,
+                source_ids: source_ids_opt,
                 match_mode: match_mode.into(),
                 word_mode: word_mode.into(),
                 alternatives: alts,
-                videos: None,
+                videos: videos_opt,
                 accent_insensitive,
                 case_sensitive,
+                fuzzy,
             };
-            serde_json::to_value(app.store.search(&query, &opts, lim, off)?).unwrap()
+            let rows = app.store.search(&query, &opts, lim, off)?;
+            match format {
+                CliFormat::Full => serde_json::to_value(rows).unwrap(),
+                CliFormat::Standard | CliFormat::Compact => {
+                    Value::Object(render(&rows, format.into()))
+                }
+            }
         }
         Command::Context {
             source_id,
             start,
             end,
+            format,
             limit,
             offset,
         } => {
             let lim = validate_limit(limit)?;
             let off = validate_offset(offset)?;
-            serde_json::to_value(app.store.context(&source_id, start, end, lim, off)?).unwrap()
+            let rows = app.store.context(&source_id, start, end, lim, off)?;
+            match format {
+                CliFormat::Full => serde_json::to_value(rows).unwrap(),
+                CliFormat::Standard | CliFormat::Compact => {
+                    Value::Object(render(&rows, format.into()))
+                }
+            }
         }
         Command::Transcript {
             source_id,
+            format,
             limit,
             offset,
         } => {
             let lim = validate_limit(limit)?;
             let off = validate_offset(offset)?;
-            serde_json::to_value(app.store.transcript(&source_id, lim, off)?).unwrap()
+            let rows = app.store.transcript(&source_id, lim, off)?;
+            match format {
+                CliFormat::Full => serde_json::to_value(rows).unwrap(),
+                CliFormat::Standard | CliFormat::Compact => {
+                    Value::Object(render(&rows, format.into()))
+                }
+            }
         }
         Command::Evidence { evidence_id } => {
             let row = app
@@ -829,4 +1018,32 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         Command::Mcp | Command::Remote | Command::Api { .. } | Command::Worker { .. } => unreachable!(),
     };
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn every_cli_option_has_help_description() {
+        let cmd = Cli::command();
+        for sub in cmd.get_subcommands() {
+            if sub.is_hide_set() {
+                continue;
+            }
+            for arg in sub.get_arguments() {
+                let id = arg.get_id().as_str();
+                if matches!(id, "help" | "version") {
+                    continue;
+                }
+                assert!(
+                    arg.get_help().is_some(),
+                    "CLI subcommand '{}' argument '{}' is missing a help description",
+                    sub.get_name(),
+                    id
+                );
+            }
+        }
+    }
 }

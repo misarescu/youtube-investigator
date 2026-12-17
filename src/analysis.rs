@@ -328,6 +328,7 @@ fn build_dictionary(entities: &[Entity]) -> Vec<EntityPattern> {
 
 struct PassageAnalysis {
     claim: Value,
+    has_mentions: bool,
     words: HashSet<String>,
     subject: HashSet<String>,
     speaker_key: (Option<String>, Option<String>),
@@ -339,6 +340,13 @@ struct PassageAnalysis {
     amounts: BTreeSet<String>,
 }
 
+struct RawMention {
+    start: usize,
+    end: usize,
+    text: String,
+    indices: Vec<usize>,
+}
+
 fn extract_passage(
     row: &Evidence,
     entities: &[Entity],
@@ -347,8 +355,7 @@ fn extract_passage(
     speakers: &HashMap<(String, Option<String>), String>,
 ) -> Result<PassageAnalysis> {
     let text = &row.text;
-    let mut mentions: Vec<(usize, Value)> = Vec::new();
-    let mut non_place_spans: Vec<(usize, usize)> = Vec::new();
+    let mut raw_mentions: Vec<RawMention> = Vec::new();
 
     let text_lower = text.to_lowercase();
     for pattern in dictionary {
@@ -366,19 +373,13 @@ fn extract_passage(
             let abs_end = offset + m.end();
             let ch_start = byte_to_char_offset(text, abs_start);
             let ch_end = byte_to_char_offset(text, abs_end);
-            mentions.push((
-                ch_start,
-                json!({
-                    "text": m.as_str(),
-                    "start": ch_start,
-                    "end": ch_end,
-                    "entity_indices": indices,
-                }),
-            ));
-            if indices.iter().any(|&i| entities[i].kind != "place") {
-                non_place_spans.push((ch_start, ch_end));
-            }
-            if mentions.len() > 100 {
+            raw_mentions.push(RawMention {
+                start: ch_start,
+                end: ch_end,
+                text: m.as_str().to_string(),
+                indices: indices.clone(),
+            });
+            if raw_mentions.len() > 2000 {
                 return Err(Error::validation(
                     "More than 100 entity mentions in one passage",
                 ));
@@ -389,8 +390,51 @@ fn extract_passage(
             offset = abs_end;
         }
     }
-    mentions.sort_by_key(|(s, _)| *s);
-    let mentions_json: Vec<Value> = mentions.into_iter().map(|(_, v)| v).collect();
+    raw_mentions.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut accepted: Vec<RawMention> = Vec::new();
+    for mut m in raw_mentions {
+        if let Some(existing) = accepted
+            .iter_mut()
+            .find(|a| a.start == m.start && a.end == m.end)
+        {
+            for idx in m.indices {
+                if !existing.indices.contains(&idx) {
+                    existing.indices.push(idx);
+                }
+            }
+            existing.indices.sort_unstable();
+            continue;
+        }
+        m.indices.retain(|idx| {
+            !accepted
+                .iter()
+                .any(|a| a.start <= m.start && m.end <= a.end && a.indices.contains(idx))
+        });
+        if m.indices.is_empty() {
+            continue;
+        }
+        m.indices.sort_unstable();
+        m.indices.dedup();
+        accepted.push(m);
+        if accepted.len() > 100 {
+            return Err(Error::validation(
+                "More than 100 entity mentions in one passage",
+            ));
+        }
+    }
+    let mut non_place_spans: Vec<(usize, usize)> = Vec::new();
+    let mut mentions_json: Vec<Value> = Vec::with_capacity(accepted.len());
+    for m in accepted {
+        if m.indices.iter().any(|&i| entities[i].kind != "place") {
+            non_place_spans.push((m.start, m.end));
+        }
+        mentions_json.push(json!({
+            "text": m.text,
+            "start": m.start,
+            "end": m.end,
+            "entity_indices": m.indices,
+        }));
+    }
 
     // Extract facts & build masked string
     let mut facts: Vec<(usize, Value)> = Vec::new();
@@ -474,6 +518,7 @@ fn extract_passage(
         .map(|(name, _)| *name)
         .unwrap_or("direct");
 
+    let has_mentions = !mentions_json.is_empty();
     let claim = json!({
         "evidence_id": row.evidence_id,
         "kind": kind,
@@ -506,6 +551,7 @@ fn extract_passage(
 
     Ok(PassageAnalysis {
         claim,
+        has_mentions,
         words,
         subject,
         speaker_key,
@@ -588,23 +634,39 @@ fn cluster_repeats(
         if texts.len() == 1 {
             clusters.push(json!({"kind": "exact", "evidence_ids": member_ids}));
         } else {
-            let scores = &comp_scores[&root];
-            let min_s = scores.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            clusters.push(json!({
-                "kind": "near",
-                "evidence_ids": member_ids,
-                "min_similarity": (min_s * 10_000.0).round() / 10_000.0,
-                "max_similarity": (max_s * 10_000.0).round() / 10_000.0,
-            }));
+            let folded: HashSet<String> =
+                members.iter().map(|&idx| casefold(&rows[idx].text)).collect();
+            if folded.len() == 1 {
+                clusters.push(json!({"kind": "exact_casefold", "evidence_ids": member_ids}));
+            } else {
+                let scores = &comp_scores[&root];
+                let min_s = scores.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                clusters.push(json!({
+                    "kind": "near",
+                    "evidence_ids": member_ids,
+                    "min_similarity": (min_s * 10_000.0).round() / 10_000.0,
+                    "max_similarity": (max_s * 10_000.0).round() / 10_000.0,
+                }));
+            }
         }
     }
     clusters
 }
 
-fn compact_claim(claim: &Value) -> Value {
+fn short_ref(eid: &str, src_index: &HashMap<&str, usize>) -> String {
+    if let Some((sid, ord)) = eid.split_once(':') {
+        if let Some(&idx) = src_index.get(sid) {
+            return format!("{idx}:{ord}");
+        }
+    }
+    eid.to_string()
+}
+
+fn compact_claim(claim: &Value, src_index: &HashMap<&str, usize>) -> Value {
     let mut out = Map::new();
-    out.insert("evidence_id".into(), claim["evidence_id"].clone());
+    let eid = claim["evidence_id"].as_str().unwrap_or("");
+    out.insert("evidence_id".into(), Value::String(short_ref(eid, src_index)));
     out.insert("kind".into(), claim["kind"].clone());
     for key in ["speaker", "mapped_speaker", "published_at", "facts", "mentions"] {
         let v = &claim[key];
@@ -768,9 +830,10 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
 
     let mut repeat_edges = Vec::new();
     let mut conflicts = Vec::new();
+    let folded_texts: Vec<String> = rows.iter().map(|r| casefold(&r.text)).collect();
     for i in 0..rows.len() {
         for j in (i + 1)..rows.len() {
-            if rows[i].text == rows[j].text {
+            if rows[i].text == rows[j].text || folded_texts[i] == folded_texts[j] {
                 repeat_edges.push((i, j, 1.0));
                 continue;
             }
@@ -801,21 +864,50 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
 
     let report = if request.format == "compact" {
         let compact = render(&rows, ResultFormat::Compact);
-        json!({
-            "method": "lexical-v1",
-            "format": "compact",
-            "verification_status": "unverified",
-            "partial": partial,
-            "sources": compact["sources"],
-            "videos": compact["videos"],
-            "evidence_columns": compact["columns"],
-            "evidence": compact["items"],
-            "entities": entities,
-            "claims": passages.iter().map(|p| compact_claim(&p.claim)).collect::<Vec<_>>(),
-            "timeline": timeline_json,
-            "repeated_quotes": repeats,
-            "potential_conflicts": conflicts,
-        })
+        let mut src_index: HashMap<&str, usize> = HashMap::new();
+        if let Some(sources) = compact.get("sources").and_then(Value::as_array) {
+            for (idx, s) in sources.iter().enumerate() {
+                if let Some(sid) = s.as_str() {
+                    src_index.insert(sid, idx);
+                }
+            }
+        }
+        let compact_claims: Vec<Value> = passages
+            .iter()
+            .filter(|p| p.has_mentions)
+            .map(|p| compact_claim(&p.claim, &src_index))
+            .collect();
+        let has_claim_dates = passages.iter().any(|p| !p.dates.is_empty());
+        let mut obj = Map::new();
+        obj.insert("method".into(), json!("lexical-v1"));
+        obj.insert("format".into(), json!("compact"));
+        obj.insert("verification_status".into(), json!("unverified"));
+        obj.insert("partial".into(), json!(partial));
+        obj.insert("sources".into(), compact["sources"].clone());
+        obj.insert("videos".into(), compact["videos"].clone());
+        obj.insert("evidence_columns".into(), compact["columns"].clone());
+        obj.insert("evidence".into(), compact["items"].clone());
+        obj.insert("entities".into(), json!(entities));
+        obj.insert("claims".into(), Value::Array(compact_claims));
+        if has_claim_dates {
+            let compact_timeline: Vec<Value> = timeline_json
+                .into_iter()
+                .map(|mut entry| {
+                    if let Some(eid) = entry
+                        .get("evidence_id")
+                        .and_then(Value::as_str)
+                        .map(|s| short_ref(s, &src_index))
+                    {
+                        entry["evidence_id"] = Value::String(eid);
+                    }
+                    entry
+                })
+                .collect();
+            obj.insert("timeline".into(), Value::Array(compact_timeline));
+        }
+        obj.insert("repeated_quotes".into(), json!(repeats));
+        obj.insert("potential_conflicts".into(), json!(conflicts));
+        Value::Object(obj)
     } else {
         json!({
             "method": "lexical-v1",
