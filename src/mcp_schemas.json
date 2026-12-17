@@ -4623,7 +4623,7 @@
   },
   {
     "name": "list_sources",
-    "description": "List active source versions with provenance and deadlines. Filter by ingestion date [after, before).",
+    "description": "List active source versions with provenance and deadlines. Filter by ingestion date [after, before). Use view='summary' for a compact inventory.",
     "inputSchema": {
       "properties": {
         "video": {
@@ -4706,6 +4706,16 @@
           "minimum": 0,
           "title": "Offset",
           "type": "integer"
+        },
+        "view": {
+          "default": "full",
+          "description": "'full' (default) returns provenance, chapters and deadlines. 'summary' returns only source_id, video_id, title, channel, language, languages and segments.",
+          "enum": [
+            "full",
+            "summary"
+          ],
+          "title": "View",
+          "type": "string"
         }
       },
       "title": "list_sourcesArguments",
@@ -4984,15 +4994,105 @@
           ],
           "title": "Source",
           "type": "object"
+        },
+        "SourceSummary": {
+          "description": "The slim list_sources view: identity, display labels, language tags and size only.",
+          "properties": {
+            "source_id": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Source Id",
+              "type": "string"
+            },
+            "video_id": {
+              "title": "Video Id",
+              "type": "string"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Title"
+            },
+            "channel": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Channel"
+            },
+            "language": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Language"
+            },
+            "languages": {
+              "anyOf": [
+                {
+                  "items": {
+                    "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8}){0,4}$",
+                    "type": "string"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Languages"
+            },
+            "segments": {
+              "title": "Segments",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "source_id",
+            "video_id",
+            "title",
+            "channel",
+            "language",
+            "languages",
+            "segments"
+          ],
+          "title": "SourceSummary",
+          "type": "object"
         }
       },
       "properties": {
         "result": {
-          "items": {
-            "$ref": "#/$defs/Source"
-          },
-          "title": "Result",
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Source"
+              },
+              "type": "array"
+            },
+            {
+              "items": {
+                "$ref": "#/$defs/SourceSummary"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Result"
         }
       },
       "required": [

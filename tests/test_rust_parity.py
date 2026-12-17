@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import secrets
 import socket
 import sqlite3
@@ -535,3 +536,136 @@ def test_rust_archived_contracts_v1_v2_replay_parity_with_python(tmp_path, archi
     py_out = asyncio.run(run_one(py_params))
     rs_out = asyncio.run(run_one(rs_params))
     assert rs_out == py_out
+
+
+def _serve_and_call(command, args, db, calls, text_content="pretty"):
+    params = StdioServerParameters(
+        command=command,
+        args=args,
+        env={
+            "YOUTUBE_PROVIDER": "fixture",
+            "EVIDENCE_DB": str(db),
+            "MCP_PROFILE": "complete",
+            "MCP_TEXT_CONTENT": text_content,
+        },
+    )
+
+    async def run():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            replies = []
+            for name, arguments in calls:
+                reply = await session.call_tool(name, arguments)
+                replies.append(
+                    (
+                        reply.isError,
+                        json.dumps(reply.structuredContent, ensure_ascii=False),
+                        [block.text for block in reply.content],
+                    )
+                )
+            return replies
+
+    return asyncio.run(run())
+
+
+def test_rust_python_export_audit_text_and_summary_parity(tmp_path):
+    """Exports, audit key order, list_sources summary, accent default and pretty text blocks match byte for byte."""
+    seed = tmp_path / "seed.sqlite3"
+    store = Store(seed)
+    receipt = store.save(
+        "abcdefghijk",
+        [
+            Segment(start=0.0, end=3.5, text='Bugetul primăriei și "asistenți" <b>&</b>'),
+            Segment(start=3.5, end=6.0, text="=SUM(A1) Primarii discută despre AI"),
+            Segment(start=6.0, end=9.25, text="\u200b+cmd J'ai un avis sur ai et primarie 😀"),
+        ],
+        Provenance(origin="Synthetic parity fixture", language="ro"),
+        chapters=[Chapter(start=0.0, title="Început")],
+    )
+    sid = receipt.source_id
+    ids = [f"{sid}:1", f"{sid}:2", f"{sid}:3"]
+    calls = [
+        ("export_evidence", {"request": {"evidence_ids": ids, "confirm": True, "format": fmt}})
+        for fmt in ("json", "jsonl", "csv", "markdown", "html", "graphml", "bundle")
+    ]
+    calls += [
+        (
+            "audit_citations",
+            {
+                "request": {
+                    "claims": [
+                        {"text": "gone", "citations": [{"evidence_id": f"{sid}:99"}]},
+                        {
+                            "text": "quoted",
+                            "citations": [{"evidence_id": ids[0], "quote": "Bugetul"}],
+                        },
+                        {"text": "plain", "citations": [{"evidence_id": ids[1], "start": 3.5}]},
+                        {"text": "bad", "citations": [{"evidence_id": ids[2], "quote": "nope"}]},
+                        {"text": "none", "citations": []},
+                    ]
+                }
+            },
+        ),
+        ("list_sources", {"view": "summary"}),
+        ("list_sources", {}),
+        ("find_evidence", {"query": "primărie", "word_mode": "romanian"}),
+        (
+            "find_evidence",
+            {"query": "primărie", "word_mode": "romanian", "accent_insensitive": True},
+        ),
+        ("find_evidence", {"query": "zzzzzz"}),
+        ("get_transcript", {"source_id": sid}),
+    ]
+    outputs = {}
+    for name, command, args in (
+        ("python", sys.executable, [str(ROOT / "server.py")]),
+        ("rust", str(RUST_MCP), []),
+    ):
+        db = tmp_path / f"{name}.sqlite3"
+        db.write_bytes(seed.read_bytes())
+        outputs[name] = _serve_and_call(command, args, db, calls)
+    for (name, _), py, rs in zip(calls, outputs["python"], outputs["rust"], strict=True):
+        assert not py[0], (name, py)
+        assert rs == py, name
+    romanian = json.loads(outputs["rust"][10][1])["result"]
+    assert len(romanian) == 1 and len(json.loads(outputs["rust"][11][1])["result"]) == 3
+    assert outputs["rust"][12][2] == []
+
+
+@pytest.mark.skipif(
+    not os.environ.get("RAW_PANEL_DUMPS"),
+    reason="Set RAW_PANEL_DUMPS to a directory of authorized raw panel dumps (*.txt)",
+)
+def test_rust_python_raw_panel_dump_parity(tmp_path):
+    """Opt-in: Rust and Python import every local raw panel dump identically, with and without duration."""
+    from youtube_investigator.parsers import parse_document
+
+    root = Path(os.environ["RAW_PANEL_DUMPS"])
+    dumps = sorted(root.glob("*.txt"))
+    assert dumps
+    for dump in dumps:
+        rows, _ = parse_document(dump.read_bytes(), "txt")
+        for duration in (None, rows[-1].start + 30):
+            want, want_chapters = parse_document(dump.read_bytes(), "txt", duration=duration)
+            env = {
+                "YOUTUBE_PROVIDER": "fixture",
+                "EVIDENCE_DB": str(tmp_path / f"{dump.stem}-{duration}.sqlite3"),
+                "IMPORT_ROOT": str(root),
+            }
+            args = ["ingest", dump.stem, dump.name, "--origin", "Raw panel parity"]
+            receipt = _run_cli(args + (["--duration", str(duration)] if duration else []), env)
+            got = []
+            while True:
+                page = _run_cli(
+                    ["transcript", receipt["source_id"], "--offset", str(len(got))], env
+                )
+                got += page
+                if len(page) < 100:
+                    break
+            source = _run_cli(["source", receipt["source_id"]], env)
+            assert [(r["start"], r["end"], r["text"], r.get("language")) for r in got] == [
+                (s.start, s.end, s.text, s.language) for s in want
+            ], dump.name
+            assert [(c["start"], c["title"]) for c in source["chapters"]] == [
+                (c.start, c.title) for c in want_chapters
+            ], dump.name

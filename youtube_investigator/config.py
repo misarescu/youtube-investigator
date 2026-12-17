@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     job_cpu_seconds: int = Field(0, ge=0, le=86400)
     max_queued_jobs: int = Field(1000, ge=1, le=100_000)
     mcp_profile: Literal["essential", "research", "complete"] = "complete"
-    mcp_text_content: Literal["pretty", "compact", "omit"] = "pretty"
+    mcp_text_content: Literal["pretty", "compact", "omit"] = "compact"
     reader_pool_size: int = Field(4, ge=1, le=32)
     agent_name: str = Field("local", min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.@-]+$")
     max_active_runs: int = Field(16, ge=1, le=256)

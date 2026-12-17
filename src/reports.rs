@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -6,10 +9,10 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::db::Store;
-use crate::error::{Error, Result};
+use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{
-    Evidence, citation_re, set_id_re, source_url, validate_limit, validate_offset,
-    validate_source_id,
+    Evidence, PyJson, citation_re, py_float_repr, py_json, set_id_re, source_url, validate_limit,
+    validate_offset, validate_source_id,
 };
 use crate::results::{json_size, load_set};
 use crate::sources;
@@ -94,8 +97,23 @@ fn canonical_value(v: &Value) -> Value {
     }
 }
 
+/// Python `json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))`.
 fn compact_sorted_json(value: &Value) -> String {
-    serde_json::to_string(&canonical_value(value)).unwrap_or_default()
+    py_json(&canonical_value(value), PyJson { compact: true, ensure_ascii: false })
+}
+
+/// Python `json.dumps(value, sort_keys=True)`: default separators and ASCII-only escapes.
+fn ascii_sorted_json(value: &Value) -> String {
+    py_json(&canonical_value(value), PyJson { compact: false, ensure_ascii: true })
+}
+
+/// Unicode general category C (control, format, surrogate, private use, unassigned),
+/// matching Python's `unicodedata.category(char).startswith("C")`.
+fn is_other_category(ch: char) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let mut buf = [0u8; 4];
+    RE.get_or_init(|| Regex::new(r"^\p{C}$").unwrap())
+        .is_match(ch.encode_utf8(&mut buf))
 }
 
 fn sha256_hex(content: &str) -> String {
@@ -113,7 +131,7 @@ fn safe_csv_cell(value: &Value) -> String {
                 {
                     return format!("'{s}");
                 }
-                if !ch.is_whitespace() && !ch.is_control() {
+                if !ch.is_whitespace() && !is_other_category(ch) {
                     break;
                 }
             }
@@ -132,8 +150,10 @@ fn render_csv(rows: &[Value]) -> Result<String> {
         ks.sort();
         ks
     };
+    // Python's csv module ends every record with CRLF.
     let mut wtr = csv::WriterBuilder::new()
         .quote_style(csv::QuoteStyle::Always)
+        .terminator(csv::Terminator::CRLF)
         .from_writer(Vec::new());
     wtr.write_record(&keys)
         .map_err(|e| Error::runtime(e.to_string()))?;
@@ -149,7 +169,8 @@ fn render_csv(rows: &[Value]) -> Result<String> {
     String::from_utf8(bytes).map_err(|e| Error::runtime(e.to_string()))
 }
 
-fn xml_escape(s: &str) -> String {
+/// Python's `html.escape(s, quote=True)`.
+fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -164,6 +185,21 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+/// ElementTree text escaping: only `&`, `<` and `>`.
+fn xml_text_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Byte-identical to Python's ElementTree output: source IDs are hex, so attributes need no escaping.
 fn render_graphml(rows: &[Evidence], row_vals: &[Value]) -> String {
     let mut out = String::from(
         "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\
@@ -176,22 +212,23 @@ fn render_graphml(rows: &[Evidence], row_vals: &[Value]) -> String {
             let rec = compact_sorted_json(&json!({"source_id": r.source_id}));
             out.push_str(&format!(
                 "<node id=\"s{}\"><data key=\"record\">{}</data></node>",
-                xml_escape(&r.source_id),
-                xml_escape(&rec)
+                html_escape(&r.source_id),
+                xml_text_escape(&rec)
             ));
         }
     }
     for (idx, rv) in row_vals.iter().enumerate() {
-        let rec = compact_sorted_json(rv);
+        // Python writes passage records with json.dumps(row, sort_keys=True).
+        let rec = ascii_sorted_json(rv);
         out.push_str(&format!(
             "<node id=\"p{idx}\"><data key=\"record\">{}</data></node>",
-            xml_escape(&rec)
+            xml_text_escape(&rec)
         ));
     }
     for (idx, r) in rows.iter().enumerate() {
         out.push_str(&format!(
             "<edge source=\"s{}\" target=\"p{idx}\" />",
-            xml_escape(&r.source_id)
+            html_escape(&r.source_id)
         ));
     }
     out.push_str("</graph></graphml>");
@@ -210,7 +247,12 @@ fn render_report(rows: &[Evidence], row_vals: &[Value], web: bool) -> String {
         vec![format!("# {title}\n")]
     };
     for (row, rv) in rows.iter().zip(row_vals.iter()) {
-        let heading = format!("{} ({}–{} s)", row.evidence_id, row.start, row.end);
+        let heading = format!(
+            "{} ({}–{} s)",
+            row.evidence_id,
+            py_float_repr(row.start),
+            py_float_repr(row.end)
+        );
         let url = &row.timestamp_url;
         let mut details_map = rv.as_object().cloned().unwrap_or_default();
         details_map.remove("text");
@@ -218,9 +260,9 @@ fn render_report(rows: &[Evidence], row_vals: &[Value], web: bool) -> String {
         if web {
             output.push(format!(
                 "<h2><a href=\"{}\">{heading}</a></h2><pre>{}</pre><pre>{}</pre>",
-                xml_escape(url),
-                xml_escape(&row.text),
-                xml_escape(&details)
+                html_escape(url),
+                html_escape(&row.text),
+                html_escape(&details)
             ));
         } else {
             let literal = format!("{}\n\n{details}", row.text)
@@ -253,7 +295,9 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
         req.format.as_str(),
         "json" | "jsonl" | "csv" | "markdown" | "html" | "graphml" | "bundle"
     ) {
-        return Err(Error::validation("Unsupported export format"));
+        return Err(Error::validation(
+            "Unsupported export format: expected one of json, jsonl, csv, markdown, html, graphml, bundle",
+        ));
     }
     let limit = validate_limit(req.limit)?;
     let offset = validate_offset(req.offset)?;
@@ -263,7 +307,7 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
 
     let (ids, partial) = if let Some(ref sid) = req.set_id {
         if !set_id_re().is_match(sid) {
-            return Err(Error::validation("Invalid set_id"));
+            return Err(Error::invalid_hex_id("set_id"));
         }
         load_set(store, sid)?
     } else {
@@ -275,7 +319,7 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
         let mut dedup = Vec::new();
         for cid in raw {
             if !citation_re().is_match(&cid) {
-                return Err(Error::validation("Invalid citation"));
+                return Err(Error::validation(EVIDENCE_ID_ERROR));
             }
             if seen.insert(cid.clone()) {
                 dedup.push(cid);
@@ -403,7 +447,7 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
         }
         for cit in &claim.citations {
             if !citation_re().is_match(&cit.evidence_id) {
-                return Err(Error::validation("Invalid citation"));
+                return Err(Error::validation(EVIDENCE_ID_ERROR));
             }
             if let Some(ref sid) = cit.source_id {
                 validate_source_id(sid)?;
@@ -442,8 +486,8 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
     let mut stmt = db.prepare(&sql)?;
 
     let mut out_claims = Vec::with_capacity(req.claims.len());
+    // Python's dict(Counter(...)) keeps first-seen order; serde_json's preserve_order Map does too.
     let mut counts: Map<String, Value> = Map::new();
-    let mut count_map: HashMap<&'static str, usize> = HashMap::new();
 
     for (index, claim) in req.claims.iter().enumerate() {
         let mut cit_results = Vec::with_capacity(claim.citations.len());
@@ -549,15 +593,13 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
             .into_iter()
             .find(|s| statuses.contains(s))
             .unwrap_or("uncited");
-        *count_map.entry(claim_status).or_insert(0) += 1;
+        let seen = counts.get(claim_status).and_then(Value::as_u64).unwrap_or(0);
+        counts.insert(claim_status.to_string(), json!(seen + 1));
         out_claims.push(json!({
             "index": index,
             "status": claim_status,
             "citations": cit_results,
         }));
-    }
-    for (k, v) in count_map {
-        counts.insert(k.to_string(), json!(v));
     }
     Ok(json!({
         "claims": out_claims,

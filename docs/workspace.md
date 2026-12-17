@@ -85,9 +85,10 @@ original quotation and a clickable short timestamp `url` (`https://youtu.be/{vid
 alongside a parallel `videos` array aligned with `sources`. Resolve
 `sources[index] + ":" + ordinal` using `get_evidence` only when full provenance
 is needed. Standard includes timestamps, citation, origin and selected
-metadata. Full returns complete records. Ranking is unchanged. Set
-`MCP_TEXT_CONTENT=compact` or `MCP_TEXT_CONTENT=omit` on the MCP server to
-reduce or skip the duplicate text copy when clients read `structuredContent`.
+metadata. Full returns complete records. Ranking is unchanged. The MCP server
+sends the duplicate text copy as minified JSON by default
+(`MCP_TEXT_CONTENT=compact`); set `MCP_TEXT_CONTENT=omit` to skip it when
+clients read `structuredContent`.
 The smaller of `max_bytes` (default 262144) and four times `max_tokens` limits
 minified JSON for the result object only, not the surrounding protocol, tool
 schemas, CLI indentation or workflow metadata. This is a byte-based token

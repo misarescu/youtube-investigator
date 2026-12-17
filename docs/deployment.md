@@ -51,7 +51,7 @@ Settings are read from the process environment (see [.env.example](../.env.examp
 - Transcripts: `MAX_TRANSCRIPT_BYTES=8388608` (8 MiB), `MAX_SEGMENTS=100000`
 - Media: `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`
 - Provider: `YOUTUBE_CACHE_SECONDS=300`, `YOUTUBE_REQUESTS_PER_MINUTE=30`, `DISCOVERY_DAILY_BUDGET=100` (OAuth responses bypass cache)
-- MCP & concurrency: `MCP_PROFILE=complete`, `MCP_TEXT_CONTENT=pretty`, `READER_POOL_SIZE=4` (`8` in remote mode), `REMOTE_WAL=false`
+- MCP & concurrency: `MCP_PROFILE=complete`, `MCP_TEXT_CONTENT=compact`, `READER_POOL_SIZE=4` (`8` in remote mode), `REMOTE_WAL=false`
 
 Back up existing databases with SQLite's backup API before upgrading. Opening an older database (schemas 0–11) performs a one-way transactional upgrade to schema 12 without altering existing source hashes or citations. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
 

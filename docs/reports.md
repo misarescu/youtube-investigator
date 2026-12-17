@@ -47,10 +47,17 @@ in seconds, and a YouTube link rounded down to whole seconds.
 | json (default) | Full evidence records in a JSON array |
 | jsonl | One full JSON object per line, including a final LF |
 | bundle | JSON containing a versioned manifest and two UTF-8 strings under `files`, `evidence.jsonl` and `citations.json` |
-| csv | Quoted fields with a protective apostrophe on potential formulas. Import as text and use JSON for exact text recovery. |
-| markdown | Timestamp links and indented literal blocks for CommonMark readers |
-| html | Escaped text with a restrictive content security policy, no external assets and only generated timestamp links |
-| graphml | Directed edges from version nodes to passage nodes. The `record` attribute contains JSON. |
+| csv | Quoted fields with a protective apostrophe on potential formulas, CRLF line endings (RFC 4180). Import as text and use JSON for exact text recovery. |
+| markdown | Timestamp links and indented literal blocks for CommonMark readers. Times print as decimals, e.g. `142.0–152.0 s`. |
+| html | Escaped text (`&`, `<`, `>`, `"` and `'`) with a restrictive content security policy, no external assets and only generated timestamp links. Times print as in markdown. |
+| graphml | Directed edges from version nodes to passage nodes. The `record` attribute contains JSON; passage records use sorted keys and `\uXXXX` escapes for non-ASCII. XML text escapes only `&`, `<` and `>`. |
+
+The byte format of every export is stable and identical between the Rust runtime and the
+Python package, so the same records produce the same `sha256` from either. The format
+follows v0.13: CSV rows end in CRLF; markdown and HTML print floating-point seconds with
+at least one decimal (`142.0`, Python `repr`); GraphML leaves quotes unescaped in element
+text. A change to any export byte is a breaking change and must be called out in the
+release notes. `tests/test_rust_parity.py` compares all seven formats byte for byte.
 
 Hashes cover exact bytes before transport encoding. The same ordered page and
 stored records reproduce the same bundle. Reimporting into a fresh database can

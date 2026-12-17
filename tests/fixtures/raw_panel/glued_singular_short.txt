@@ -1,0 +1,3 @@
+0:011 secondsoup is hot
+1:011 minute, 1 secondsoup is cold
+1:00:011 hour, 1 secondsoup is gone

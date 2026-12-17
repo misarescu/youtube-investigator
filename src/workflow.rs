@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::db::Store;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, check_range, parse_json};
 use crate::evidence::{id_re, set_id_re, validate_origin};
 use crate::ingestion::{IngestArgs, Investigator};
 use crate::providers::{Discovery, validate_channel_ref, validate_track_id};
@@ -72,15 +72,12 @@ fn now_unix() -> f64 {
 
 pub fn validate_run_request(raw: &Value) -> Result<RunRequest> {
     let mut req: RunRequest =
-        serde_json::from_value(raw.clone()).map_err(|e| Error::validation(e.to_string()))?;
-    if !(1..=1_000_000).contains(&req.daily_budget)
-        || !(1..=50).contains(&req.page_size)
-        || !(1..=100).contains(&req.max_videos)
-        || !(1..=20).contains(&req.steps)
-        || !(1..=120).contains(&req.seconds)
-    {
-        return Err(Error::validation("Run parameters out of bounds"));
-    }
+        parse_json(raw.clone(), "request")?;
+    check_range("daily_budget", req.daily_budget, 1, 1_000_000)?;
+    check_range("page_size", req.page_size, 1, 50)?;
+    check_range("max_videos", req.max_videos, 1, 100)?;
+    check_range("steps", req.steps, 1, 20)?;
+    check_range("seconds", req.seconds, 1, 120)?;
     if req.authorized_tracks.len() > 100 {
         return Err(Error::validation("At most 100 authorized_tracks"));
     }
@@ -98,7 +95,7 @@ pub fn validate_run_request(raw: &Value) -> Result<RunRequest> {
     }
     if let Some(ref rid) = req.run_id {
         if !set_id_re().is_match(rid) {
-            return Err(Error::validation("Invalid run_id"));
+            return Err(Error::invalid_hex_id("run_id"));
         }
         if let Some(obj) = raw.as_object() {
             for k in obj.keys() {

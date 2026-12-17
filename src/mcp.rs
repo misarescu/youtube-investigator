@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::analysis::{AnalysisRequest, analyze};
 use crate::config::{McpProfile, Role, TextContentMode};
 use crate::coordination::coordinate;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, parse_json};
 use crate::events::{EventRequest, events};
 use crate::evidence::{Chapter, Segment};
 use crate::findings::{Finding, FindingQuery, Review, findings, review_finding, submit_finding};
@@ -194,9 +194,20 @@ fn opt_str_vec(args: &Map<String, Value>, key: &str) -> Result<Option<Vec<String
 }
 
 fn req_object<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a Value> {
-    args.get(key)
-        .filter(|v| v.is_object())
-        .ok_or_else(|| Error::validation(format!("Missing required object parameter '{key}'")))
+    args.get(key).filter(|v| v.is_object()).ok_or_else(|| {
+        Error::validation(format!(
+            "Missing required object parameter '{key}': pass fields inside {{\"{key}\": {{...}}}}"
+        ))
+    })
+}
+
+/// `start_investigation` takes top-level fields; also accept the `{"request": {...}}` wrapper
+/// that `investigate`, `research_results` and `monitor` use, when it is the only argument.
+fn top_level_fields(args: &Map<String, Value>) -> &Map<String, Value> {
+    match args.get("request") {
+        Some(Value::Object(inner)) if args.len() == 1 => inner,
+        _ => args,
+    }
 }
 
 fn parse_match_mode(args: &Map<String, Value>) -> Result<MatchMode> {
@@ -223,66 +234,57 @@ fn parse_word_mode(args: &Map<String, Value>) -> Result<WordMode> {
 fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>) -> Result<Value> {
     match name {
         "diagnostics" => {
-            let req: DiagnosticsRequest = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: DiagnosticsRequest = parse_json(req_object(args, "request")?.clone(), "request")?;
             diagnostics(&app.store, req)
         }
         "monitor" => monitor(app, req_object(args, "request")?),
         "export_evidence" => {
-            let req: ExportRequest = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: ExportRequest = parse_json(req_object(args, "request")?.clone(), "request")?;
             export_evidence(&app.store, req)
         }
         "audit_citations" => {
-            let req: AuditRequest = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: AuditRequest = parse_json(req_object(args, "request")?.clone(), "request")?;
             audit_citations(&app.store, req)
         }
         "events" => {
-            let req: EventRequest = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: EventRequest = parse_json(req_object(args, "request")?.clone(), "request")?;
             events(&app.store, req)
         }
         "semantic_search" => {
-            let req: SemanticRequest = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: SemanticRequest = parse_json(req_object(args, "request")?.clone(), "request")?;
             semantic_search(&app.store, req)
         }
         "analyze" => {
-            let req: AnalysisRequest = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: AnalysisRequest = parse_json(req_object(args, "request")?.clone(), "request")?;
             analyze(&app.store, req)
         }
         "speaker_turns" => {
-            let req: SpeakerRequest = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: SpeakerRequest = parse_json(req_object(args, "request")?.clone(), "request")?;
             speaker_turns(&app.store, req)
         }
         "submit_finding" => {
-            let req: Finding = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: Finding = parse_json(req_object(args, "request")?.clone(), "request")?;
             submit_finding(&app.store, req, &app.settings.agent_name)
         }
         "review_finding" => {
-            let req: Review = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: Review = parse_json(req_object(args, "request")?.clone(), "request")?;
             review_finding(&app.store, req, &app.settings.agent_name)
         }
         "findings" => {
-            let req: FindingQuery = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: FindingQuery = parse_json(req_object(args, "request")?.clone(), "request")?;
             findings(&app.store, req)
         }
         "investigate" => investigate(app, req_object(args, "request")?),
         "coordinate" => coordinate(&app.store, req_object(args, "request")?, &app.settings.agent_name),
         "research_results" => {
-            let req: ResultRequest = serde_json::from_value(req_object(args, "request")?.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let req: ResultRequest = parse_json(req_object(args, "request")?.clone(), "request")?;
             research_results(&app.store, req, None, None)
         }
         "start_investigation" => {
-            let queries = opt_str_vec(args, "queries")?
-                .ok_or_else(|| Error::validation("Missing queries"))?;
+            let args = top_level_fields(args);
+            let queries = opt_str_vec(args, "queries")?.ok_or_else(|| {
+                Error::validation("Missing required parameter 'queries' (a list of 1–20 strings)")
+            })?;
             let daily_budget = opt_i64(args, "daily_budget", 10)?;
             let page_size = opt_i64(args, "page_size", 10)? as usize;
             let inv = app.investigations.start(
@@ -358,8 +360,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             let chapters: Option<Vec<Chapter>> = match args.get("chapters") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(
-                    serde_json::from_value(v.clone())
-                        .map_err(|e| Error::validation(e.to_string()))?,
+                    parse_json(v.clone(), "chapters")?,
                 ),
             };
             let receipt = app.ingest(
@@ -384,21 +385,18 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
         }
         "ingest_batch" => {
             let req: BatchIngestRequest =
-                serde_json::from_value(req_object(args, "request")?.clone())
-                    .map_err(|e| Error::validation(e.to_string()))?;
+                parse_json(req_object(args, "request")?.clone(), "request")?;
             app.ingest_batch(req)
         }
         "ingest_transcript" => {
             let segs_val = args
                 .get("segments")
                 .ok_or_else(|| Error::validation("Missing segments"))?;
-            let segments: Vec<Segment> = serde_json::from_value(segs_val.clone())
-                .map_err(|e| Error::validation(e.to_string()))?;
+            let segments: Vec<Segment> = parse_json(segs_val.clone(), "segments")?;
             let chapters: Option<Vec<Chapter>> = match args.get("chapters") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(
-                    serde_json::from_value(v.clone())
-                        .map_err(|e| Error::validation(e.to_string()))?,
+                    parse_json(v.clone(), "chapters")?,
                 ),
             };
             let receipt = app.ingest(
@@ -429,6 +427,11 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(json!({"result": rows}))
         }
         "list_sources" => {
+            let summary = match opt_str(args, "view")? {
+                None | Some("full") => false,
+                Some("summary") => true,
+                Some(_) => return Err(Error::validation("Expected view full or summary")),
+            };
             let rows = app.sources.list_sources(
                 opt_str(args, "video")?,
                 opt_str(args, "source_id")?,
@@ -438,6 +441,10 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                 opt_i64(args, "limit", 20)?,
                 opt_i64(args, "offset", 0)?,
             )?;
+            if summary {
+                let slim: Vec<Value> = rows.iter().map(crate::sources::Source::summary).collect();
+                return Ok(json!({"result": slim}));
+            }
             Ok(json!({"result": rows}))
         }
         "get_source" => {
@@ -557,6 +564,22 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
     }
 }
 
+/// Tools whose Python implementation returns a list, wrapped as `{"result": [...]}` in structuredContent.
+const LIST_TOOLS: &[&str] = &[
+    "list_caption_tracks",
+    "list_languages",
+    "list_sources",
+    "list_jobs",
+    "get_transcript",
+    "find_evidence",
+    "search_transcripts",
+    "get_context",
+];
+
+fn text_block(text: serde_json::Result<String>) -> Value {
+    json!({"type": "text", "text": text.unwrap_or_default()})
+}
+
 pub fn call_tool(
     app: &Investigator,
     allowed: Option<&HashSet<&str>>,
@@ -580,14 +603,15 @@ pub fn call_tool(
         Ok(structured) => {
             let content = match app.settings.mcp_text_content {
                 TextContentMode::Omit => Vec::new(),
-                TextContentMode::Compact => vec![json!({
-                    "type": "text",
-                    "text": serde_json::to_string(&structured).unwrap_or_default(),
-                })],
-                TextContentMode::Pretty => vec![json!({
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&structured).unwrap_or_default(),
-                })],
+                TextContentMode::Compact => vec![text_block(serde_json::to_string(&structured))],
+                // v0.13 (FastMCP) layout: one block per item for list-returning tools, none when empty.
+                TextContentMode::Pretty => match structured.get("result") {
+                    Some(Value::Array(items)) if LIST_TOOLS.contains(&name) => items
+                        .iter()
+                        .map(|item| text_block(serde_json::to_string_pretty(item)))
+                        .collect(),
+                    _ => vec![text_block(serde_json::to_string_pretty(&structured))],
+                },
             };
             json!({
                 "content": content,

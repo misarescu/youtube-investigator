@@ -26,6 +26,7 @@ from .results import ResultRequest, research_results
 from .search import Match, WordMode
 from .semantic import SemanticRequest
 from .semantic import semantic_search as run_semantic_search
+from .sources import SourceSummary
 from .speakers import SpeakerRequest
 from .speakers import speaker_turns as run_speaker_turns
 from .worker import supervise
@@ -67,14 +68,65 @@ REQUESTS = {
 }
 
 
+COMMAND_HELP = {
+    "discover": "Discover videos by keyword and/or channel (uses provider quota)",
+    "start-investigation": "Save 1–20 queries without dispatch",
+    "resume-investigation": "Attempt one discovery page",
+    "investigation-status": "Inspect progress and matching IDs",
+    "metadata": "Fetch untrusted public metadata for a video URL or ID",
+    "tracks": "List caption tracks available with the configured authorization",
+    "comments": "Read a page of untrusted public top-level comments",
+    "ingest": "Index one authorized local file (under IMPORT_ROOT) or caption track",
+    "sources": "List active source versions (--view summary for a compact inventory)",
+    "languages": "Count active segments by language tag",
+    "source": "Inspect one active source version",
+    "set-languages": "Set multi-language BCP-47 tags on an existing source",
+    "refresh-source": "Refresh a source before it expires",
+    "delete-source": "Permanently delete one source version (requires --confirm)",
+    "expire-sources": "Preview expired IDs unless --apply is given",
+    "submit-job": "Queue authorized local media for transcription",
+    "acquire-audio": "Queue a rights-holder archive recording",
+    "job-status": "Read a job's status, failure or completed source ID",
+    "cancel-job": "Cancel queued or running work",
+    "retry-job": "Requeue a failed job with its original input",
+    "jobs": "Page transcription jobs newest first",
+    "worker": "Run the local transcription worker",
+    "search": "Search indexed transcripts for timestamped evidence",
+    "context": "Read segments overlapping [start, end) seconds in one source",
+    "transcript": "Read a source's transcript in timestamp order",
+    "evidence": "Resolve a source_id:ordinal citation with full provenance",
+    "maintenance": "Run operator checks and bounded retention (JSON request)",
+    "diagnostics": "Report workspace counters and instrumented operations (JSON request)",
+    "monitor": "Create, inspect, tick or stop an opt-in monitor (JSON request)",
+    "export-evidence": "Export citations or a saved set as a report (JSON request)",
+    "audit-citations": "Check citation IDs, quotes, timestamps and context (JSON request)",
+    "events": "Read metadata changes after a cursor (JSON request)",
+    "notify": "Send pending events to NOTIFICATION_URL (JSON request)",
+    "semantic-search": "Retrieve by local vector similarity or hybrid rank (JSON request)",
+    "analyze": "Find entities, statements, duplicates and conflicts in citations (JSON request)",
+    "speaker-turns": "Align supplied diarization turns with one source (JSON request)",
+    "submit-finding": "Append a sourced interpretation to the findings ledger (JSON request)",
+    "review-finding": "Append an attributed review or withdrawal of a finding (JSON request)",
+    "findings": "Page findings and review history (JSON request)",
+    "research-results": "Search, resolve IDs or page a saved result set (JSON request)",
+    "investigate": "Run, resume or cancel a bounded investigation (JSON request)",
+    "ingest-batch": "Index 1–100 authorized local files under IMPORT_ROOT (JSON request)",
+    "coordinate": "Create, claim, checkpoint or finish workspace tasks (JSON request)",
+}
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
         prog="yt-investigator", description="Local YouTube evidence index"
     )
-    commands = root.add_subparsers(dest="command", required=True)
-    discover = commands.add_parser("discover")
+    commands = root.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def command(name: str) -> argparse.ArgumentParser:
+        return commands.add_parser(name, help=COMMAND_HELP[name], description=COMMAND_HELP[name])
+
+    discover = command("discover")
     discover.add_argument("query", nargs="?")
-    start = commands.add_parser("start-investigation", help="Save 1–20 queries without dispatch")
+    start = command("start-investigation")
     start.add_argument("queries", nargs="+")
     start.add_argument("--daily-budget", type=int, default=10)
     start.add_argument("--page-size", type=int, default=10)
@@ -82,20 +134,20 @@ def parser() -> argparse.ArgumentParser:
         action.add_argument("--channel-id")
         action.add_argument("--published-after")
         action.add_argument("--published-before")
-    resume = commands.add_parser("resume-investigation", help="Attempt one discovery page")
-    status = commands.add_parser("investigation-status", help="Inspect progress and matching IDs")
+    resume = command("resume-investigation")
+    status = command("investigation-status")
     for action in (resume, status):
         action.add_argument("investigation_id")
     status.add_argument("--limit", type=int, default=20)
     status.add_argument("--offset", type=int, default=0)
-    comments = commands.add_parser("comments")
+    comments = command("comments")
     for action in (discover, comments):
         action.add_argument("--page-token")
         action.add_argument("--limit", type=int, default=10)
-    ingest = commands.add_parser("ingest")
+    ingest = command("ingest")
     for action in (
-        commands.add_parser("metadata"),
-        commands.add_parser("tracks"),
+        command("metadata"),
+        command("tracks"),
         comments,
         ingest,
     ):
@@ -119,47 +171,49 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Opt out of automatic 30-day expiry on enriched local imports (never live captions)",
     )
-    inventory = commands.add_parser("sources")
-    languages = commands.add_parser("languages", help="Count active segments by language tag")
+    inventory = command("sources")
+    languages = command("languages")
     languages.add_argument("--video")
     languages.add_argument("--source-id")
     for option in ("video", "source-id", "extraction-method", "added-after", "added-before"):
         inventory.add_argument("--" + option)
+    inventory.add_argument(
+        "--view",
+        choices=("full", "summary"),
+        default="full",
+        help="summary lists only IDs, title, channel, language tags and segment counts",
+    )
     for name in ("source", "refresh-source", "delete-source"):
-        action = commands.add_parser(name)
+        action = command(name)
         action.add_argument("source_id")
         if name == "delete-source":
             action.add_argument("--confirm", action="store_true")
-    set_langs = commands.add_parser(
-        "set-languages", help="Set multi-language BCP-47 tags on an existing source"
-    )
+    set_langs = command("set-languages")
     set_langs.add_argument("source_id")
     set_langs.add_argument("languages", nargs="+")
-    expiry = commands.add_parser(
-        "expire-sources", help="Preview expired IDs unless --apply is given"
-    )
+    expiry = command("expire-sources")
     expiry.add_argument("--apply", dest="dry_run", action="store_false")
     expiry.add_argument("--limit", type=int, default=100)
-    submit = commands.add_parser("submit-job")
+    submit = command("submit-job")
     submit.add_argument("video")
     submit.add_argument("file")
     submit.add_argument("--origin", required=True)
     submit.add_argument("--language")
-    acquire = commands.add_parser("acquire-audio", help="Queue a rights-holder archive recording")
+    acquire = command("acquire-audio")
     acquire.add_argument("video")
     acquire.add_argument("--language")
     for action in (submit, acquire):
         action.add_argument("--priority", type=int, default=0)
     acquire.add_argument("--confirm", action="store_true", help="Confirm permission to transcribe")
     for name in ("job-status", "cancel-job", "retry-job"):
-        commands.add_parser(name).add_argument("job_id")
-    jobs = commands.add_parser("jobs")
+        command(name).add_argument("job_id")
+    jobs = command("jobs")
     jobs.add_argument("--state")
     for action in (jobs, inventory, languages):
         action.add_argument("--limit", type=int, default=20)
         action.add_argument("--offset", type=int, default=0)
-    commands.add_parser("worker").add_argument("--once", action="store_true")
-    search = commands.add_parser("search")
+    command("worker").add_argument("--once", action="store_true")
+    search = command("search")
     search.add_argument("query")
     search.add_argument(
         "--alternative",
@@ -191,8 +245,8 @@ def parser() -> argparse.ArgumentParser:
     )
     for key in ("video", "source-id", "channel", "language"):
         search.add_argument("--" + key)
-    context = commands.add_parser("context")
-    transcript = commands.add_parser("transcript")
+    context = command("context")
+    transcript = command("transcript")
     for action in (context, transcript):
         action.add_argument("source_id")
     for key in ("start", "end"):
@@ -200,9 +254,9 @@ def parser() -> argparse.ArgumentParser:
     for action in (search, context, transcript):
         action.add_argument("--limit", type=int, default=20 if action is search else 100)
         action.add_argument("--offset", type=int, default=0)
-    commands.add_parser("evidence").add_argument("evidence_id")
+    command("evidence").add_argument("evidence_id")
     for name in REQUESTS:
-        commands.add_parser(name).add_argument("request", help="JSON request or - for stdin")
+        command(name).add_argument("request", help="JSON request or - for stdin")
     return root
 
 
@@ -226,7 +280,11 @@ def run(args: argparse.Namespace):
         case "languages":
             return [item.model_dump() for item in app.sources.list_languages(**params)]
         case "sources":
-            return [source.model_dump() for source in app.sources.list_sources(**params)]
+            view = params.pop("view")
+            rows = app.sources.list_sources(**params)
+            if view == "summary":
+                return [SourceSummary.of(source).model_dump() for source in rows]
+            return [source.model_dump() for source in rows]
         case "source":
             return app.sources.inspect(**params).model_dump()
         case "set-languages":

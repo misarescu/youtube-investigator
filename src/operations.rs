@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::db::Store;
 use crate::error::{Error, Result};
+use crate::evidence::py_float_repr;
 use crate::results::json_size;
 
 const COUNTERS: &[&str] = &[
@@ -355,7 +356,8 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
     let mut total_dict_bytes = 0i64;
     let mut total_saved_bytes = 0i64;
     let mut total_elapsed = 0.0f64;
-    let mut max_ms = 0.0f64;
+    // Python keeps SQLite's types: coalesce(..., 0) is INTEGER 0 when an operation has no timings.
+    let mut max_ms = json!(0);
     {
         let mut stmt = db.prepare(
             "SELECT operation,count(*) attempts, sum(outcome='error') failures, \
@@ -372,9 +374,9 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, f64>(4)?,
-                r.get::<_, f64>(5)?,
-                r.get::<_, f64>(6)?,
+                sql_number(r.get(4)?),
+                sql_number(r.get(5)?),
+                sql_number(r.get(6)?),
                 r.get::<_, i64>(7)?,
                 r.get::<_, i64>(8)?,
             ))
@@ -384,9 +386,10 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
             total_attempts += att;
             total_failures += fail;
             total_completed += comp;
-            total_elapsed += el;
-            if mx_ms > max_ms {
-                max_ms = mx_ms;
+            total_elapsed += el.as_f64().unwrap_or(0.0);
+            // Like Python's max(): keep the first maximal value and its type.
+            if mx_ms.as_f64().unwrap_or(0.0) > max_ms.as_f64().unwrap_or(0.0) {
+                max_ms = mx_ms.clone();
             }
             total_dict_bytes += dbytes;
             total_saved_bytes += sbytes;
@@ -410,7 +413,7 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
     values.insert("saved_bytes".into(), json!(total_saved_bytes));
     let mean_ms = ((total_elapsed / (total_completed.max(1) as f64)) * 1000.0).round() / 1000.0;
     values.insert("latency_mean_ms".into(), json!(mean_ms));
-    values.insert("latency_max_ms".into(), json!(max_ms));
+    values.insert("latency_max_ms".into(), max_ms);
     values.insert(
         "estimated_response_tokens".into(),
         json!(total_dict_bytes / 4),
@@ -425,7 +428,11 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
         keys.sort();
         let mut content = String::new();
         for k in keys {
-            content.push_str(&format!("youtube_investigator_{k} {}\n", values[k]));
+            let value = match &values[k] {
+                Value::Number(n) if n.is_f64() => py_float_repr(n.as_f64().unwrap_or(0.0)),
+                other => other.to_string(),
+            };
+            content.push_str(&format!("youtube_investigator_{k} {value}\n"));
         }
         return Ok(json!({"content": content}));
     }
@@ -440,4 +447,13 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
             YouTube reservations use the last stored Pacific day. Local usage counts retained \
             completed media jobs and live worker slots, without pricing or CPU-time estimates.",
     }))
+}
+
+/// Convert an SQLite aggregate to JSON without turning INTEGER results into floats.
+fn sql_number(value: rusqlite::types::Value) -> Value {
+    match value {
+        rusqlite::types::Value::Integer(i) => json!(i),
+        rusqlite::types::Value::Real(f) => json!(f),
+        _ => json!(0),
+    }
 }

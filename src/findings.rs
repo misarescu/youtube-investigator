@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::db::Store;
-use crate::error::{Error, Result};
+use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{citation_re, set_id_re, validate_limit, validate_offset};
 use crate::sources;
 
@@ -113,7 +113,7 @@ pub fn submit_finding(store: &Store, req: Finding, actor: &str) -> Result<Value>
     let mut seen = HashSet::new();
     for cid in &req.evidence_ids {
         if !citation_re().is_match(cid) {
-            return Err(Error::validation("Invalid citation"));
+            return Err(Error::validation(EVIDENCE_ID_ERROR));
         }
         if !seen.insert(cid.as_str()) {
             return Err(Error::validation("Duplicate evidence reference"));
@@ -196,7 +196,7 @@ pub fn submit_finding(store: &Store, req: Finding, actor: &str) -> Result<Value>
 
 pub fn review_finding(store: &Store, req: Review, actor: &str) -> Result<Value> {
     if !set_id_re().is_match(&req.finding_id) {
-        return Err(Error::validation("Invalid finding_id"));
+        return Err(Error::invalid_hex_id("finding_id"));
     }
     if !matches!(
         req.axis.as_str(),
@@ -272,7 +272,7 @@ pub fn findings(store: &Store, req: FindingQuery) -> Result<Value> {
     )];
     if let Some(ref fid) = req.finding_id {
         if !set_id_re().is_match(fid) {
-            return Err(Error::validation("Invalid finding_id"));
+            return Err(Error::invalid_hex_id("finding_id"));
         }
         clauses.push("f.id=?".into());
         params.push(rusqlite::types::Value::Text(fid.clone()));

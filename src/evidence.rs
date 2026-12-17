@@ -464,14 +464,74 @@ pub struct Evidence {
     pub related_claims: Vec<String>,
 }
 
+/// Python's `repr(float)`: shortest round-trip digits, `.0` on integral values, and
+/// scientific notation with a signed two-digit exponent outside `1e-4 <= |x| < 1e16`.
+pub fn py_float_repr(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() { "-0.0" } else { "0.0" }.into();
+    }
+    let sci = format!("{value:e}");
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if (-4..16).contains(&exp) {
+        let plain = value.to_string();
+        if plain.contains('.') { plain } else { plain + ".0" }
+    } else {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{mantissa}e{sign}{:02}", exp.abs())
+    }
+}
+
+/// Separators and escaping for a Python `json.dumps` call.
+#[derive(Clone, Copy)]
+pub struct PyJson {
+    pub compact: bool,
+    pub ensure_ascii: bool,
+}
+
 /// Format JSON identically to Python's `json.dumps(value, ensure_ascii=False)` (default separators `", "` and `": "`).
 pub fn py_json_dumps(value: &Value) -> String {
+    py_json(value, PyJson { compact: false, ensure_ascii: false })
+}
+
+/// Format JSON like Python's `json.dumps` with the given separators and `ensure_ascii`, keeping key order.
+pub fn py_json(value: &Value, style: PyJson) -> String {
     let mut out = String::new();
-    write_py_json(value, &mut out);
+    write_py_json(value, style, &mut out);
     out
 }
 
-fn write_py_json(value: &Value, out: &mut String) {
+fn write_py_string(s: &str, ensure_ascii: bool, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (ensure_ascii && (c as u32) > 0x7e) => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_py_json(value: &Value, style: PyJson, out: &mut String) {
+    let (item_sep, key_sep) = if style.compact { (",", ":") } else { (", ", ": ") };
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
@@ -482,37 +542,17 @@ fn write_py_json(value: &Value, out: &mut String) {
             } else if let Some(u) = n.as_u64() {
                 out.push_str(&u.to_string());
             } else if let Some(f) = n.as_f64() {
-                // Python float repr: e.g. 0.0 -> "0.0", 12.5 -> "12.5"
-                let s = serde_json::to_string(&f).unwrap_or_else(|_| f.to_string());
-                out.push_str(&s);
+                out.push_str(&py_float_repr(f));
             }
         }
-        Value::String(s) => {
-            out.push('"');
-            for ch in s.chars() {
-                match ch {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\x08' => out.push_str("\\b"),
-                    '\x0c' => out.push_str("\\f"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if (c as u32) < 0x20 => {
-                        out.push_str(&format!("\\u{:04x}", c as u32));
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push('"');
-        }
+        Value::String(s) => write_py_string(s, style.ensure_ascii, out),
         Value::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(item_sep);
                 }
-                write_py_json(item, out);
+                write_py_json(item, style, out);
             }
             out.push(']');
         }
@@ -520,11 +560,11 @@ fn write_py_json(value: &Value, out: &mut String) {
             out.push('{');
             for (i, (k, v)) in map.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(item_sep);
                 }
-                write_py_json(&Value::String(k.clone()), out);
-                out.push_str(": ");
-                write_py_json(v, out);
+                write_py_string(k, style.ensure_ascii, out);
+                out.push_str(key_sep);
+                write_py_json(v, style, out);
             }
             out.push('}');
         }
@@ -644,5 +684,53 @@ mod tests {
         assert_eq!(payload, r#"["abcdefghijk", "manual", [[0.0, 5.0, "Hello world"]]]"#);
         let h = version_id("abcdefghijk", &prov, &rows, &[]);
         assert_eq!(h.len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod py_format_tests {
+    use super::*;
+
+    #[test]
+    fn float_repr_matches_python() {
+        let cases = [
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.0, "1.0"),
+            (142.0, "142.0"),
+            (0.1, "0.1"),
+            (12.5, "12.5"),
+            (1e-4, "0.0001"),
+            (9e-05, "9e-05"),
+            (5e-05, "5e-05"),
+            (1.5e-07, "1.5e-07"),
+            (123456.789, "123456.789"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1e+16"),
+            (1.2345e16, "1.2345e+16"),
+            (1e100, "1e+100"),
+            (1e9, "1000000000.0"),
+            (3600.04, "3600.04"),
+            (0.30000000000000004, "0.30000000000000004"),
+            (2.5e-10, "2.5e-10"),
+            (-7.25, "-7.25"),
+            (1e-320, "1e-320"),
+        ];
+        for (value, want) in cases {
+            assert_eq!(py_float_repr(value), want, "{value:e}");
+        }
+    }
+
+    #[test]
+    fn json_styles_match_python() {
+        let value = serde_json::json!({"b": [1, 2.0, "é\u{7f}😀\"\n"], "a": null});
+        assert_eq!(
+            py_json(&value, PyJson { compact: false, ensure_ascii: true }),
+            r#"{"b": [1, 2.0, "\u00e9\u007f\ud83d\ude00\"\n"], "a": null}"#
+        );
+        assert_eq!(
+            py_json(&value, PyJson { compact: true, ensure_ascii: false }),
+            "{\"b\":[1,2.0,\"é\u{7f}😀\\\"\\n\"],\"a\":null}"
+        );
     }
 }

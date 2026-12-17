@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::db::Store;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, check_range, parse_json};
 use crate::evidence::{set_id_re, validate_limit, validate_offset};
 
 pub const MAX_ACTIVE: i64 = 1000;
@@ -223,7 +223,7 @@ fn public_task(db: &Connection, row: &TaskRow, claimed: bool) -> Result<Value> {
 
 fn validate_request(raw: &Value) -> Result<TaskRequest> {
     let req: TaskRequest =
-        serde_json::from_value(raw.clone()).map_err(|e| Error::validation(e.to_string()))?;
+        parse_json(raw.clone(), "request")?;
     if !matches!(
         req.action.as_str(),
         "create"
@@ -237,30 +237,31 @@ fn validate_request(raw: &Value) -> Result<TaskRequest> {
             | "list"
             | "history"
     ) {
-        return Err(Error::validation("Unknown task action"));
+        return Err(Error::validation(
+            "Unknown task action: expected one of create, claim, heartbeat, checkpoint, complete, fail, cancel, status, list, history",
+        ));
     }
-    if !(0..=9).contains(&req.priority)
-        || !(1..=604_800).contains(&req.timeout_seconds)
-        || !(1..=10).contains(&req.max_attempts)
-        || req.dependencies.len() > 16
-    {
-        return Err(Error::validation("Task fields out of bounds"));
+    check_range("priority", req.priority, 0, 9)?;
+    check_range("timeout_seconds", req.timeout_seconds, 1, 604_800)?;
+    check_range("max_attempts", req.max_attempts, 1, 10)?;
+    if req.dependencies.len() > 16 {
+        return Err(Error::validation("dependencies must have at most 16 items"));
     }
     validate_limit(req.limit)?;
     validate_offset(req.offset)?;
     if let Some(ref tid) = req.task_id {
         if !set_id_re().is_match(tid) {
-            return Err(Error::validation("Invalid task_id"));
+            return Err(Error::invalid_hex_id("task_id"));
         }
     }
     if let Some(ref lease) = req.lease {
         if !set_id_re().is_match(lease) {
-            return Err(Error::validation("Invalid lease"));
+            return Err(Error::invalid_hex_id("lease"));
         }
     }
     if let Some(ref sid) = req.set_id {
         if !set_id_re().is_match(sid) {
-            return Err(Error::validation("Invalid set_id"));
+            return Err(Error::invalid_hex_id("set_id"));
         }
     }
     if let Some(ref title) = req.title {

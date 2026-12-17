@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::db::Store;
-use crate::error::{Error, Result};
+use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{Evidence, citation_re, set_id_re, validate_source_id};
 use crate::results::{ResultFormat, json_size, load_set, render};
 use crate::search::casefold;
@@ -639,7 +639,9 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
             e.kind.as_str(),
             "person" | "organization" | "place" | "legislation" | "other"
         ) {
-            return Err(Error::validation("Invalid entity kind"));
+            return Err(Error::validation(
+                "Invalid entity kind: expected one of person, organization, place, legislation, other",
+            ));
         }
         if e.aliases.len() > 10 {
             return Err(Error::validation("At most 10 aliases per entity"));
@@ -667,7 +669,7 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
 
     let (raw_ids, partial) = if let Some(sid) = &request.set_id {
         if !set_id_re().is_match(sid) {
-            return Err(Error::validation("Invalid set_id"));
+            return Err(Error::invalid_hex_id("set_id"));
         }
         load_set(store, sid)?
     } else {
@@ -677,7 +679,7 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
         }
         for cid in &eids {
             if !citation_re().is_match(cid) {
-                return Err(Error::validation("Invalid citation"));
+                return Err(Error::validation(EVIDENCE_ID_ERROR));
             }
         }
         (eids, false)

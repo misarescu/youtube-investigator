@@ -60,7 +60,7 @@ from .search import (
 )
 from .semantic import SemanticRequest
 from .semantic import semantic_search as run_semantic_search
-from .sources import LanguageCount, Method, Removal, Source
+from .sources import LanguageCount, Method, Removal, Source, SourceSummary, SourceView
 from .speakers import SpeakerRequest
 from .speakers import speaker_turns as run_speaker_turns
 from .workflow import RunRequest
@@ -115,6 +115,10 @@ RESEARCH = ESSENTIAL | {
 class ProfileServer(FastMCP):
     async def call_tool(self, name: str, arguments: dict):
         """Return FastMCP's Pydantic-validated data without recompiling JSON Schema per response."""
+        request = (arguments or {}).get("request")
+        if name == "start_investigation" and len(arguments) == 1 and isinstance(request, dict):
+            # Also accept the {"request": {...}} wrapper used by investigate and research_results.
+            arguments = request
         result = await super().call_tool(name, arguments)
         if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
             content, structured = result
@@ -411,11 +415,13 @@ def create_server(
         added_before: AwareDatetime | None = None,
         limit: Limit = 20,
         offset: Offset = 0,
-    ) -> list[Source]:
-        """List active source versions with provenance and deadlines. Filter by ingestion date [after, before)."""
-        return app.sources.list_sources(
+        view: SourceView = "full",
+    ) -> list[Source] | list[SourceSummary]:
+        """List active source versions with provenance and deadlines. Filter by ingestion date [after, before). Use view='summary' for a compact inventory."""
+        rows = app.sources.list_sources(
             video, source_id, extraction_method, added_after, added_before, limit, offset
         )
+        return [SourceSummary.of(row) for row in rows] if view == "summary" else rows
 
     @server.tool()
     def get_source(source_id: SourceId) -> Source:

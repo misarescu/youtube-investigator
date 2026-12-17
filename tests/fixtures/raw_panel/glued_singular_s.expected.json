@@ -1,0 +1,75 @@
+{
+  "segments": [
+    {
+      "start": 0.0,
+      "end": 1.0,
+      "text": "Some words to start the fictional demo"
+    },
+    {
+      "start": 1.0,
+      "end": 5.0,
+      "text": "soup is hot today, says the narrator"
+    },
+    {
+      "start": 5.0,
+      "end": 10.0,
+      "text": "Soup is still hot"
+    },
+    {
+      "start": 10.0,
+      "end": 61.0,
+      "text": "standalone time line with an aria label above it"
+    },
+    {
+      "start": 61.0,
+      "end": 69.0,
+      "text": "silence, then applause"
+    },
+    {
+      "start": 69.0,
+      "end": 120.0,
+      "text": "several seconds later"
+    },
+    {
+      "start": 120.0,
+      "end": 181.0,
+      "text": "straight after two minutes"
+    },
+    {
+      "start": 181.0,
+      "end": 195.0,
+      "text": "son image. le texte continue ici"
+    },
+    {
+      "start": 195.0,
+      "end": 240.0,
+      "text": "[lang:fr]soucieux de son image",
+      "language": "fr"
+    },
+    {
+      "start": 240.0,
+      "end": 3601.0,
+      "text": "second cue under a standalone label"
+    },
+    {
+      "start": 3601.0,
+      "end": 3660.0,
+      "text": "summary at one hour"
+    },
+    {
+      "start": 3660.0,
+      "end": 3661.0,
+      "text": "So it ends here"
+    }
+  ],
+  "chapters": [
+    {
+      "start": 0.0,
+      "title": "Opening"
+    },
+    {
+      "start": 240.0,
+      "title": "Later"
+    }
+  ]
+}

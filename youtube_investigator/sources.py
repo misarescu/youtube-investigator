@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, field_validator
 
@@ -69,6 +69,30 @@ class Source(Provenance):
     @classmethod
     def parse_chapters(cls, value):
         return TypeAdapter(Chapters).validate_json(value) if isinstance(value, str) else value
+
+
+class SourceSummary(BaseModel):
+    """The slim list_sources view: identity, display labels, language tags and size only."""
+
+    source_id: SourceId
+    video_id: str
+    title: str | None
+    channel: str | None
+    language: Language | None
+    languages: Languages | None
+    segments: int
+
+    @classmethod
+    def of(cls, source: Source) -> "SourceSummary":
+        return cls.model_validate(source.model_dump(include=set(cls.model_fields)))
+
+
+SourceView = Annotated[
+    Literal["full", "summary"],
+    Field(
+        description="'full' (default) returns provenance, chapters and deadlines. 'summary' returns only source_id, video_id, title, channel, language, languages and segments."
+    ),
+]
 
 
 class Removal(BaseModel):

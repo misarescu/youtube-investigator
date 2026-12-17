@@ -431,3 +431,197 @@ fn mcp_tool_dispatch_and_parsers_glued_cues() {
         .unwrap();
     assert_eq!(hits.len(), 1);
 }
+
+#[test]
+fn raw_panel_fixtures_match_python_goldens() {
+    // Goldens come from the Python parser (scripts/raw_panel_fixtures.py); Rust must match them exactly.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/raw_panel");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+            continue;
+        }
+        let golden: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.with_extension("expected.json")).unwrap()).unwrap();
+        let want_segs: Vec<Segment> = serde_json::from_value(golden["segments"].clone()).unwrap();
+        let want_chapters: Vec<Chapter> = serde_json::from_value(golden["chapters"].clone()).unwrap();
+        let (segs, chapters) = parse_document(&std::fs::read(&path).unwrap(), Format::Txt, 100_000, None)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(segs, want_segs, "{}", path.display());
+        assert_eq!(chapters, want_chapters, "{}", path.display());
+        checked += 1;
+    }
+    assert!(checked >= 2);
+}
+
+#[test]
+fn glued_singular_label_keeps_leading_s_in_text() {
+    let raw = "Transcript\n2:59\nsoucieux de\n3:013 minutes, 1 secondson image. la suite\n3:10 fin\n";
+    let (segs, _) = parse_document(raw.as_bytes(), Format::Txt, 100, None).unwrap();
+    let texts: Vec<_> = segs.iter().map(|s| (s.start, s.end, s.text.as_str())).collect();
+    assert_eq!(
+        texts,
+        vec![(179.0, 181.0, "soucieux de"), (181.0, 190.0, "son image. la suite"), (190.0, 191.0, "fin")]
+    );
+    let short = b"0:011 secondsoup is hot\n0:022 secondsSoup\n0:033 secondsSoup again\n";
+    let (segs, _) = parse_document(short, Format::Txt, 100, None).unwrap();
+    assert_eq!(segs[0].text, "soup is hot");
+    // A zero-padded or wrong count is not the spoken label for this timestamp.
+    let (segs, _) = parse_document(b"0:01 01 second\n0:05 x\n", Format::Txt, 100, None).unwrap();
+    assert_eq!(segs[0].text, "01 second");
+}
+
+fn retest_app(dir: &TempDir, text: youtube_investigator::config::TextContentMode) -> Investigator {
+    let mut settings = fixture_settings(dir.path().join("retest.sqlite3"));
+    settings.mcp_text_content = text;
+    let app = Investigator::new(settings).unwrap();
+    let segs = vec![
+        Segment { start: 0.0, end: 3.0, text: "Bugetul primăriei și \"asistenți\"".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 3.0, end: 6.0, text: "Primarii discută despre AI".into(), speaker: None, confidence: None, language: None },
+        Segment { start: 6.0, end: 9.0, text: "J'ai un avis sur ai et primarie".into(), speaker: None, confidence: None, language: None },
+    ];
+    app.store
+        .save("abcdefghijk", segs, Provenance::new("Synthetic Romanian"), &[], false, false)
+        .unwrap();
+    app
+}
+
+fn tool(app: &Investigator, name: &str, args: serde_json::Value) -> serde_json::Value {
+    call_tool(app, None, name, args.as_object().unwrap())
+}
+
+fn error_text(reply: &serde_json::Value) -> String {
+    assert_eq!(reply["isError"], true, "{reply}");
+    reply["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn validation_errors_name_the_field_range_and_choices() {
+    use youtube_investigator::config::TextContentMode;
+    let dir = TempDir::new().unwrap();
+    let app = retest_app(&dir, TextContentMode::Compact);
+    let search = json!({"query": "primarie"});
+    let cases = [
+        ("investigate", json!({"request": {"search": search, "steps": 0}}), "steps must be between 1 and 20"),
+        ("investigate", json!({"request": {"search": search, "max_videos": 101}}), "max_videos must be between 1 and 100"),
+        ("investigate", json!({"request": {"run_id": "nope"}}), "Invalid run_id: expected 32 lowercase hex"),
+        ("research_results", json!({"request": {"set_id": "deadbeef"}}), "Invalid set_id: expected 32 lowercase hex"),
+        ("monitor", json!({"request": {"action": "list"}}), "expected one of create, status, tick, stop"),
+        ("monitor", json!({"request": {"action": "create", "query": "x", "interval_seconds": 5}}), "interval_seconds must be between 60 and 604800"),
+        ("start_investigation", json!({"queries": ["x"], "page_size": 0}), "page_size must be between 1 and 50"),
+        ("start_investigation", json!({}), "Missing required parameter 'queries'"),
+        ("research_results", json!({"query": "x"}), "pass fields inside {\"request\": {...}}"),
+        ("coordinate", json!({"request": {"action": "create", "title": "t", "priority": 10}}), "priority must be between 0 and 9"),
+        ("get_evidence", json!({"evidence_id": "nope"}), "Invalid evidence_id: expected source_id:ordinal"),
+        ("research_results", json!({"request": {"set_id": "0123456789abcdef0123456789abcdef", "operation": "minus"}}), "request.operation: unknown variant `minus`"),
+        ("investigate", json!({"request": {"search": {"query": "x", "match": "some"}}}), "request.search.match: unknown variant `some`"),
+        ("ingest_transcript", json!({"video": "abcdefghijk", "origin": "x", "segments": [{"start": 0, "end": 1, "text": "a"}, {"start": "two", "end": 3, "text": "b"}]}), "segments[1].start: invalid type"),
+        ("analyze", json!({"request": {"evidence_ids": [format!("{}:1", "a".repeat(64))], "entities": [{"name": "X", "kind": "planet"}]}}), "expected one of person, organization, place, legislation, other"),
+        ("export_evidence", json!({"request": {"confirm": true, "evidence_ids": [format!("{}:1", "a".repeat(64))], "format": "pdf"}}), "expected one of json, jsonl, csv, markdown, html, graphml, bundle"),
+        ("coordinate", json!({"request": {"action": "explode"}}), "expected one of create, claim, heartbeat"),
+        ("audit_citations", json!({"request": {"claims": [{"text": "t", "citations": [{"evidence_id": "zz"}]}]}}), "Invalid evidence_id: expected source_id:ordinal"),
+    ];
+    for (name, args, want) in cases {
+        let text = error_text(&tool(&app, name, args.clone()));
+        assert!(text.contains(want), "{name} {args}: {text}");
+    }
+    // start_investigation also accepts the {"request": {...}} envelope used by its siblings.
+    let wrapped = tool(&app, "start_investigation", json!({"request": {"queries": ["revenue"]}}));
+    assert_eq!(wrapped["isError"], false, "{wrapped}");
+    assert_eq!(wrapped["structuredContent"]["queries"][0]["filters"]["query"], "revenue");
+}
+
+#[test]
+fn romanian_is_accent_sensitive_by_default_and_list_sources_summary() {
+    use youtube_investigator::config::TextContentMode;
+    let dir = TempDir::new().unwrap();
+    let app = retest_app(&dir, TextContentMode::Compact);
+    let count = |args: serde_json::Value| {
+        tool(&app, "find_evidence", args)["structuredContent"]["result"].as_array().unwrap().len()
+    };
+    assert_eq!(count(json!({"query": "primărie", "word_mode": "romanian"})), 1);
+    assert_eq!(count(json!({"query": "primarie", "word_mode": "romanian"})), 1);
+    assert_eq!(count(json!({"query": "primărie", "word_mode": "romanian", "accent_insensitive": false})), 1);
+    assert_eq!(count(json!({"query": "primărie", "word_mode": "romanian", "accent_insensitive": true})), 3);
+
+    let slim = tool(&app, "list_sources", json!({"view": "summary"}));
+    let row = slim["structuredContent"]["result"][0].as_object().unwrap();
+    let keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["source_id", "video_id", "title", "channel", "language", "languages", "segments"]);
+    assert_eq!(row["segments"], 3);
+    assert!(error_text(&tool(&app, "list_sources", json!({"view": "slim"}))).contains("full or summary"));
+}
+
+#[test]
+fn text_content_compact_default_and_pretty_per_item() {
+    use youtube_investigator::config::TextContentMode;
+    assert_eq!(Settings::default().mcp_text_content, TextContentMode::Compact);
+    let dir = TempDir::new().unwrap();
+    let compact = retest_app(&dir, TextContentMode::Compact);
+    let reply = tool(&compact, "find_evidence", json!({"query": "primărie", "word_mode": "romanian"}));
+    let blocks = reply["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    let text = blocks[0]["text"].as_str().unwrap();
+    assert!(!text.contains('\n'));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(text).unwrap(), reply["structuredContent"]);
+
+    let dir = TempDir::new().unwrap();
+    let pretty = retest_app(&dir, TextContentMode::Pretty);
+    let reply = tool(&pretty, "find_evidence", json!({"query": "primărie", "word_mode": "romanian"}));
+    let rows = reply["structuredContent"]["result"].as_array().unwrap();
+    let blocks = reply["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), rows.len());
+    for (block, row) in blocks.iter().zip(rows) {
+        let text = block["text"].as_str().unwrap();
+        assert_eq!(text, serde_json::to_string_pretty(row).unwrap());
+    }
+    let empty = tool(&pretty, "find_evidence", json!({"query": "zzzzzz"}));
+    assert_eq!(empty["content"], json!([]));
+    let single = tool(&pretty, "list_sources", json!({"view": "summary"}));
+    assert_eq!(single["content"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn exports_audit_and_diagnostics_match_python_formatting() {
+    use youtube_investigator::config::TextContentMode;
+    let dir = TempDir::new().unwrap();
+    let app = retest_app(&dir, TextContentMode::Compact);
+    let sid = tool(&app, "list_sources", json!({"view": "summary"}))["structuredContent"]["result"][0]["source_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ids = json!([format!("{sid}:1"), format!("{sid}:2")]);
+    let export = |format: &str| {
+        let reply = tool(&app, "export_evidence", json!({"request": {"evidence_ids": ids, "confirm": true, "format": format}}));
+        reply["structuredContent"]["content"].as_str().unwrap().to_string()
+    };
+    let csv = export("csv");
+    assert!(csv.contains("\r\n") && !csv.replace("\r\n", "").contains('\n'), "{csv:?}");
+    let markdown = export("markdown");
+    assert!(markdown.contains(&format!("{sid}:1 (0.0–3.0 s)")), "{markdown}");
+    assert!(export("html").contains("(3.0–6.0 s)"));
+    let graphml = export("graphml");
+    assert!(!graphml.contains("&quot;"), "ElementTree escapes only & < > in text");
+    assert!(graphml.contains(r#"{"acquisition": null, "added": "#), "json.dumps default separators: {graphml}");
+    assert!(graphml.contains(r#"prim\u0103riei \u0219i \"asisten\u021bi\""#), "ensure_ascii escapes");
+
+    // dict(Counter(...)) order: statuses in first-seen claim order, stable across runs.
+    let audit = tool(&app, "audit_citations", json!({"request": {"claims": [
+        {"text": "gone", "citations": [{"evidence_id": format!("{sid}:99")}]},
+        {"text": "quoted", "citations": [{"evidence_id": format!("{sid}:1"), "quote": "Bugetul"}]},
+        {"text": "plain", "citations": [{"evidence_id": format!("{sid}:2")}]},
+        {"text": "gone again", "citations": [{"evidence_id": format!("{sid}:98")}]},
+    ]}}));
+    let counts = audit["structuredContent"]["counts"].as_object().unwrap();
+    let keys: Vec<&str> = counts.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["unavailable", "quote_matched", "unverifiable"]);
+    assert_eq!(counts["unavailable"], 2);
+    let top: Vec<&str> = audit["structuredContent"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(top, ["claims", "counts", "verification_status", "claim_support"]);
+
+    let diag = tool(&app, "diagnostics", json!({"request": {"format": "prometheus"}}));
+    let content = diag["structuredContent"]["content"].as_str().unwrap();
+    assert!(content.contains("youtube_investigator_latency_max_ms 0\n"), "{content}");
+    assert!(content.contains("youtube_investigator_latency_mean_ms 0.0\n"), "{content}");
+}
