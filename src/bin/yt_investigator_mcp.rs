@@ -3,6 +3,7 @@ use youtube_investigator::ingestion::Investigator;
 use youtube_investigator::mcp::serve_stdio;
 
 fn main() {
+    youtube_investigator::report_panics_by_location();
     let res = Settings::from_env()
         .and_then(Investigator::new)
         .and_then(|app| serve_stdio(&app));

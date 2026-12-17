@@ -186,7 +186,8 @@ impl Sources {
                 WHERE {where_clause} AND p.language IS NULL AND s.languages IS NULL\
             ) SELECT tag, count(*) AS total FROM tags GROUP BY tag ORDER BY total DESC,tag LIMIT ? OFFSET ?"
         );
-        let db = self.store.connect()?;
+        // Counts every passage in scope, so it runs under the read time limit.
+        let db = self.store.read()?;
         let stamp = read_snapshot(&db, source_id)?;
         let mut all_params: Vec<rusqlite::types::Value> = Vec::new();
         for _ in 0..3 {

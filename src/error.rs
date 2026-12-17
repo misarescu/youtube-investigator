@@ -19,10 +19,23 @@ pub enum Error {
     Archive(String),
 
     #[error("Evidence database unavailable")]
-    Database(#[from] rusqlite::Error),
+    Database(#[source] rusqlite::Error),
 
     #[error("{0}")]
     Runtime(String),
+}
+
+/// Shown when a read is stopped at `READ_TIMEOUT`.
+pub const READ_LIMIT: &str =
+    "Query exceeded the read time limit; narrow it by source_id, video, language or a more specific query";
+
+impl From<rusqlite::Error> for Error {
+    fn from(err: rusqlite::Error) -> Self {
+        if err.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+            return Self::Validation(READ_LIMIT.to_string());
+        }
+        Self::Database(err)
+    }
 }
 
 impl Error {

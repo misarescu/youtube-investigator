@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod evidence;
 pub mod findings;
+pub mod http;
 pub mod imports;
 pub mod ingestion;
 pub mod investigations;
@@ -26,3 +27,14 @@ pub mod semantic;
 pub mod sources;
 pub mod speakers;
 pub mod workflow;
+
+/// Report a defect by its location only.
+///
+/// The default message can quote the value being handled, such as transcript or
+/// request text, and logs must not hold either.
+pub fn report_panics_by_location() {
+    std::panic::set_hook(Box::new(|info| match info.location() {
+        Some(at) => eprintln!("ERROR internal defect at {}:{}", at.file(), at.line()),
+        None => eprintln!("ERROR internal defect"),
+    }));
+}

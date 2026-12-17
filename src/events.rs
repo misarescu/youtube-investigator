@@ -92,7 +92,8 @@ pub fn notify(store: &Store, req: EventRequest) -> Result<Value> {
     let token = store
         .settings
         .notification_token
-        .as_deref()
+        .as_ref()
+        .map(crate::config::Secret::expose)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::validation("Configure NOTIFICATION_URL and NOTIFICATION_TOKEN"))?;
     let batch = events(store, req)?;

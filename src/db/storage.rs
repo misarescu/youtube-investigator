@@ -7,7 +7,7 @@ use rusqlite::{Connection, Row, params_from_iter};
 
 use crate::config::Settings;
 use crate::db::migrate::migrate;
-use crate::db::readers::{PoolGuard, Readers, readers};
+use crate::db::readers::{PoolGuard, ReadConn, Readers, readers};
 use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{
     Acquisition, Chapter, Evidence, Provenance, Receipt, Segment, id_re, validate_chapters,
@@ -20,6 +20,23 @@ const SELECT_SQL: &str = "SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.conf
     coalesce(p.language,s.language) language,s.languages,s.video,s.origin,s.added,s.channel,\
     s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition \
     FROM passages p JOIN sources s ON s.id=p.source_id AND (s.expires_at IS NULL OR s.expires_at>?) ";
+
+/// Create a missing database file readable by its owner alone. SQLite gives the
+/// journal and WAL files the same mode. An existing file keeps the mode it has.
+fn create_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Any failure is reported by the open that follows.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -60,10 +77,19 @@ impl Store {
         &self.pool
     }
 
+    /// Borrow a pooled read connection bounded by `READ_TIMEOUT`.
+    pub fn read(&self) -> Result<ReadConn> {
+        self.pool
+            .read(Duration::from_secs(self.settings.read_timeout))
+    }
+
     pub fn connect(&self) -> Result<Connection> {
+        create_private(&self.path);
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(Duration::from_secs(15))?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;",
+        )?;
         Ok(conn)
     }
 
@@ -351,7 +377,7 @@ impl Store {
         if !(1..=500).contains(&limit) || offset > 10_000_000 {
             return Err(Error::validation("Invalid page size or offset"));
         }
-        let conn = self.pool.read()?;
+        let conn = self.read()?;
         let res = (|| -> Result<Vec<Evidence>> {
             let stamp = sources::read_snapshot(&conn, source_id)?;
             let has_matcher = matcher.is_some();
@@ -425,7 +451,7 @@ impl Store {
             .into_iter()
             .map(rusqlite::types::Value::Text)
             .collect();
-        let conn = self.pool.read()?;
+        let conn = self.read()?;
         let res = (|| -> Result<(Vec<Evidence>, usize, bool)> {
             let stamp = sources::read_snapshot(&conn, opts.source_id)?;
             let has_matcher = matcher.is_some();
@@ -547,7 +573,7 @@ impl Store {
         if evidence_ids.len() > 1000 {
             return Err(Error::validation("At most 1000 citations per batch"));
         }
-        let conn = self.pool.read()?;
+        let conn = self.read()?;
         conn.execute_batch("BEGIN")?;
         let stamp = sources::read_snapshot(&conn, None)?;
         let sql = format!("{SELECT_SQL}WHERE s.id=? AND p.ordinal=?");

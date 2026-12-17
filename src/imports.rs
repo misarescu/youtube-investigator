@@ -59,7 +59,10 @@ pub fn open_import(root: Option<&Path>, name: &str, limit: usize) -> Result<File
     })?;
 
     unsafe {
-        let mut fd = libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+        let mut fd = libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
         if fd < 0 {
             return Err(Error::validation(
                 "Cannot open import. Check relative path, permissions and symlinks",
@@ -75,7 +78,9 @@ pub fn open_import(root: Option<&Path>, name: &str, limit: usize) -> Result<File
                     ));
                 }
             };
-            let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            // Close-on-exec keeps these descriptors out of any program the runtime starts.
+            let mut flags =
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
             if i + 1 < parts.len() {
                 flags |= libc::O_DIRECTORY;
             }
@@ -185,14 +190,78 @@ pub fn open_import(root: Option<&Path>, name: &str, limit: usize) -> Result<File
         return Err(bad());
     }
 
-    let file = File::open(&canon_target).map_err(|_| bad())?;
+    // The checks above name a path. These check the file that was opened, so a
+    // link swapped in after them is refused instead of followed.
+    let file = open_unfollowed(&canon_target).map_err(|_| bad())?;
     let meta = file.metadata().map_err(|_| bad())?;
-    if !meta.is_file() || is_reparse_or_symlink(&meta) || meta.len() > (limit as u64) {
+    if is_reparse_or_symlink(&meta) || !opened_inside(&file, &canon_root) {
+        return Err(bad());
+    }
+    if !meta.is_file() || meta.len() > (limit as u64) {
         return Err(Error::validation(
             "Expected a regular file within configured size limits",
         ));
     }
     Ok(file)
+}
+
+/// Open `path` itself. A link or junction in the last position is opened, not followed.
+#[cfg(windows)]
+fn open_unfollowed(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_unfollowed(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+/// True when the opened file, by its final resolved name, lies under `root`.
+#[cfg(windows)]
+fn opened_inside(file: &File, root: &Path) -> bool {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut c_void,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // Flags 0 ask for the normalized DOS name, the form `canonicalize` returns.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as *mut c_void,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0,
+            )
+        } as usize;
+        if len == 0 {
+            return false;
+        }
+        if len < buf.len() {
+            return Path::new(&OsString::from_wide(&buf[..len])).starts_with(root);
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn opened_inside(_file: &File, _root: &Path) -> bool {
+    true
 }
 
 #[cfg(not(unix))]

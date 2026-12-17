@@ -47,7 +47,7 @@ fn audit_writer(path: &Path) -> Arc<Mutex<Option<Connection>>> {
         OnceLock::new();
     let reg = WRITERS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut map = reg.lock().unwrap();
+    let mut map = crate::db::readers::lock(reg);
     Arc::clone(
         map.entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(None))),
@@ -59,15 +59,24 @@ where
     F: FnOnce(&Connection) -> Result<T>,
 {
     let lock = audit_writer(store.path());
-    let mut guard = lock.lock().unwrap();
+    let mut guard = lock.lock().unwrap_or_else(|poisoned| {
+        // A panic interrupted an audit write. Drop that connection and its open transaction.
+        let mut guard = poisoned.into_inner();
+        *guard = None;
+        guard
+    });
     if guard.is_none() {
         let conn = Connection::open(store.path())?;
         conn.busy_timeout(Duration::from_secs(15))?;
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         if mode.eq_ignore_ascii_case("wal") {
-            conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+            conn.execute_batch(
+                "PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF;",
+            )?;
         } else {
-            conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+            conn.execute_batch(
+                "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;",
+            )?;
         }
         *guard = Some(conn);
     }
@@ -136,6 +145,30 @@ fn coverage_counts(result: &Value) -> Vec<(&'static str, i64)> {
             ),
         ),
     ]
+}
+
+/// Record a call to a tool the caller may not use, within the same request window.
+/// The requested name is never stored.
+pub fn refused(store: &Store) -> Result<()> {
+    let actor = &store.settings.agent_name;
+    let limit = store.settings.actor_requests_per_minute;
+    with_audit_conn(store, |db| {
+        if limit > 0 {
+            let recent: i64 = db.query_row(
+                "SELECT count(*) FROM audit_log WHERE actor=? AND created>datetime('now','-60 seconds')",
+                [actor],
+                |r| r.get(0),
+            )?;
+            if recent >= limit as i64 {
+                return Ok(());
+            }
+        }
+        db.execute(
+            "INSERT INTO audit_log(actor,operation,outcome,elapsed_ms) VALUES(?,'refused','error',0)",
+            [actor],
+        )?;
+        Ok(())
+    })
 }
 
 pub fn measured<F>(store: &Store, operation: &str, call: F) -> Result<Value>

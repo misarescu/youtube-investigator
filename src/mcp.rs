@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
@@ -13,7 +13,7 @@ use crate::evidence::{Chapter, Segment};
 use crate::findings::{Finding, FindingQuery, Review, findings, review_finding, submit_finding};
 use crate::ingestion::{BatchIngestRequest, IngestArgs, Investigator};
 use crate::monitor::monitor;
-use crate::operations::{DiagnosticsRequest, diagnostics, measured};
+use crate::operations::{DiagnosticsRequest, diagnostics, measured, refused};
 use crate::providers::Discovery;
 use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_evidence};
 use crate::results::{ResultRequest, research_results};
@@ -31,6 +31,18 @@ const SCHEMAS_JSON: &str = include_str!("mcp_schemas.json");
 fn all_tool_schemas() -> &'static Vec<Value> {
     static SCHEMAS: OnceLock<Vec<Value>> = OnceLock::new();
     SCHEMAS.get_or_init(|| serde_json::from_str(SCHEMAS_JSON).expect("valid mcp_schemas.json"))
+}
+
+fn is_tool(name: &str) -> bool {
+    static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            all_tool_schemas()
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .contains(name)
 }
 
 pub fn essential_tools() -> HashSet<&'static str> {
@@ -586,18 +598,28 @@ pub fn call_tool(
     name: &str,
     arguments: &Map<String, Value>,
 ) -> Value {
-    if let Some(allow) = allowed {
-        if !allow.contains(name) {
-            return json!({
-                "content": [{"type": "text", "text": format!("Unknown tool: {name}")}],
-                "isError": true,
-            });
+    // Only a known, permitted name reaches the audit log as an operation.
+    if !is_tool(name) || allowed.is_some_and(|allow| !allow.contains(name)) {
+        if app.settings.audit_calls {
+            // Count the attempt against the caller and leave a trace of it.
+            let _ = refused(&app.store);
         }
+        return json!({
+            "content": [{"type": "text", "text": format!("Unknown tool: {name}")}],
+            "isError": true,
+        });
     }
+    // A defect in one call must not end the server or leave its audit row open.
+    let guarded = || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dispatch_tool_inner(app, name, arguments)
+        }))
+        .unwrap_or_else(|_| Err(Error::runtime("Internal error")))
+    };
     let res = if app.settings.audit_calls {
-        measured(&app.store, name, || dispatch_tool_inner(app, name, arguments))
+        measured(&app.store, name, guarded)
     } else {
-        dispatch_tool_inner(app, name, arguments)
+        guarded()
     };
     match res {
         Ok(structured) => {
@@ -716,15 +738,55 @@ pub fn serve_stdio(app: &Investigator) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res.map_err(|e| Error::runtime(e.to_string()))?;
-        let trimmed = line.trim();
+    // One message holds at most one transcript. JSON escaping can use six bytes per byte.
+    let max_line = app
+        .settings
+        .max_transcript_bytes
+        .saturating_mul(6)
+        .saturating_add(1 << 20);
+    let mut input = stdin.lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut input)
+            .take(max_line as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| Error::runtime(e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        let oversized = line.len() > max_line && line.last() != Some(&b'\n');
+        if oversized {
+            // Skip the rest of the message without holding it.
+            loop {
+                let rest = input.fill_buf().map_err(|e| Error::runtime(e.to_string()))?;
+                if rest.is_empty() {
+                    break;
+                }
+                match rest.iter().position(|&b| b == b'\n') {
+                    Some(end) => {
+                        input.consume(end + 1);
+                        break;
+                    }
+                    None => {
+                        let len = rest.len();
+                        input.consume(len);
+                    }
+                }
+            }
+        }
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => {
+        let parsed = if oversized {
+            None
+        } else {
+            serde_json::from_slice::<Value>(trimmed).ok()
+        };
+        let msg: Value = match parsed {
+            Some(v) => v,
+            None => {
                 let err = json!({
                     "jsonrpc": "2.0",
                     "id": null,

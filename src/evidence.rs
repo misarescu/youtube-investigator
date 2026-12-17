@@ -106,8 +106,12 @@ pub fn video_id(value: &str) -> Result<String> {
     if !u.username().is_empty() || u.password().is_some() || u.port().is_some() {
         return Err(err());
     }
-    // Reject explicit default port like :443 or :80 (Python urlsplit netloc != hostname)
-    let after_scheme = &value[u.scheme().len() + 3..];
+    // Reject explicit default port like :443 or :80 (Python urlsplit netloc != hostname).
+    // `Url::parse` also accepts `http:a`, which has no authority to compare.
+    let after_scheme = value
+        .get(u.scheme().len()..)
+        .and_then(|rest| rest.strip_prefix("://"))
+        .ok_or_else(err)?;
     let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
