@@ -19,8 +19,8 @@ API = "https://api.osv.dev/v1/querybatch"
 # as it no longer applies. Never list an advisory that describes a vulnerability
 # reachable from this code.
 ACCEPTED = {
-    "RUSTSEC-2026-0543": "chrono: maintenance notice, no vulnerability. Replacement is tracked.",
-    "RUSTSEC-2026-0555": "chrono-tz: maintenance notice, no vulnerability. Replacement is tracked.",
+    "RUSTSEC-2026-0543": "chrono: maintenance notice, no vulnerability. Replacement: issue 19.",
+    "RUSTSEC-2026-0555": "chrono-tz: maintenance notice, no vulnerability. Replacement: issue 19.",
 }
 
 

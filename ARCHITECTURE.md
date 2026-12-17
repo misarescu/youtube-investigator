@@ -133,12 +133,14 @@ v1.2 is the result of a security review of both runtimes, the packaging and the 
 
 **Accepted limits.**
 
-- `chrono` and `chrono-tz` are flagged unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0555) with no known vulnerability. They are listed as accepted in `scripts/audit.py` until replaced.
+- `chrono` and `chrono-tz` are flagged unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0555) with no known vulnerability. They are listed as accepted in `scripts/audit.py` until replaced ([#19](https://github.com/misarescu/youtube-investigator/issues/19)).
 - In rollback-journal mode one long read can delay writers for up to the 15-second busy timeout. The 10-second remote read limit stays below it. `REMOTE_WAL=true` removes the contention.
-- An authenticated actor can still add rows (findings, tasks, runs, result sets) at its granted request rate. Size `requests_per_minute` and disk for that and run `maintenance` cleanup.
-- Only `search` requests count against `DISCOVERY_DAILY_BUDGET`. Other provider calls are bounded by the per-minute limiter.
+- An authenticated actor can still add rows (findings, tasks, runs, result sets) at its granted request rate. Size `requests_per_minute` and disk for that and run `maintenance` cleanup ([#21](https://github.com/misarescu/youtube-investigator/issues/21)).
+- Only `search` requests count against `DISCOVERY_DAILY_BUDGET`. Other provider calls are bounded by the per-minute limiter ([#20](https://github.com/misarescu/youtube-investigator/issues/20)).
 - The local API has no authentication. Any local process can read the index through it. Do not run it on a machine shared with users who must not see the index.
 - The decoder limits are not a sandbox. Process untrusted media in an isolated environment and keep FFmpeg patched.
+
+Smaller follow-ups are collected in [#22](https://github.com/misarescu/youtube-investigator/issues/22).
 
 ## Dependency review
 
