@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-use chrono::DateTime;
+use jiff::Timestamp;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -47,6 +47,11 @@ fn stdio_contract() {
         assert!(names.insert(tool["name"].as_str().unwrap()));
         assert!(tool["inputSchema"].is_object() && tool["outputSchema"].is_object());
         assert!(!tool["description"].as_str().unwrap().is_empty());
+        if tool["name"] == "find_evidence" {
+            let channel = &tool["inputSchema"]["properties"]["channel"];
+            assert_eq!(channel["anyOf"][0]["maxLength"], 256);
+            assert_eq!(channel["anyOf"][1]["type"], "null");
+        }
     }
     assert_eq!(names.len(), 42);
     for alias in ["discover", "metadata", "search_transcripts"] {
@@ -82,8 +87,10 @@ fn stdio_contract() {
         // Only the extraction time varies. Verify it once and require it to
         // agree across the source and all of its evidence before normalizing.
         if name == "get_source" {
-            let date = DateTime::parse_from_rfc3339(actual["added"].as_str().unwrap()).unwrap();
-            assert_eq!(date.offset().local_minus_utc(), 0);
+            let added = actual["added"].as_str().unwrap();
+            added.parse::<Timestamp>().unwrap();
+            assert_eq!(added.len(), "2026-01-01T00:00:00.000000+00:00".len());
+            assert!(added.ends_with("+00:00"));
             timestamp = Some((actual["added"].clone(), expected["added"].clone()));
         }
         let rows = if actual["result"].is_array() {

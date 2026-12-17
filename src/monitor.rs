@@ -222,7 +222,7 @@ fn observe(app: &Investigator, plan: &MonitorRequest) -> Result<(BTreeMap<String
             limit: 50,
             page_token: None,
         },
-        None::<fn() -> Result<()>>,
+        None,
     )?;
     let mut vids = BTreeSet::new();
     for v in &page.videos {
@@ -525,13 +525,9 @@ pub fn monitor(app: &Investigator, raw: &Value) -> Result<Value> {
             checkpoint = serde_json::to_string(&saved).unwrap_or_else(|_| "{}".into());
             (st.to_string(), json!({"added": added, "removed": removed}))
         }
-        Err(Error::Provider {
-            status,
-            retry_after,
-            ..
-        }) => {
-            retry = retry_after.unwrap_or(0);
-            let err_tag = if status == 429 {
+        Err(e @ (Error::Provider { .. } | Error::DailyBudget { .. })) => {
+            retry = e.retry_after().unwrap_or(0);
+            let err_tag = if e.http_status() == 429 {
                 "quota_or_rate_limit"
             } else {
                 "provider_error"

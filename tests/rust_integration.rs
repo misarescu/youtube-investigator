@@ -304,7 +304,7 @@ fn all_42_tools_advertised_and_end_to_end_workspace_flow() {
         },
     )
     .unwrap();
-    assert_eq!(maint["backup"]["schema"], 12);
+    assert_eq!(maint["backup"]["schema"], 13);
     assert_eq!(maint["backup"]["fts"], "ok");
 
     let _ = measured(&app.store, "get_evidence", || Ok(json!({"ok": true}))).unwrap();

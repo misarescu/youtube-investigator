@@ -3,8 +3,7 @@ use std::io::Read;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, NaiveTime, TimeZone, Utc};
-use chrono_tz::America::Los_Angeles;
+use jiff::{Timestamp, tz};
 use regex::Regex;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
@@ -14,6 +13,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::{ProviderKind, Settings};
+use crate::datetime::{Rfc3339, parse_rfc3339};
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{source_url, validate_language, video_id};
@@ -22,7 +22,38 @@ use crate::operations::count;
 const FIXTURE_JSON: &str = include_str!("fixture.json");
 const BASE_URL: &str = "https://www.googleapis.com/youtube/v3/";
 const INVALID: &str = "YouTube returned malformed data";
-pub const SEARCH_COST: i64 = 1;
+/// Invoked only for an uncached page, under the coordinator's write lock.
+pub type PageReservation<'a> = &'a dyn Fn(&rusqlite::Connection, i64, &str) -> Result<()>;
+
+/// https://developers.google.com/youtube/v3/determine_quota_cost
+/// Fail closed when adding an endpoint without a known charge.
+fn unit_cost(resource: &str) -> Result<i64> {
+    match resource {
+        "search" | "channels" | "videos" | "commentThreads" => Ok(1),
+        "captions" => Ok(50),
+        name if name.starts_with("captions/") => Ok(200),
+        _ => Err(Error::runtime("Unknown YouTube quota cost")),
+    }
+}
+
+pub(crate) fn roll_quota_day(
+    db: &rusqlite::Connection,
+    provider: &str,
+    day: &str,
+    settings: &Settings,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO discovery_quota(provider,day,budget,unit_budget) VALUES (?,?,?,?) \
+         ON CONFLICT(provider) DO UPDATE SET day=excluded.day, \
+         spent=CASE WHEN day=excluded.day THEN spent ELSE 0 END, \
+         units_spent=CASE WHEN day=excluded.day THEN units_spent ELSE 0 END, \
+         budget=CASE WHEN day=excluded.day THEN min(budget,excluded.budget) ELSE excluded.budget END, \
+         unit_budget=CASE WHEN day=excluded.day AND unit_budget IS NOT NULL \
+         THEN min(unit_budget,excluded.unit_budget) ELSE excluded.unit_budget END",
+        rusqlite::params![provider, day, settings.discovery_daily_budget, settings.youtube_daily_budget],
+    )?;
+    Ok(())
+}
 
 fn channel_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -63,17 +94,15 @@ pub fn validate_track_id(tid: &str) -> Result<String> {
 }
 
 pub fn pacific_day_and_midnight(now_secs: i64) -> (String, i64) {
-    let utc = DateTime::<Utc>::from_timestamp(now_secs, 0).unwrap_or_else(Utc::now);
-    let local = utc.with_timezone(&Los_Angeles);
-    let day = local.date_naive().format("%Y-%m-%d").to_string();
-    let tomorrow = local.date_naive().succ_opt().unwrap_or(local.date_naive());
-    let naive_mid = tomorrow.and_time(NaiveTime::MIN);
-    let mid_ts = Los_Angeles
-        .from_local_datetime(&naive_mid)
-        .earliest()
-        .map(|dt| dt.timestamp())
-        .unwrap_or(now_secs + 86_400);
-    (day, mid_ts)
+    static PACIFIC: tz::TimeZone = tz::get!("America/Los_Angeles");
+    let utc = Timestamp::from_second(now_secs).unwrap_or_else(|_| Timestamp::now());
+    let day = PACIFIC.to_datetime(utc).date();
+    // Resolve the next local midnight independently. Its UTC offset may change today.
+    let midnight = day
+        .tomorrow()
+        .and_then(|date| PACIFIC.to_timestamp(date.at(0, 0, 0, 0)))
+        .map_or_else(|_| utc.as_second() + 86_400, |ts| ts.as_second());
+    (day.to_string(), midnight)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +128,10 @@ fn default_page_size() -> usize {
 
 impl Discovery {
     pub fn validate(&mut self) -> Result<()> {
+        self.validate_and_parse_dates().map(|_| ())
+    }
+
+    fn validate_and_parse_dates(&mut self) -> Result<(Option<Rfc3339>, Option<Rfc3339>)> {
         if let Some(q) = self.query.take() {
             let trimmed = q.trim().to_string();
             if trimmed.is_empty() || trimmed.chars().count() > 256 {
@@ -122,17 +155,15 @@ impl Discovery {
         }
         let after = match &self.published_after {
             Some(s) => Some(
-                DateTime::parse_from_rfc3339(s)
-                    .map_err(|_| Error::validation("published_after must be RFC3339 with timezone"))?
-                    .with_timezone(&Utc),
+                parse_rfc3339(s)
+                    .ok_or_else(|| Error::validation("published_after must be RFC3339 with timezone"))?,
             ),
             None => None,
         };
         let before = match &self.published_before {
             Some(s) => Some(
-                DateTime::parse_from_rfc3339(s)
-                    .map_err(|_| Error::validation("published_before must be RFC3339 with timezone"))?
-                    .with_timezone(&Utc),
+                parse_rfc3339(s)
+                    .ok_or_else(|| Error::validation("published_before must be RFC3339 with timezone"))?,
             ),
             None => None,
         };
@@ -143,7 +174,7 @@ impl Discovery {
                 ));
             }
         }
-        Ok(())
+        Ok((after, before))
     }
 }
 
@@ -284,44 +315,46 @@ impl SharedCoordinator {
         Ok(())
     }
 
-    fn one_off(&self, db: &rusqlite::Connection, now: f64) -> Result<Option<Error>> {
+    fn charge(
+        &self,
+        db: &rusqlite::Connection,
+        resource: &str,
+        now: f64,
+        reserve: Option<PageReservation<'_>>,
+    ) -> Result<()> {
+        let units = unit_cost(resource)?;
+        let searches = i64::from(resource == "search");
         let (day, midnight) = pacific_day_and_midnight(now as i64);
-        db.execute(
-            "INSERT INTO discovery_quota(provider,day,budget) VALUES (?,?,?) \
-             ON CONFLICT(provider) DO UPDATE SET day=excluded.day, \
-             spent=CASE WHEN day=excluded.day THEN spent ELSE 0 END, \
-             budget=CASE WHEN day=excluded.day THEN min(budget,excluded.budget) ELSE excluded.budget END",
-            rusqlite::params![self.name, &day, self.store.settings.discovery_daily_budget],
+        roll_quota_day(db, self.name, &day, &self.store.settings)?;
+        let available: bool = db.query_row(
+            "SELECT units_spent+?<=unit_budget AND (?=0 OR spent<budget) \
+             FROM discovery_quota WHERE provider=?",
+            rusqlite::params![units, searches, self.name],
+            |r| r.get(0),
         )?;
-        let (spent, budget): (i64, i64) = db.query_row(
-            "SELECT spent,budget FROM discovery_quota WHERE provider=?",
-            [self.name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if spent + SEARCH_COST > budget {
-            let wait = ((midnight as f64) - now).ceil().max(1.0) as u64;
-            return Ok(Some(Error::provider(
-                "Daily search budget exhausted. Retry after midnight Pacific time",
-                429,
-                Some(wait),
-            )));
+        if !available {
+            return Err(Error::DailyBudget {
+                retry_after: (midnight as f64 - now).ceil().max(1.0) as u64,
+            });
+        }
+        if let Some(reserve_page) = reserve {
+            reserve_page(db, now as i64, &day)?;
         }
         db.execute(
-            "UPDATE discovery_quota SET spent=spent+? WHERE provider=?",
-            rusqlite::params![SEARCH_COST, self.name],
+            "UPDATE discovery_quota SET spent=spent+?,units_spent=units_spent+? WHERE provider=?",
+            rusqlite::params![searches, units, self.name],
         )?;
-        Ok(None)
+        Ok(())
     }
 
-    pub fn fixture_search(&self) -> Result<()> {
-        let db = self.store.connect()?;
-        db.execute_batch("BEGIN IMMEDIATE")?;
-        let err = self.one_off(&db, now_unix())?;
-        db.execute_batch("COMMIT")?;
-        if let Some(e) = err {
-            return Err(e);
+    fn fixture_charge(&self, resource: &str, reserve: Option<PageReservation<'_>>) -> Result<()> {
+        let mut db = self.store.connect()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = self.charge(&tx, resource, now_unix(), reserve);
+        if matches!(result, Ok(()) | Err(Error::DailyBudget { .. })) {
+            tx.commit()?;
         }
-        Ok(())
+        result
     }
 
     fn check_rate(&self, db: &rusqlite::Connection, now: f64) -> Result<()> {
@@ -405,18 +438,17 @@ impl SharedCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn request<F, R>(
+    pub fn request<F>(
         &self,
         resource: &str,
         params: &BTreeMap<String, String>,
         download: F,
         oauth: bool,
         fresh: bool,
-        reserve: Option<R>,
+        reserve: Option<PageReservation<'_>>,
     ) -> Result<Vec<u8>>
     where
         F: FnOnce() -> Result<Vec<u8>>,
-        R: FnOnce() -> Result<()>,
     {
         let digest = if !oauth {
             let key_json = serde_json::to_vec(&(resource, params))
@@ -428,7 +460,6 @@ impl SharedCoordinator {
         let owner = Uuid::new_v4().simple().to_string();
         let ttl = self.store.settings.youtube_cache_seconds;
         let mut other_owner: Option<String> = None;
-        let mut budget_err: Option<Error> = None;
 
         {
             let db = self.store.connect()?;
@@ -459,25 +490,21 @@ impl SharedCoordinator {
                     count(&db, "joined_requests", 1)?;
                 } else {
                     self.check_rate(&db, now)?;
-                    if resource == "search" && reserve.is_none() {
-                        budget_err = self.one_off(&db, now)?;
-                    }
-                    if budget_err.is_none() {
+                    self.charge(&db, resource, now, reserve)?;
+                    db.execute(
+                        "INSERT INTO provider_requests VALUES (?,?,?)",
+                        rusqlite::params![
+                            &owner,
+                            now,
+                            self.store.settings.youtube_requests_per_minute as i64
+                        ],
+                    )?;
+                    if let Some(ref dig) = digest {
+                        db.execute("DELETE FROM provider_cache WHERE digest=?", [dig.as_slice()])?;
                         db.execute(
-                            "INSERT INTO provider_requests VALUES (?,?,?)",
-                            rusqlite::params![
-                                &owner,
-                                now,
-                                self.store.settings.youtube_requests_per_minute as i64
-                            ],
+                            "INSERT INTO provider_flights VALUES (?,?,?)",
+                            rusqlite::params![dig.as_slice(), &owner, now + 120.0],
                         )?;
-                        if let Some(ref dig) = digest {
-                            db.execute("DELETE FROM provider_cache WHERE digest=?", [dig.as_slice()])?;
-                            db.execute(
-                                "INSERT INTO provider_flights VALUES (?,?,?)",
-                                rusqlite::params![dig.as_slice(), &owner, now + 120.0],
-                            )?;
-                        }
                     }
                 }
                 Ok(None)
@@ -489,6 +516,11 @@ impl SharedCoordinator {
                 }
                 Ok(None) => {
                     db.execute_batch("COMMIT")?;
+                }
+                Err(e @ Error::DailyBudget { .. }) => {
+                    // A tighter limit still applies to the rest of this Pacific day.
+                    db.execute_batch("COMMIT")?;
+                    return Err(e);
                 }
                 Err(e) => {
                     let _ = db.execute_batch("ROLLBACK");
@@ -507,32 +539,15 @@ impl SharedCoordinator {
             }
             return self.wait_flight(dig, &other);
         }
-        if let Some(err) = budget_err {
-            return Err(err);
-        }
-
-        let mut sent = false;
-        let mut cooldown: Option<i64> = None;
-        let result = (|| -> Result<Vec<u8>> {
-            if let Some(r) = reserve {
-                r()?;
-            }
-            sent = true;
-            download()
-        })();
-        if let Err(ref e) = result {
-            if sent {
-                if let Some(ra) = e.retry_after() {
-                    cooldown = Some((now_unix() + ra as f64).ceil() as i64);
-                }
-            }
-        }
+        let result = download();
+        let cooldown = result
+            .as_ref()
+            .err()
+            .and_then(Error::retry_after)
+            .map(|ra| (now_unix() + ra as f64).ceil() as i64);
 
         if let Ok(db) = self.store.connect() {
             if db.execute_batch("BEGIN IMMEDIATE").is_ok() {
-                if !sent {
-                    let _ = db.execute("DELETE FROM provider_requests WHERE id=?", [&owner]);
-                }
                 if let Some(cd) = cooldown {
                     let _ = db.execute(
                         "INSERT INTO discovery_quota(provider,day,budget,retry_at) VALUES (?,'',?,?) \
@@ -565,6 +580,13 @@ impl SharedCoordinator {
         }
         result
     }
+}
+
+fn check_fixture_id(data: &Value, video: &str) -> Result<()> {
+    if data["id"].as_str() != Some(video) {
+        return Err(Error::provider("Unknown fixture video", 404, None));
+    }
+    Ok(())
 }
 
 pub enum Provider {
@@ -609,7 +631,10 @@ impl Provider {
     pub fn resolve_channel(&self, channel: &str) -> Result<String> {
         let ch = validate_channel_ref(channel)?;
         match self {
-            Self::Fixture { data, .. } => {
+            Self::Fixture { data, shared } => {
+                if ch.starts_with('@') {
+                    shared.fixture_charge("channels", None)?;
+                }
                 let cid = data["snippet"]["channelId"].as_str().unwrap_or("");
                 if ch == cid
                     || matches!(
@@ -635,7 +660,7 @@ impl Provider {
                 let mut params = BTreeMap::new();
                 params.insert("part".into(), "id".into());
                 params.insert("forHandle".into(), ch);
-                let data = self.yt_api("channels", &params, false, false, None::<fn() -> Result<()>>)?;
+                let data = self.yt_api("channels", &params, false, false, None)?;
                 let items = data["items"]
                     .as_array()
                     .ok_or_else(|| Error::provider(INVALID, 502, None))?;
@@ -651,18 +676,15 @@ impl Provider {
         }
     }
 
-    pub fn search<R>(&self, mut filters: Discovery, reserve: Option<R>) -> Result<VideoPage>
-    where
-        R: FnOnce() -> Result<()>,
-    {
-        filters.validate()?;
+    pub fn search(
+        &self,
+        mut filters: Discovery,
+        reserve: Option<PageReservation<'_>>,
+    ) -> Result<VideoPage> {
+        let (after, before) = filters.validate_and_parse_dates()?;
         match self {
             Self::Fixture { data, shared } => {
-                if let Some(r) = reserve {
-                    r()?;
-                } else {
-                    shared.fixture_search()?;
-                }
+                shared.fixture_charge("search", reserve)?;
                 let s = &data["snippet"];
                 let cid = s["channelId"].as_str().unwrap_or("");
                 if let Some(ref fcid) = filters.channel_id {
@@ -677,9 +699,7 @@ impl Provider {
                         ));
                     }
                 }
-                let pub_dt = DateTime::parse_from_rfc3339(s["publishedAt"].as_str().unwrap_or(""))
-                    .map(|d| d.with_timezone(&Utc))
-                    .ok();
+                let pub_dt = s["publishedAt"].as_str().and_then(parse_rfc3339);
                 let mut text = String::new();
                 if let Some(obj) = s.as_object() {
                     for v in obj.values() {
@@ -695,14 +715,8 @@ impl Provider {
                         .split_whitespace()
                         .all(|w| text_low.contains(w))
                 });
-                let after_miss = filters.published_after.as_deref().is_some_and(|a| {
-                    let adt = DateTime::parse_from_rfc3339(a).ok().map(|d| d.with_timezone(&Utc));
-                    matches!((pub_dt, adt), (Some(p), Some(a)) if p < a)
-                });
-                let before_miss = filters.published_before.as_deref().is_some_and(|b| {
-                    let bdt = DateTime::parse_from_rfc3339(b).ok().map(|d| d.with_timezone(&Utc));
-                    matches!((pub_dt, bdt), (Some(p), Some(b)) if p >= b)
-                });
+                let after_miss = matches!((pub_dt, after), (Some(p), Some(a)) if p < a);
+                let before_miss = matches!((pub_dt, before), (Some(p), Some(b)) if p >= b);
                 if filters.page_token.is_some()
                     || query_miss
                     || filters.channel_id.as_deref().is_some_and(|c| c != cid)
@@ -734,19 +748,11 @@ impl Provider {
                 if let Some(tok) = &filters.page_token {
                     params.insert("pageToken".into(), tok.clone());
                 }
-                if let Some(a) = &filters.published_after {
-                    let dt = DateTime::parse_from_rfc3339(a)
-                        .unwrap()
-                        .with_timezone(&Utc)
-                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-                    params.insert("publishedAfter".into(), dt);
+                if let Some(a) = after {
+                    params.insert("publishedAfter".into(), a.format_utc("Z"));
                 }
-                if let Some(b) = &filters.published_before {
-                    let dt = DateTime::parse_from_rfc3339(b)
-                        .unwrap()
-                        .with_timezone(&Utc)
-                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-                    params.insert("publishedBefore".into(), dt);
+                if let Some(b) = before {
+                    params.insert("publishedBefore".into(), b.format_utc("Z"));
                 }
                 let data = self.yt_api("search", &params, false, false, reserve)?;
                 parse_video_page(&data)
@@ -757,17 +763,16 @@ impl Provider {
     pub fn metadata(&self, video: &str, fresh: bool) -> Result<Value> {
         let v = video_id(video)?;
         match self {
-            Self::Fixture { data, .. } => {
-                if data["id"].as_str() != Some(v.as_str()) {
-                    return Err(Error::provider("Unknown fixture video", 404, None));
-                }
+            Self::Fixture { data, shared } => {
+                shared.fixture_charge("videos", None)?;
+                check_fixture_id(data, &v)?;
                 Ok(serde_json::json!({"id": data["id"], "snippet": data["snippet"]}))
             }
             Self::YouTube { .. } => {
                 let mut params = BTreeMap::new();
                 params.insert("part".into(), "snippet,contentDetails,statistics".into());
                 params.insert("id".into(), v.clone());
-                let data = self.yt_api("videos", &params, false, fresh, None::<fn() -> Result<()>>)?;
+                let data = self.yt_api("videos", &params, false, fresh, None)?;
                 let items = data["items"]
                     .as_array()
                     .ok_or_else(|| Error::provider(INVALID, 502, None))?;
@@ -796,8 +801,9 @@ impl Provider {
             return Err(Error::validation("limit must be between 1 and 50"));
         }
         match self {
-            Self::Fixture { data, .. } => {
-                self.metadata(&v, false)?;
+            Self::Fixture { data, shared } => {
+                shared.fixture_charge("commentThreads", None)?;
+                check_fixture_id(data, &v)?;
                 let comments = if page_token.is_some() {
                     Vec::new()
                 } else {
@@ -823,7 +829,7 @@ impl Provider {
                     }
                     params.insert("pageToken".into(), tok.to_string());
                 }
-                let data = self.yt_api("commentThreads", &params, false, false, None::<fn() -> Result<()>>)?;
+                let data = self.yt_api("commentThreads", &params, false, false, None)?;
                 let items = data["items"]
                     .as_array()
                     .ok_or_else(|| Error::provider(INVALID, 502, None))?;
@@ -849,8 +855,9 @@ impl Provider {
     pub fn tracks(&self, video: &str) -> Result<Vec<Track>> {
         let v = video_id(video)?;
         match self {
-            Self::Fixture { .. } => {
-                self.metadata(&v, false)?;
+            Self::Fixture { data, shared } => {
+                shared.fixture_charge("captions", None)?;
+                check_fixture_id(data, &v)?;
                 Ok(vec![Track {
                     track_id: "demo-en".into(),
                     language: "en".into(),
@@ -861,7 +868,7 @@ impl Provider {
                 let mut params = BTreeMap::new();
                 params.insert("part".into(), "snippet".into());
                 params.insert("videoId".into(), v.clone());
-                let data = self.yt_api("captions", &params, true, false, None::<fn() -> Result<()>>)?;
+                let data = self.yt_api("captions", &params, true, false, None)?;
                 let items = data["items"]
                     .as_array()
                     .ok_or_else(|| Error::provider(INVALID, 502, None))?;
@@ -903,11 +910,12 @@ impl Provider {
     pub fn captions(&self, video: &str, track_id: &str) -> Result<(Vec<u8>, String)> {
         let tid = validate_track_id(track_id)?;
         match self {
-            Self::Fixture { data, .. } => {
+            Self::Fixture { data, shared } => {
                 let tracks = self.tracks(video)?;
                 if tracks.first().map(|t| t.track_id.as_str()) != Some(tid.as_str()) {
                     return Err(Error::provider("Unknown fixture track", 404, None));
                 }
+                shared.fixture_charge(&format!("captions/{tid}"), None)?;
                 let vtt = data["captions"].as_str().unwrap_or("");
                 Ok((vtt.as_bytes().to_vec(), "en".to_string()))
             }
@@ -921,7 +929,7 @@ impl Provider {
                             &params,
                             true,
                             false,
-                            None::<fn() -> Result<()>>,
+                            None,
                         )?;
                         return Ok((bytes, track.language));
                     }
@@ -935,17 +943,14 @@ impl Provider {
         }
     }
 
-    fn yt_api<R>(
+    fn yt_api(
         &self,
         resource: &str,
         params: &BTreeMap<String, String>,
         oauth: bool,
         fresh: bool,
-        reserve: Option<R>,
-    ) -> Result<Value>
-    where
-        R: FnOnce() -> Result<()>,
-    {
+        reserve: Option<PageReservation<'_>>,
+    ) -> Result<Value> {
         let bytes = self.yt_request(resource, params, oauth, fresh, reserve)?;
         let mut parsed: Value =
             serde_json::from_slice(&bytes).map_err(|_| Error::provider(INVALID, 502, None))?;
@@ -963,17 +968,14 @@ impl Provider {
         Ok(parsed)
     }
 
-    fn yt_request<R>(
+    fn yt_request(
         &self,
         resource: &str,
         params: &BTreeMap<String, String>,
         oauth: bool,
         fresh: bool,
-        reserve: Option<R>,
-    ) -> Result<Vec<u8>>
-    where
-        R: FnOnce() -> Result<()>,
-    {
+        reserve: Option<PageReservation<'_>>,
+    ) -> Result<Vec<u8>> {
         let Self::YouTube {
             settings,
             shared,

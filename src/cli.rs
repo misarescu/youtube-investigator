@@ -523,7 +523,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                     limit,
                     page_token,
                 },
-                None::<fn() -> Result<()>>,
+                None,
             )?;
             serde_json::to_value(page).unwrap()
         }

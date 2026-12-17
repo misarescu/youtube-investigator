@@ -1,5 +1,5 @@
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path};
 
 use crate::error::{Error, Result};
@@ -281,7 +281,10 @@ fn is_reparse_or_symlink(meta: &Metadata) -> bool {
 }
 
 pub fn read_import(root: Option<&Path>, name: &str, limit: usize) -> Result<Vec<u8>> {
-    let file = open_import(root, name, limit)?;
+    read_open_import(open_import(root, name, limit)?, limit)
+}
+
+pub(crate) fn read_open_import(file: File, limit: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     file.take((limit as u64) + 1)
         .read_to_end(&mut buf)
@@ -294,8 +297,28 @@ pub fn read_import(root: Option<&Path>, name: &str, limit: usize) -> Result<Vec<
     Ok(buf)
 }
 
-/// Cross-platform `(dev, ino, size, mtime_ns, ctime_ns)` metadata fingerprint.
-pub fn metadata_stamp(meta: &Metadata) -> (u64, u64, u64, i128, i128) {
+/// Device, file ID, size, modification time and change (Windows creation) time in ns.
+pub type MetadataStamp = (u64, u64, u64, i128, i128);
+
+/// Stat trusted model components without opening potentially blocking files on Unix.
+pub(crate) fn model_file_stamp(path: &Path) -> io::Result<MetadataStamp> {
+    #[cfg(windows)]
+    {
+        metadata_stamp(&File::open(path)?)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::metadata(path).map(stamp_from_metadata)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn metadata_stamp(file: &File) -> io::Result<MetadataStamp> {
+    file.metadata().map(stamp_from_metadata)
+}
+
+#[cfg(not(windows))]
+fn stamp_from_metadata(meta: Metadata) -> MetadataStamp {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -326,8 +349,52 @@ pub fn metadata_stamp(meta: &Metadata) -> (u64, u64, u64, i128, i128) {
     }
 }
 
+#[cfg(windows)]
+pub fn metadata_stamp(file: &File) -> io::Result<MetadataStamp> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    // Rust 1.89 has no stable MetadataExt accessors for the volume and file ID.
+    // BY_HANDLE_FILE_INFORMATION uses DWORD pairs (low, high) for each FILETIME.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation: [u32; 2],
+        last_access: [u32; 2],
+        last_write: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut ByHandleFileInformation) -> i32;
+    }
+
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: the borrowed File keeps the handle live and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let combine = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
+    let unix_ns =
+        |[low, high]: [u32; 2]| (i128::from(combine(high, low)) - 116_444_736_000_000_000) * 100;
+    Ok((
+        u64::from(info.volume_serial),
+        combine(info.index_high, info.index_low),
+        combine(info.size_high, info.size_low),
+        unix_ns(info.last_write),
+        unix_ns(info.creation),
+    ))
+}
+
 pub fn file_identity(file: &File) -> Result<String> {
-    let meta = file.metadata().map_err(|e| Error::runtime(e.to_string()))?;
-    let (dev, ino, size, mtime_ns, ctime_ns) = metadata_stamp(&meta);
+    let (dev, ino, size, mtime_ns, ctime_ns) =
+        metadata_stamp(file).map_err(|_| Error::runtime("Cannot identify opened file"))?;
     Ok(format!("{dev}:{ino}:{size}:{mtime_ns}:{ctime_ns}"))
 }

@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{set_id_re, validate_limit, validate_offset, video_id};
-use crate::providers::{Discovery, Provider, SEARCH_COST, VideoPage, pacific_day_and_midnight};
+use crate::providers::{Discovery, Provider, VideoPage, pacific_day_and_midnight, roll_quota_day};
 
 pub const LEASE_SECONDS: i64 = 120;
 pub const RETENTION_SECONDS: i64 = 30 * 86_400;
@@ -52,7 +52,7 @@ fn state_message(state: &str) -> &'static str {
         "ready" => "Resume to fetch one page.",
         "running" => "Page in progress. Check status again or resume after the lease expires.",
         "complete" => "All queries complete.",
-        "budget_exhausted" => "Daily search budget exhausted. Resume after midnight Pacific time.",
+        "budget_exhausted" => "Daily provider budget exhausted. Resume after midnight Pacific time.",
         "cooldown" => "Provider rate or quota limit. Wait at least retry_after seconds before resuming.",
         "invalid_page_token" => "Rejected or repeated page token. Start a new investigation.",
         "provider_error" => "Search failed. Check credentials, filters and connectivity before resuming.",
@@ -97,13 +97,7 @@ impl Investigations {
                 "DELETE FROM investigations WHERE created<=?",
                 [now - RETENTION_SECONDS],
             )?;
-            db.execute(
-                "INSERT INTO discovery_quota(provider,day,budget) VALUES (?,?,?) \
-                 ON CONFLICT(provider) DO UPDATE SET day=excluded.day, \
-                 spent=CASE WHEN day=excluded.day THEN spent ELSE 0 END, \
-                 budget=CASE WHEN day=excluded.day THEN min(budget,excluded.budget) ELSE excluded.budget END",
-                rusqlite::params![self.name, &day, self.store.settings.discovery_daily_budget],
-            )?;
+            roll_quota_day(&db, self.name, &day, &self.store.settings)?;
             f(&db, now, &day)
         })();
         match res {
@@ -158,6 +152,26 @@ impl Investigations {
         published_after: Option<&str>,
         published_before: Option<&str>,
     ) -> Result<Investigation> {
+        let filters = self.prepare_start(
+            queries, daily_budget, page_size, channel_id, published_after, published_before,
+        )?;
+        let key = Uuid::new_v4().simple().to_string();
+        self.with_tx(|db, now, day| {
+            self.insert_start(db, &key, now, day, daily_budget, &filters)
+        })?;
+        self.status(&key, 20, 0)
+    }
+
+    /// Resolve handles outside the write transaction, including for workflow runs.
+    pub(crate) fn prepare_start(
+        &self,
+        queries: &[String],
+        daily_budget: i64,
+        page_size: usize,
+        channel_id: Option<&str>,
+        published_after: Option<&str>,
+        published_before: Option<&str>,
+    ) -> Result<Vec<Discovery>> {
         if queries.is_empty() || queries.len() > 20 {
             return Err(Error::validation("Expected 1–20 queries"));
         }
@@ -188,22 +202,30 @@ impl Investigations {
             }
             filters.push(d);
         }
-        let key = Uuid::new_v4().simple().to_string();
-        self.with_tx(|db, now, day| {
+        Ok(filters)
+    }
+
+    pub(crate) fn insert_start(
+        &self,
+        db: &Connection,
+        key: &str,
+        now: i64,
+        day: &str,
+        daily_budget: i64,
+        filters: &[Discovery],
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO investigations(id,provider,created,budget,day) VALUES (?,?,?,?,?)",
+            rusqlite::params![key, self.name, now, daily_budget, day],
+        )?;
+        for (i, f) in filters.iter().enumerate() {
+            let raw = serde_json::to_string(f).map_err(|e| Error::runtime(e.to_string()))?;
             db.execute(
-                "INSERT INTO investigations(id,provider,created,budget,day) VALUES (?,?,?,?,?)",
-                rusqlite::params![&key, self.name, now, daily_budget, day],
+                "INSERT INTO discovery_queries(investigation,position,filters) VALUES (?,?,?)",
+                rusqlite::params![key, i as i64, raw],
             )?;
-            for (i, f) in filters.iter().enumerate() {
-                let raw = serde_json::to_string(f).map_err(|e| Error::runtime(e.to_string()))?;
-                db.execute(
-                    "INSERT INTO discovery_queries(investigation,position,filters) VALUES (?,?,?)",
-                    rusqlite::params![&key, i as i64, raw],
-                )?;
-            }
-            Ok(())
-        })?;
-        self.status(&key, 20, 0)
+        }
+        Ok(())
     }
 
     pub fn status(&self, investigation_id: &str, limit: i64, offset: i64) -> Result<Investigation> {
@@ -303,34 +325,33 @@ impl Investigations {
         })
     }
 
-    fn reserve(&self, key: &str, lease: &str) -> std::result::Result<(), PauseReason> {
-        let res = self.with_tx(|db, now, day| {
-            let row = self.get_row(db, key, day)?;
-            if row.lease.as_deref() != Some(lease)
-                || row.lease_until.unwrap_or(0) <= now
-                || row.retry_at > now
-            {
-                return Ok(Err(PauseReason("ready")));
-            }
-            if row.spent + SEARCH_COST > row.budget
-                || row.shared_spent + SEARCH_COST > row.shared_budget
-            {
-                return Ok(Err(PauseReason("budget_exhausted")));
-            }
-            db.execute(
-                "UPDATE discovery_quota SET spent=spent+? WHERE provider=?",
-                rusqlite::params![SEARCH_COST, self.name],
-            )?;
-            db.execute(
-                "UPDATE investigations SET spent=spent+? WHERE id=?",
-                rusqlite::params![SEARCH_COST, key],
-            )?;
-            Ok(Ok(()))
-        });
-        match res {
-            Ok(inner) => inner,
-            Err(_) => Err(PauseReason("provider_error")),
+    // Called inside the same immediate transaction as the shared reservation.
+    fn reserve_page(
+        &self,
+        db: &Connection,
+        key: &str,
+        lease: &str,
+        now: i64,
+        day: &str,
+    ) -> Result<()> {
+        let row = self.get_row(db, key, day)?;
+        if row.lease.as_deref() != Some(lease)
+            || row.lease_until.unwrap_or(0) <= now
+            || row.retry_at > now
+        {
+            return Err(Error::runtime("Investigation lease unavailable"));
         }
+        if row.spent >= row.budget {
+            let (_, midnight) = pacific_day_and_midnight(now);
+            return Err(Error::DailyBudget {
+                retry_after: (midnight - now).max(1) as u64,
+            });
+        }
+        db.execute(
+            "UPDATE investigations SET spent=spent+1 WHERE id=?",
+            [key],
+        )?;
+        Ok(())
     }
 
     pub fn resume(&self, investigation_id: &str) -> Result<Investigation> {
@@ -381,23 +402,15 @@ impl Investigations {
         let mut state = "ready".to_string();
         let mut retry: i64 = 0;
 
-        let paused_state = std::cell::RefCell::new(None::<&'static str>);
         let res = self.provider.search(
             filters,
-            Some(|| match self.reserve(key, lease) {
-                Ok(()) => Ok(()),
-                Err(PauseReason(st)) => {
-                    *paused_state.borrow_mut() = Some(st);
-                    Err(Error::runtime("__paused__"))
-                }
-            }),
+            Some(&|db, now, day| self.reserve_page(db, key, lease, now, day)),
         );
         match res {
             Ok(vp) => page = Some(vp),
+            Err(Error::DailyBudget { .. }) => state = "budget_exhausted".into(),
             Err(e) => {
-                if let Some(st) = *paused_state.borrow() {
-                    state = st.to_string();
-                } else if let Error::Provider {
+                if let Error::Provider {
                     status,
                     retry_after,
                     ..
@@ -481,5 +494,3 @@ struct InvRow {
     shared_spent: i64,
     retry_at: i64,
 }
-
-struct PauseReason(&'static str);

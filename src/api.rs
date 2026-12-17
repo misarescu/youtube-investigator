@@ -8,6 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::error::{Error, Result};
 use crate::evidence::{validate_limit, validate_offset};
@@ -29,13 +31,31 @@ fn check_trusted_host(headers: &HeaderMap) -> bool {
     name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
 }
 
-/// Refuse requests a web page could cause. The API has no credentials, so a
-/// cross-site request would otherwise spend provider quota or probe the index.
-async fn guard(request: Request, next: Next) -> Response {
+fn valid_bearer(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Some((scheme, token)) = value.to_str().ok().and_then(|v| v.split_once(' ')) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("Bearer")
+        && !token.is_empty()
+        && bool::from(expected.ct_eq(&Sha256::digest(token.as_bytes())))
+}
+
+/// Check the host and browser origin even when a valid credential is present.
+async fn guard(
+    State(expected): State<Option<[u8; 32]>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let mut response = if !check_trusted_host(request.headers()) {
         StatusCode::BAD_REQUEST.into_response()
     } else if from_another_site(request.headers()) {
         StatusCode::FORBIDDEN.into_response()
+    } else if expected.is_some_and(|digest| !valid_bearer(request.headers(), &digest)) {
+        (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response()
     } else {
         next.run(request).await
     };
@@ -97,7 +117,7 @@ async fn videos_handler(
                 limit: q.limit,
                 page_token: q.page_token,
             },
-            None::<fn() -> Result<()>>,
+            None,
         )?;
         Ok(serde_json::to_value(page).unwrap())
     })
@@ -233,13 +253,18 @@ async fn evidence_handler(
 }
 
 pub fn create_api_router(app: Arc<Investigator>) -> Router {
+    let expected: Option<[u8; 32]> = app
+        .settings
+        .local_api_token
+        .as_ref()
+        .map(|token| Sha256::digest(token.expose().as_bytes()).into());
     Router::new()
         .route("/videos", get(videos_handler))
         .route("/metadata", get(metadata_handler))
         .route("/search", get(search_handler))
         .route("/context", get(context_handler))
         .route("/evidence/{evidence_id}", get(evidence_handler))
-        .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn_with_state(expected, guard))
         .with_state(app)
 }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use tempfile::tempdir;
 use youtube_investigator::config::{ProviderKind, Settings};
-use youtube_investigator::error::{Error, Result};
+use youtube_investigator::error::Error;
 use youtube_investigator::ingestion::{IngestArgs, Investigator};
 use youtube_investigator::providers::SharedCoordinator;
 
@@ -16,8 +16,6 @@ fn investigator(dir: &tempfile::TempDir) -> Investigator {
     })
     .unwrap()
 }
-
-const NO_RESERVATION: Option<fn() -> Result<()>> = None;
 
 #[test]
 fn shared_search_budget_charges_dispatches_but_not_cache_hits() {
@@ -32,7 +30,7 @@ fn shared_search_budget_charges_dispatches_but_not_cache_hits() {
             || Ok(b"public".to_vec()),
             false,
             false,
-            NO_RESERVATION,
+            None,
         )
         .unwrap();
     let hit = other
@@ -42,7 +40,7 @@ fn shared_search_budget_charges_dispatches_but_not_cache_hits() {
             || panic!("unexpected dispatch"),
             false,
             false,
-            NO_RESERVATION,
+            None,
         )
         .unwrap();
     assert_eq!(hit, cached);
@@ -53,7 +51,7 @@ fn shared_search_budget_charges_dispatches_but_not_cache_hits() {
             || panic!("over budget"),
             false,
             true,
-            NO_RESERVATION,
+            None,
         )
         .unwrap_err();
     assert_eq!(error.http_status(), 429);
@@ -75,7 +73,7 @@ fn authorized_responses_bypass_cache_and_cooldown_is_shared() {
                 || Ok(body.as_bytes().to_vec()),
                 true,
                 false,
-                NO_RESERVATION,
+                None,
             )
             .unwrap();
         assert_eq!(reply, body.as_bytes());
@@ -94,7 +92,7 @@ fn authorized_responses_bypass_cache_and_cooldown_is_shared() {
             || Err(Error::provider("Slow down", 429, Some(60))),
             false,
             false,
-            NO_RESERVATION,
+            None,
         )
         .unwrap_err();
     let error = other
@@ -104,7 +102,7 @@ fn authorized_responses_bypass_cache_and_cooldown_is_shared() {
             || panic!("dispatched during cooldown"),
             false,
             false,
-            NO_RESERVATION,
+            None,
         )
         .unwrap_err();
     assert_eq!(error.http_status(), 429);

@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the latest release (currently 1.2). Earlier releases, including the Python-only 0.x line, are not patched. Upgrade before reporting.
+Security fixes go into the latest release (currently 1.3). Earlier releases, including the Python-only 0.x line, are not patched. Upgrade before reporting.
 
 ## Reporting a vulnerability
 
@@ -23,7 +23,7 @@ Reports in scope include: reading or writing outside `IMPORT_ROOT` or `AUDIO_ARC
 
 Out of scope:
 
-- An operator exposing the unauthenticated local API beyond loopback, running the remote service without a TLS proxy, or sharing one database between groups that must not see each other's data. [docs/remote.md](docs/remote.md) and [docs/deployment.md](docs/deployment.md) describe the supported setups.
+- An operator exposing the local API beyond loopback, running the remote service without a TLS proxy, or sharing one database between groups that must not see each other's data. [docs/remote.md](docs/remote.md) and [docs/deployment.md](docs/deployment.md) describe the supported setups.
 - Whether a transcript is authentic or a claim is true. Evidence is unverified by design.
 - Vulnerabilities in FFmpeg, speech models or other software the operator installs. Keep them patched and isolate untrusted media.
 - Load from an actor that stays within the request rate the operator granted it.
@@ -36,7 +36,7 @@ Each release publishes `SHA256SUMS` and a signed build provenance attestation fo
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify youtube-investigator-1.2.0-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
+gh attestation verify youtube-investigator-1.3.0-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
 ```
 
 The second command confirms the file was built by this repository's release workflow from the tagged commit.

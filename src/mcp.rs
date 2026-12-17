@@ -336,7 +336,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                     limit: opt_i64(args, "limit", 10)? as usize,
                     page_token: opt_str(args, "page_token")?.map(ToString::to_string),
                 },
-                None::<fn() -> Result<()>>,
+                None,
             )?;
             Ok(serde_json::to_value(page).unwrap())
         }
@@ -351,7 +351,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                     limit: opt_i64(args, "limit", 10)? as usize,
                     page_token: opt_str(args, "page_token")?.map(ToString::to_string),
                 },
-                None::<fn() -> Result<()>>,
+                None,
             )?;
             Ok(serde_json::to_value(page).unwrap())
         }

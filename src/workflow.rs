@@ -1,16 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::db::Store;
+use crate::db::{Store, check_actor_limit};
 use crate::error::{Error, Result, check_range, parse_json};
 use crate::evidence::{id_re, set_id_re, validate_origin};
 use crate::ingestion::{IngestArgs, Investigator};
-use crate::providers::{Discovery, validate_channel_ref, validate_track_id};
-use crate::results::{ResultRequest, research_results};
+use crate::investigations::RETENTION_SECONDS;
+use crate::providers::{Discovery, pacific_day_and_midnight, validate_channel_ref, validate_track_id};
+use crate::results::{ResultRequest, check_set_capacity, research_results_with_lease, reserve_set};
 use crate::search::{SearchOptions, search_clause};
 use crate::sources;
 
@@ -217,115 +219,175 @@ fn local_videos(store: &Store, search: &ResultRequest) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
-    let request = validate_run_request(raw)?;
-    let store = &app.store;
-    let actor = &app.settings.agent_name;
+fn check_active_capacity(db: &Connection, store: &Store, now: f64) -> Result<()> {
+    let active: i64 = db.query_row("SELECT count(*) FROM runs WHERE until>?", [now], |r| r.get(0))?;
+    let limit = store.settings.max_active_runs;
+    if active >= limit as i64 {
+        return Err(Error::validation(format!(
+            "Workspace active run limit reached (MAX_ACTIVE_RUNS={limit}). Try again later"
+        )));
+    }
+    Ok(())
+}
 
-    let key = if let Some(rid) = &request.run_id {
-        rid.clone()
-    } else if request.discovery.is_none() {
-        let k = Uuid::new_v4().simple().to_string();
-        let plan_json = serde_json::to_string(&request).map_err(|e| Error::runtime(e.to_string()))?;
-        let db = store.connect()?;
-        db.execute_batch("BEGIN IMMEDIATE")?;
-        db.execute(
-            "INSERT INTO investigations(id,provider,created,budget,day,spent,state) \
-             VALUES(?,?,?,?,?,?,?)",
-            rusqlite::params![&k, "local", now_unix() as i64, 0i64, "", 0i64, "complete"],
-        )?;
-        db.execute(
-            "INSERT INTO runs(id,actor,plan) VALUES(?,?,?)",
-            rusqlite::params![&k, actor, plan_json],
-        )?;
-        db.execute_batch("COMMIT")?;
-        k
-    } else {
-        let disc = request.discovery.as_ref().unwrap();
-        let initial = app.investigations.start(
-            disc,
+fn check_start_capacity(db: &Connection, store: &Store, now: f64) -> Result<()> {
+    // Match discovery retention even if this actor only starts local searches.
+    db.execute(
+        "DELETE FROM investigations WHERE created<=? AND coalesce(lease_until,0)<=? \
+         AND NOT EXISTS (SELECT 1 FROM runs WHERE id=investigations.id AND until>?)",
+        rusqlite::params![now as i64 - RETENTION_SECONDS, now, now],
+    )?;
+    check_actor_limit(
+        db,
+        "SELECT 1 FROM runs WHERE actor=?",
+        &store.settings.agent_name,
+        "MAX_RUNS_PER_ACTOR",
+        store.settings.max_runs_per_actor,
+    )?;
+    check_active_capacity(db, store, now)
+}
+
+struct RunClaim {
+    plan: RunRequest,
+    progress: Map<String, Value>,
+    reserved: bool,
+}
+
+fn claim_run(
+    app: &Investigator,
+    request: &RunRequest,
+    key: &str,
+    lease: &str,
+) -> Result<RunClaim> {
+    let store = &app.store;
+    let actor = &store.settings.agent_name;
+    let mut db = store.connect()?;
+    let filters = if let Some(queries) = &request.discovery {
+        // Never spend a handle lookup for an actor already at capacity. Roll back
+        // this preflight before contacting the provider, then recheck under lock.
+        if request.channel_id.as_deref().is_some_and(|id| id.starts_with('@')) {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_unix();
+            check_start_capacity(&tx, store, now)?;
+            if request.search.as_ref().is_some_and(|s| s.save) {
+                check_set_capacity(&tx, store, now)?;
+            }
+            tx.rollback()?;
+        }
+        Some(app.investigations.prepare_start(
+            queries,
             request.daily_budget,
             request.page_size,
             request.channel_id.as_deref(),
             request.published_after.as_deref(),
             request.published_before.as_deref(),
-        )?;
-        let k = initial.investigation_id;
-        let plan_json = serde_json::to_string(&request).map_err(|e| Error::runtime(e.to_string()))?;
-        let db = store.connect()?;
-        db.execute(
-            "INSERT INTO runs(id,actor,plan) VALUES(?,?,?)",
-            rusqlite::params![&k, actor, plan_json],
-        )?;
-        k
+        )?)
+    } else {
+        None
     };
 
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_unix();
+    let until = now + 300.0;
+    let (plan, progress) = if request.run_id.is_some() {
+        let row: Option<(f64, String, String)> = tx
+            .query_row(
+                "SELECT until,plan,progress FROM runs WHERE id=? AND actor=? AND cancelled=0",
+                rusqlite::params![key, actor],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((busy_until, plan_raw, prog_raw)) = row else {
+            return Err(Error::validation("Run unavailable or cancelled"));
+        };
+        if busy_until > now {
+            return Err(Error::validation(format!("Run busy. Resume run_id={key} later")));
+        }
+        check_active_capacity(&tx, store, now)?;
+        let plan: RunRequest =
+            serde_json::from_str(&plan_raw).map_err(|e| Error::runtime(e.to_string()))?;
+        let progress: Map<String, Value> =
+            serde_json::from_str(&prog_raw).map_err(|e| Error::runtime(e.to_string()))?;
+        (plan, progress)
+    } else {
+        check_start_capacity(&tx, store, now)?;
+        (request.clone(), Map::new())
+    };
+
+    // A resumed local run can reuse its previous set even at the limit.
+    // If the citations change, save_set checks the new allocation itself.
+    let reserved = plan.search.as_ref().is_some_and(|s| s.save) && !progress.contains_key("set_id");
+    if reserved {
+        reserve_set(&tx, store, lease, now, until)?;
+    }
+    if request.run_id.is_some() {
+        tx.execute(
+            "UPDATE runs SET lease=?,until=? WHERE id=?",
+            rusqlite::params![lease, until, key],
+        )?;
+    } else {
+        if let Some(filters) = filters {
+            let (day, _) = pacific_day_and_midnight(now as i64);
+            app.investigations.insert_start(
+                &tx, key, now as i64, &day, request.daily_budget, &filters,
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO investigations(id,provider,created,budget,day,spent,state) \
+                 VALUES(?,'local',?,0,'',0,'complete')",
+                rusqlite::params![key, now as i64],
+            )?;
+        }
+        let plan_json = serde_json::to_string(request).map_err(|e| Error::runtime(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO runs(id,actor,plan,lease,until) VALUES(?,?,?,?,?)",
+            rusqlite::params![key, actor, plan_json, lease, until],
+        )?;
+    }
+    tx.commit()?;
+    Ok(RunClaim { plan, progress, reserved })
+}
+
+pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
+    let request = validate_run_request(raw)?;
+    let store = &app.store;
+    let actor = &store.settings.agent_name;
+    let key = request.run_id.clone().unwrap_or_else(|| Uuid::new_v4().simple().to_string());
     if request.cancel {
-        let db = store.connect()?;
-        let changed = db.execute(
+        let mut db = store.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM result_sets WHERE id=(SELECT 'pending:'||lease FROM runs WHERE id=? AND actor=?)",
+            rusqlite::params![&key, actor],
+        )?;
+        let changed = tx.execute(
             "UPDATE runs SET cancelled=1,until=0,lease=NULL WHERE id=? AND actor=?",
             rusqlite::params![&key, actor],
         )?;
         if changed == 0 {
             return Err(Error::validation("Run unavailable"));
         }
+        tx.commit()?;
         return Ok(json!({"run_id": key, "state": "cancelled"}));
     }
 
     let lease = Uuid::new_v4().simple().to_string();
-    let (plan, mut progress) = {
-        let db = store.connect()?;
-        db.execute_batch("BEGIN IMMEDIATE")?;
-        let claim_res = (|| -> Result<(RunRequest, Map<String, Value>)> {
-            let now = now_unix();
-            let row: Option<(f64, String, String)> = db
-                .query_row(
-                    "SELECT until,plan,progress FROM runs WHERE id=? AND actor=? AND cancelled=0",
-                    rusqlite::params![&key, actor],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .ok();
-            let Some((until, plan_raw, prog_raw)) = row else {
-                return Err(Error::validation("Run unavailable or cancelled"));
-            };
-            let active: i64 =
-                db.query_row("SELECT count(*) FROM runs WHERE until>?", [now], |r| r.get(0))?;
-            if until > now || active >= store.settings.max_active_runs as i64 {
-                return Err(Error::validation(format!(
-                    "Run busy or workspace at capacity; resume run_id={key} later"
-                )));
-            }
-            db.execute(
-                "UPDATE runs SET lease=?,until=? WHERE id=?",
-                rusqlite::params![&lease, now + 300.0, &key],
-            )?;
-            let p: RunRequest =
-                serde_json::from_str(&plan_raw).map_err(|e| Error::runtime(e.to_string()))?;
-            let prog: Map<String, Value> =
-                serde_json::from_str(&prog_raw).unwrap_or_default();
-            Ok((p, prog))
-        })();
-        match claim_res {
-            Ok(v) => {
-                db.execute_batch("COMMIT")?;
-                v
-            }
-            Err(e) => {
-                let _ = db.execute_batch("ROLLBACK");
-                return Err(e);
-            }
-        }
-    };
+    let RunClaim { plan, mut progress, reserved } = claim_run(app, &request, &key, &lease)?;
+    let slot = reserved.then_some(lease.as_str());
 
     /// Frees the run when this attempt ends, including by a panic.
     struct Release<'a> {
         store: &'a Store,
         key: &'a str,
         lease: &'a str,
+        reserved: bool,
     }
     impl Drop for Release<'_> {
         fn drop(&mut self) {
             if let Ok(db) = self.store.connect() {
+                if self.reserved {
+                    let _ = db.execute("DELETE FROM result_sets WHERE id='pending:'||?", [self.lease]);
+                }
                 let _ = db.execute(
                     "UPDATE runs SET lease=NULL,until=0 WHERE id=? AND lease=?",
                     rusqlite::params![self.key, self.lease],
@@ -337,6 +399,7 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
         store,
         key: &key,
         lease: &lease,
+        reserved,
     };
 
     let run_res = (|| -> Result<Value> {
@@ -357,7 +420,9 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
                 .collect();
             let not_examined = all_videos.len() - accessible.len();
             let prev_set = progress.get("set_id").and_then(Value::as_str).map(ToString::to_string);
-            let results = research_results(store, search_req.clone(), None, prev_set.as_deref())?;
+            let results = research_results_with_lease(
+                store, search_req.clone(), None, prev_set.as_deref(), slot,
+            )?;
             if let Some(new_sid) = results.get("set_id").and_then(Value::as_str) {
                 if prev_set.as_deref() != Some(new_sid) {
                     progress.insert("set_id".into(), Value::String(new_sid.to_string()));
@@ -452,12 +517,8 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
                     Ok(_) => {
                         progress.insert(video.clone(), Value::String("imported".into()));
                     }
-                    Err(Error::Provider {
-                        status: st,
-                        retry_after,
-                        ..
-                    }) => {
-                        if let Some(ra) = retry_after {
+                    Err(e @ (Error::Provider { .. } | Error::DailyBudget { .. })) => {
+                        if let Some(ra) = e.retry_after() {
                             return Ok(json!({
                                 "run_id": key,
                                 "state": "cooldown",
@@ -468,7 +529,7 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
                                 "incomplete": true,
                             }));
                         }
-                        let tag = if matches!(st, 401 | 403) {
+                        let tag = if matches!(e.http_status(), 401 | 403) {
                             "access_denied"
                         } else {
                             "provider_error"
@@ -518,7 +579,9 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
             .cloned()
             .collect();
         checkpoint(store, &key, &lease, &progress)?;
-        let results = research_results(store, search_req.clone(), Some(&available), None)?;
+        let results = research_results_with_lease(
+            store, search_req.clone(), Some(&available), None, slot,
+        )?;
         let truncated = results
             .get("truncated")
             .and_then(Value::as_bool)

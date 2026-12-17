@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::db::Store;
+use crate::db::{Store, check_actor_limit};
 use crate::error::{Error, Result, check_range, parse_json};
 use crate::evidence::{set_id_re, validate_limit, validate_offset};
 
@@ -362,6 +362,13 @@ pub fn coordinate(store: &Store, raw: &Value, actor: &str) -> Result<Value> {
                 return Ok(json!({"items": items}));
             }
             "create" => {
+                check_actor_limit(
+                    &db,
+                    "SELECT 1 FROM tasks WHERE creator=?",
+                    actor,
+                    "MAX_TASKS_PER_ACTOR",
+                    store.settings.max_tasks_per_actor,
+                )?;
                 let (total, active, mine): (i64, i64, i64) = db.query_row(
                     "SELECT count(*), count(CASE WHEN finished IS NULL THEN 1 END),\
                      count(CASE WHEN finished IS NULL AND creator=? THEN 1 END) FROM tasks",

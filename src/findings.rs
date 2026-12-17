@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
-use chrono::DateTime;
 use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::db::Store;
+use crate::datetime::parse_rfc3339;
+use crate::db::{Store, check_actor_limit};
 use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{citation_re, set_id_re, validate_limit, validate_offset};
 use crate::sources;
@@ -131,8 +131,8 @@ pub fn submit_finding(store: &Store, req: Finding, actor: &str) -> Result<Value>
     }
     for dt_opt in [&req.recorded_at, &req.event_at] {
         if let Some(dt) = dt_opt {
-            DateTime::parse_from_rfc3339(dt)
-                .map_err(|_| Error::validation("Expected RFC3339 datetime with timezone"))?;
+            parse_rfc3339(dt)
+                .ok_or_else(|| Error::validation("Expected RFC3339 datetime with timezone"))?;
         }
     }
     if (req.kind == "relationship" || req.relation.is_some() || req.object.is_some())
@@ -148,6 +148,13 @@ pub fn submit_finding(store: &Store, req: Finding, actor: &str) -> Result<Value>
     let db = store.connect()?;
     db.execute_batch("BEGIN IMMEDIATE")?;
     let res = (|| -> Result<Value> {
+        check_actor_limit(
+            &db,
+            "SELECT 1 FROM findings WHERE actor=?",
+            actor,
+            "MAX_FINDINGS_PER_ACTOR",
+            store.settings.max_findings_per_actor,
+        )?;
         let stamp = sources::iso_micros(sources::now_utc());
         db.execute(
             "INSERT INTO findings VALUES(?,?,?,?,?,?,?)",
@@ -226,6 +233,13 @@ pub fn review_finding(store: &Store, req: Review, actor: &str) -> Result<Value> 
         if orig == actor {
             return Err(Error::validation("An independent reviewer is required"));
         }
+        check_actor_limit(
+            &db,
+            "SELECT 1 FROM reviews WHERE actor=?",
+            actor,
+            "MAX_REVIEWS_PER_ACTOR",
+            store.settings.max_reviews_per_actor,
+        )?;
         db.execute(
             "INSERT INTO reviews(finding,actor,created,axis,verdict,reason) VALUES(?,?,?,?,?,?)",
             rusqlite::params![

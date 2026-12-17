@@ -59,6 +59,7 @@ pub struct Settings {
     pub youtube_provider: ProviderKind,
     pub youtube_api_key: Option<Secret>,
     pub youtube_oauth_token: Option<Secret>,
+    pub local_api_token: Option<Secret>,
     pub import_root: Option<PathBuf>,
     pub audio_archive_root: Option<PathBuf>,
     pub whisper_model: String,
@@ -81,6 +82,11 @@ pub struct Settings {
     pub reader_pool_size: usize,
     pub agent_name: String,
     pub max_active_runs: usize,
+    pub max_tasks_per_actor: usize,
+    pub max_findings_per_actor: usize,
+    pub max_reviews_per_actor: usize,
+    pub max_runs_per_actor: usize,
+    pub max_result_sets_per_actor: usize,
     pub audit_calls: bool,
     pub actor_requests_per_minute: usize,
     pub job_timeout: u64,
@@ -89,6 +95,7 @@ pub struct Settings {
     pub youtube_requests_per_minute: usize,
     pub youtube_cache_seconds: u64,
     pub discovery_daily_budget: i64,
+    pub youtube_daily_budget: i64,
     /// Seconds one evidence read may run before it is stopped.
     pub read_timeout: u64,
 }
@@ -100,6 +107,7 @@ impl Default for Settings {
             youtube_provider: ProviderKind::Youtube,
             youtube_api_key: None,
             youtube_oauth_token: None,
+            local_api_token: None,
             import_root: None,
             audio_archive_root: None,
             whisper_model: "./models/tiny".to_string(),
@@ -121,6 +129,11 @@ impl Default for Settings {
             reader_pool_size: 4,
             agent_name: "local".to_string(),
             max_active_runs: 16,
+            max_tasks_per_actor: 1_000,
+            max_findings_per_actor: 10_000,
+            max_reviews_per_actor: 10_000,
+            max_runs_per_actor: 1_000,
+            max_result_sets_per_actor: 1_000,
             audit_calls: false,
             actor_requests_per_minute: 0,
             job_timeout: 1800,
@@ -129,6 +142,7 @@ impl Default for Settings {
             youtube_requests_per_minute: 30,
             youtube_cache_seconds: 300,
             discovery_daily_budget: 100,
+            youtube_daily_budget: 10_000,
             read_timeout: 30,
         }
     }
@@ -228,6 +242,17 @@ impl Settings {
         }
         s.youtube_api_key = env_nonempty("YOUTUBE_API_KEY").map(Secret::new);
         s.youtube_oauth_token = env_nonempty("YOUTUBE_OAUTH_TOKEN").map(Secret::new);
+        // An unreadable credential must never silently turn off authentication.
+        s.local_api_token = match env::var("LOCAL_API_TOKEN") {
+            Err(env::VarError::NotPresent) => None,
+            Ok(token) if token.is_empty() => None,
+            Ok(token) if token.bytes().all(|b| b.is_ascii_graphic()) => Some(Secret::new(token)),
+            _ => {
+                return Err(Error::validation(
+                    "LOCAL_API_TOKEN must use visible ASCII without spaces",
+                ));
+            }
+        };
         s.import_root = env_nonempty("IMPORT_ROOT").map(PathBuf::from);
         s.audio_archive_root = env_nonempty("AUDIO_ARCHIVE_ROOT").map(PathBuf::from);
         if let Some(m) = env_nonempty("WHISPER_MODEL") {
@@ -287,6 +312,16 @@ impl Settings {
             s.agent_name = name;
         }
         s.max_active_runs = parse_range_usize("MAX_ACTIVE_RUNS", s.max_active_runs, 1, 256)?;
+        s.max_tasks_per_actor =
+            parse_range_usize("MAX_TASKS_PER_ACTOR", s.max_tasks_per_actor, 1, 10_000)?;
+        s.max_findings_per_actor =
+            parse_range_usize("MAX_FINDINGS_PER_ACTOR", s.max_findings_per_actor, 1, 1_000_000)?;
+        s.max_reviews_per_actor =
+            parse_range_usize("MAX_REVIEWS_PER_ACTOR", s.max_reviews_per_actor, 1, 1_000_000)?;
+        s.max_runs_per_actor =
+            parse_range_usize("MAX_RUNS_PER_ACTOR", s.max_runs_per_actor, 1, 1_000_000)?;
+        s.max_result_sets_per_actor =
+            parse_range_usize("MAX_RESULT_SETS_PER_ACTOR", s.max_result_sets_per_actor, 1, 10_000)?;
         s.audit_calls = parse_bool("AUDIT_CALLS", s.audit_calls)?;
         s.actor_requests_per_minute =
             parse_range_usize("ACTOR_REQUESTS_PER_MINUTE", s.actor_requests_per_minute, 0, 100_000)?;
@@ -306,6 +341,12 @@ impl Settings {
             s.discovery_daily_budget as u64,
             1,
             1_000_000,
+        )? as i64;
+        s.youtube_daily_budget = parse_range_u64(
+            "YOUTUBE_DAILY_BUDGET",
+            s.youtube_daily_budget as u64,
+            1,
+            1_000_000_000,
         )? as i64;
         s.read_timeout = parse_range_u64("READ_TIMEOUT", s.read_timeout, 1, 3600)?;
         Ok(s)

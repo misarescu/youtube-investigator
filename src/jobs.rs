@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::evidence::{
     Provenance, set_id_re, validate_language, validate_limit, validate_offset, video_id,
 };
-use crate::imports::{file_identity, is_media_ext, metadata_stamp, open_import};
+use crate::imports::{file_identity, is_media_ext, model_file_stamp, open_import};
 use crate::ingestion::authorize_archive;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -151,7 +151,7 @@ impl Jobs {
             .map_err(|_| Error::validation("Job unavailable"))
     }
 
-    fn work_key(&self, req: &JobInput) -> String {
+    fn work_key(&self, req: &JobInput) -> Result<String> {
         let root = if req.input_kind == "owner_archive" {
             self.store
                 .settings
@@ -166,10 +166,14 @@ impl Jobs {
                 .map(|p| p.display().to_string())
         };
         let model = Path::new(&self.store.settings.whisper_model);
-        let mut parts: BTreeMap<&str, (u64, u64, u64, i128, i128)> = BTreeMap::new();
+        let mut parts = BTreeMap::new();
         for &name in MODEL_FILES {
-            if let Ok(st) = std::fs::metadata(model.join(name)) {
-                parts.insert(name, metadata_stamp(&st));
+            match model_file_stamp(&model.join(name)) {
+                Ok(stamp) => {
+                    parts.insert(name, stamp);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(Error::runtime("Cannot identify WHISPER_MODEL file")),
             }
         }
         let payload = serde_json::json!([
@@ -178,7 +182,9 @@ impl Jobs {
             self.store.settings.whisper_model,
             parts,
         ]);
-        hex::encode(Sha256::digest(serde_json::to_vec(&payload).unwrap()))
+        Ok(hex::encode(Sha256::digest(
+            serde_json::to_vec(&payload).unwrap(),
+        )))
     }
 
     fn release_work(db: &Connection, work_id: &str) -> Result<()> {
@@ -206,7 +212,7 @@ impl Jobs {
         if !(0..=10).contains(&priority) {
             return Err(Error::validation("Priority must be between 0 and 10"));
         }
-        let key = self.work_key(req);
+        let key = self.work_key(req)?;
         if let Some(prev) = previous_key {
             if prev != key {
                 return Err(Error::validation(
