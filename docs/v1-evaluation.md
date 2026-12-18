@@ -11,7 +11,7 @@ This document records the offline v0.13 baseline profiling for [GitHub milestone
 ## 1. Environment & Reproducible Commands
 
 - **Baseline revision**: `main` at tag `v0.13` (`7c47f62`)
-- **Host**: macOS `27.0.1` (`arm64`, Apple M1 Pro, 10 logical CPUs, 16 GiB RAM)
+- **Host**: macOS (`arm64`, 10 logical CPUs, 16 GiB RAM)
 - **Python baseline runtime**: CPython `3.12.16`, SQLite `3.54.1` (FTS5 enabled), `mcp 1.30.0`, `pydantic 2.14.4`, `ffmpeg 9.0.2`
 - **Rust v1.0 toolchain**: `rustc 1.100.1` / `cargo 1.100.1` (edition 2024, bundled SQLite via `rusqlite 0.32.1`, `axum 0.8`, `tokio 1`, `reqwest 0.12` with `rustls`)
 - **Containers**: `docker 29.10.2` (digest-pinned `rust:1-slim-trixie` builder, `debian:trixie-slim` core runtime, `python:3.12-slim-trixie` optional media profile)
@@ -265,7 +265,7 @@ Every bottleneck identified in §2 was addressed directly in the Rust v1.0 imple
 
 ## 6. Before (Python v0.13) vs. After (Rust v1.0) Benchmarks
 
-All measurements ran offline on the same host (macOS `27.0.1`, Apple M1 Pro, 10 logical CPUs, 16 GiB RAM) against identical synthetic corpora (`YOUTUBE_PROVIDER=fixture`, zero network, zero errors).
+All measurements ran offline on the same arm64 macOS host against identical synthetic corpora (`YOUTUBE_PROVIDER=fixture`, zero network, zero errors).
 
 ### 6.1 Reproducible Rust Benchmark Commands
 

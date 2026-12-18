@@ -218,11 +218,11 @@ See [caps and usage](ingestion.md#caps-and-usage).
 
 ## Measurements and verification notes
 
-- **Development machine (2026-12-18, macOS Apple silicon, RapidOCR 3.10.1 / ONNX Runtime 1.32.0):** ~0.18 s/frame directly (~0.30 s/frame through the isolated binding with 2 threads, ~580 MB peak RSS); synthetic Romanian diacritics benchmark: 86.3% exact / 90.8% with cedilla folding (~92% mixed case, ~41% all-caps).
-- **Bot Linux VM (2026-12-18, 8 cores, CPU-only, `OCR_THREADS=8`, v1.6.0):**
+- **ARM64 macOS host (2026-12-18, RapidOCR 3.10.1 / ONNX Runtime 1.32.0):** ~0.18 s/frame directly (~0.30 s/frame through the isolated binding with 2 threads, ~580 MB peak RSS); synthetic Romanian diacritics benchmark: 86.3% exact / 90.8% with cedilla folding (~92% mixed case, ~41% all-caps).
+- **Linux host (2026-12-18, 8-core CPU-only, `OCR_THREADS=8`, v1.6.0):**
   - **986.9 s (~16.4 min) 720p H.264 video (`watch_url`, direct download):** `frames_sampled`: 555, stored: 544 (541 unique files), 389 OCR passages (cap not reached). `wall_seconds`: 207.09 (RTF 0.196; **0.373 s/frame** wall including download, decode and OCR), `cpu_seconds`: 1,141.51 (**2.06 s/frame** CPU), peak RSS ~368 MB (376,548 KB).
   - **20-minute extrapolated wall time:** ~252 s (~4.2 min).
   - **Storage:** **51,728 B/stored frame** (28,140,098 B across 544 stored frames; mean unique file 52,015 B, range 5,621–154,749 B; total `MEDIA_ROOT` 26.8 MiB).
-  - **Download timing:** Separate download duration is not reported by the job (only `downloaded_bytes`: 71,593,343 B video, 15,973,685 B audio). Direct downloads succeeded from the VM; YouTube refused the home proxy address (`error_class: "refused"`).
+  - **Download timing:** Separate download duration is not reported by the job (only `downloaded_bytes`: 71,593,343 B video, 15,973,685 B audio).
   - **Inline frame vision check (`get_frame(inline=true)`):** Confirmed end-to-end in direct MCP calls — the inline image reached model vision at **1024×576 JPEG** (101,499 B, scaled from the stored 1280×720 JPEG of 67,383 B). `path` delivery also works over stdio.
   - **Synthetic smoke test (`submit-job --analysis both`, 9.0 s 1280×720 H.264 MP4):** Visual job sampled 5 frames, stored 2, read 2 OCR passages (4.31 s wall / 7.46 s CPU); speech job produced 1 segment (21.68 s wall); `get_timeline` merged both cleanly (`source_counts: {speech: 1, visual: 1}`).

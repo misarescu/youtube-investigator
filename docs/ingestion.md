@@ -77,7 +77,7 @@ Each model is pinned to one repository commit, and every file has a pinned size 
 | `large-v3-turbo` | 1.6 GB | Recommended CPU default for Romanian. Close to `large-v3` and several times faster. |
 | `tiny` | 78 MB | Checks that the worker runs. Too inaccurate for evidence. |
 
-The real-time factor is processing time divided by audio length, so lower is faster. These were measured for v1.5.0 on one machine (Apple M1 Pro, CPU `int8`, voice activity filter on, synthetic Romanian speech with about a quarter silence):
+The real-time factor is processing time divided by audio length, so lower is faster. These were measured for v1.5.0 on one machine (arm64 CPU `int8`, voice activity filter on, synthetic Romanian speech with about a quarter silence):
 
 | Model | `WHISPER_CPU_THREADS` | Real-time factor | One hour of audio |
 | --- | ---: | ---: | ---: |
@@ -293,7 +293,7 @@ yt-investigator transcript --video VIDEO_ID
 
 ### Download proxy
 
-Some networks cannot download at all: the platform refuses unauthenticated requests from many datacenter addresses with HTTP 403. Cookies and account logins are not supported, so the way out is a proxy the operator runs on a connection the platform accepts, such as a home line.
+Some networks cannot download at all: the platform refuses unauthenticated requests from many datacenter addresses with HTTP 403. Cookies and account logins are not supported, so the way out is a proxy the operator runs on a connection the platform accepts, such as a residential connection.
 
 ```sh
 export URL_MEDIA_PROXY='socks5h://PROXY_HOST:PORT'   # in the worker's environment only
@@ -305,7 +305,7 @@ export URL_MEDIA_PROXY='socks5h://PROXY_HOST:PORT'   # in the worker's environme
 - **No fallback.** The worker checks that the proxy accepts a connection before it starts the downloader. If it does not, the job fails with the `proxy_unreachable` message and can be retried later. The worker never downloads directly instead.
 - **What it costs.** This widens the URL download exception by one step: the download now leaves from the proxy's address, on the operator's responsibility as before. That address carries every download, and the platform may throttle or refuse it in turn. Keep the volume low.
 
-A home setup that works: run a small SOCKS5 or HTTP proxy on a machine that stays on, such as a NAS, and bind it to the tailnet (VPN) interface only, never to the LAN or a public address. Add an access rule that lets only the worker's machine reach that port. Use `socks5h` so names are resolved by the proxy on the home connection and not by the worker.
+A typical private-network setup: run a small SOCKS5 or HTTP proxy on an always-on host on a residential connection and bind it to a private VPN interface only, never to the LAN or a public address. Add an access rule that lets only the worker's machine reach that port. Use `socks5h` so names are resolved by the proxy rather than by the worker.
 
 ### Why a download failed
 
