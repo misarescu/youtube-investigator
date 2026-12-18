@@ -58,7 +58,7 @@ for profile in 0 1; do
         ' >/dev/null
         # Read two synthetic slides with the real engine and the models inside its
         # package. Nothing can be downloaded: the container has no network.
-        text="$(docker run --rm --network none -e YOUTUBE_PROVIDER=fixture \
+        text="$(docker run --rm --network none -e YOUTUBE_PROVIDER=fixture -e OCR_INTERVAL_SECONDS=1 \
             -e IMPORT_ROOT=/tmp/imports -e MEDIA_ROOT=/data/media "$image" sh -ec '
             mkdir /tmp/imports
             python3 -I -c "
