@@ -22,6 +22,7 @@ use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_eviden
 use crate::results::{ResultFormat, ResultRequest, render, research_results};
 use crate::search::{MatchMode, Modality, SearchAlternative, SearchOptions, Version, WordMode};
 use crate::semantic::{SemanticRequest, semantic_search};
+use crate::notes::{NoteRequest, note_frame, search_notes};
 use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
 use crate::workflow::investigate;
 
@@ -639,6 +640,11 @@ pub enum Command {
         /// JSON request payload or '-' for stdin
         request: String,
     },
+    /// Record, replace or withdraw a note on one frame (JSON request)
+    NoteFrame {
+        /// JSON request payload or '-' for stdin
+        request: String,
+    },
     /// Append a sourced interpretation to the findings ledger (JSON request)
     SubmitFinding {
         /// JSON request payload or '-' for stdin
@@ -1085,10 +1091,27 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 modality: modality.into(),
             };
             let rows = app.store.search(&query, &opts, lim, off)?;
+            // A page holds `lim` passages and `lim` notes from `off`.
+            let notes = if opts.modality.reads_notes() {
+                let (hits, _) = search_notes(&app.store, &query, &opts, lim, off)?;
+                Some(serde_json::to_value(hits).unwrap())
+            } else {
+                None
+            };
             match format {
-                CliFormat::Full => serde_json::to_value(rows).unwrap(),
+                CliFormat::Full => {
+                    let mut found = serde_json::to_value(rows).unwrap();
+                    if let (Value::Array(items), Some(Value::Array(notes))) = (&mut found, notes) {
+                        items.extend(notes);
+                    }
+                    found
+                }
                 CliFormat::Standard | CliFormat::Compact => {
-                    Value::Object(render(&rows, format.into()))
+                    let mut found = render(&rows, format.into());
+                    if let Some(notes) = notes {
+                        found.insert("notes".into(), notes);
+                    }
+                    Value::Object(found)
                 }
             }
         }
@@ -1238,6 +1261,12 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             let req: LabelRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "label-speaker", || {
                 label_speaker(&app.store, req, &app.settings.agent_name)
+            })?
+        }
+        Command::NoteFrame { request } => {
+            let req: NoteRequest = parse_json(read_json_arg(&request)?, "request")?;
+            run_audited(&app, "note-frame", || {
+                note_frame(&app.store, req, &app.settings.agent_name)
             })?
         }
         Command::SubmitFinding { request } => {

@@ -60,7 +60,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
     let app = Investigator::new(s).unwrap();
 
     let tools = list_tools(None);
-    assert_eq!(tools.len(), 46);
+    assert_eq!(tools.len(), 47);
     let names: HashSet<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -216,6 +216,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
                 offset: 0,
                 max_bytes: 2_097_152,
                 include_provenance: false,
+                include_notes: false,
             },
         )
         .unwrap();
@@ -1647,6 +1648,7 @@ fn tool_annotations_mark_reads_and_only_reads_as_read_only() {
         "investigate",
         "label_speaker",
         "monitor",
+        "note_frame",
         "refresh_source",
         "resume_investigation",
         "retry_job",

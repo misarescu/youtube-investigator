@@ -104,6 +104,7 @@ pub struct Settings {
     pub max_reviews_per_actor: usize,
     pub max_runs_per_actor: usize,
     pub max_result_sets_per_actor: usize,
+    pub max_notes_per_actor: usize,
     pub audit_calls: bool,
     pub actor_requests_per_minute: usize,
     pub job_timeout: u64,
@@ -185,6 +186,7 @@ impl Default for Settings {
             max_reviews_per_actor: 10_000,
             max_runs_per_actor: 1_000,
             max_result_sets_per_actor: 1_000,
+            max_notes_per_actor: 10_000,
             audit_calls: false,
             actor_requests_per_minute: 0,
             job_timeout: 1800,
@@ -422,6 +424,8 @@ impl Settings {
             parse_range_usize("MAX_RUNS_PER_ACTOR", s.max_runs_per_actor, 1, 1_000_000)?;
         s.max_result_sets_per_actor =
             parse_range_usize("MAX_RESULT_SETS_PER_ACTOR", s.max_result_sets_per_actor, 1, 10_000)?;
+        s.max_notes_per_actor =
+            parse_range_usize("MAX_NOTES_PER_ACTOR", s.max_notes_per_actor, 1, 1_000_000)?;
         s.audit_calls = parse_bool("AUDIT_CALLS", s.audit_calls)?;
         s.actor_requests_per_minute =
             parse_range_usize("ACTOR_REQUESTS_PER_MINUTE", s.actor_requests_per_minute, 0, 100_000)?;

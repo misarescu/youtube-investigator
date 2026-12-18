@@ -189,6 +189,11 @@ impl Modality {
         matches!(self, Self::Ocr | Self::Visual | Self::Any)
     }
 
+    /// Whether the notes agents wrote about frames are asked for.
+    pub fn reads_notes(self) -> bool {
+        matches!(self, Self::Notes | Self::Visual | Self::Any)
+    }
+
     /// Whether an item with this modality is asked for. An item that names
     /// none is speech.
     pub fn holds(self, item: Option<&str>) -> bool {
@@ -1613,7 +1618,28 @@ pub struct SearchClause {
     pub matcher: Option<Matcher>,
 }
 
+/// What a query is matched against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// Stored passages, `passages p`, through `transcript_fts`.
+    Passages,
+    /// What agents wrote about frames, `frame_notes n`, through `note_fts`.
+    Notes,
+}
+
 pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<SearchClause> {
+    clause_for(query, opts, Target::Passages)
+}
+
+/// The same filters and query rules for `frame_notes n` joined to `sources s`.
+/// A note has no language tag, speaker or transcript version, so a language
+/// or speakers filter matches none and a version is not applied.
+pub fn note_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<SearchClause> {
+    clause_for(query, opts, Target::Notes)
+}
+
+fn clause_for(query: &str, opts: &SearchOptions<'_>, target: Target) -> Result<SearchClause> {
+    let notes = target == Target::Notes;
     let mut conditions: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
 
@@ -1662,19 +1688,32 @@ pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<Sear
     }
     if let Some(lang) = opts.language {
         let (lsql, lparams) = language_condition(lang)?;
-        conditions.push(lsql);
-        params.extend(lparams);
+        if notes {
+            conditions.push("0".into());
+        } else {
+            conditions.push(lsql);
+            params.extend(lparams);
+        }
     }
     if let Some(names) = opts.speakers {
         let names = speaker_candidates(names)?;
-        let marks = vec!["?"; names.len()].join(",");
-        conditions.push(format!("{EFFECTIVE_SPEAKER_SQL} IN ({marks})"));
-        params.extend(names);
+        if notes {
+            conditions.push("0".into());
+        } else {
+            let marks = vec!["?"; names.len()].join(",");
+            conditions.push(format!("{EFFECTIVE_SPEAKER_SQL} IN ({marks})"));
+            params.extend(names);
+        }
     }
-    let (sources, stamped) = source_condition(opts.modality, opts.version);
-    conditions.push(sources);
-    if stamped {
-        params.push(crate::sources::iso_micros(crate::sources::now_utc()));
+    if notes {
+        let wanted = if opts.modality.reads_notes() { Modality::Visual.sources() } else { "0" };
+        conditions.push(wanted.into());
+    } else {
+        let (sources, stamped) = source_condition(opts.modality, opts.version);
+        conditions.push(sources);
+        if stamped {
+            params.push(crate::sources::iso_micros(crate::sources::now_utc()));
+        }
     }
 
     let groups = parse_groups(
@@ -1684,24 +1723,37 @@ pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<Sear
         opts.accent_insensitive,
         opts.case_sensitive,
     )?;
-    let (join, order_sql, matcher) = if opts.fuzzy {
-        let m = build_fuzzy_matcher(&groups, opts.match_mode, opts.word_mode)?;
-        ("", "p.id", Some(m))
-    } else if opts.word_mode == WordMode::Substring {
-        let m = build_substring_matcher(&groups, opts.match_mode)?;
-        ("", "p.id", Some(m))
-    } else {
-        conditions.push("transcript_fts MATCH ?".into());
-        let (expr, m) = build_fts(&groups, opts.match_mode, opts.word_mode)?;
-        params.push(expr);
+    let (scan_order, index, index_join, index_order, text) = if notes {
         (
+            "n.id",
+            "note_fts MATCH ?",
+            "JOIN note_fts ON note_fts.rowid=n.id ",
+            "bm25(note_fts),n.id",
+            "matches_query(n.note)",
+        )
+    } else {
+        (
+            "p.id",
+            "transcript_fts MATCH ?",
             "JOIN transcript_fts ON transcript_fts.rowid=p.id ",
             "bm25(transcript_fts),p.id",
-            m,
+            "matches_query(p.text)",
         )
     };
+    let (join, order_sql, matcher) = if opts.fuzzy {
+        let m = build_fuzzy_matcher(&groups, opts.match_mode, opts.word_mode)?;
+        ("", scan_order, Some(m))
+    } else if opts.word_mode == WordMode::Substring {
+        let m = build_substring_matcher(&groups, opts.match_mode)?;
+        ("", scan_order, Some(m))
+    } else {
+        conditions.push(index.into());
+        let (expr, m) = build_fts(&groups, opts.match_mode, opts.word_mode)?;
+        params.push(expr);
+        (index_join, index_order, m)
+    };
     if matcher.is_some() {
-        conditions.push("matches_query(p.text)".into());
+        conditions.push(text.into());
     }
     let where_sql = conditions.join(" AND ");
     Ok(SearchClause {

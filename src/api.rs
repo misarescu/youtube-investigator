@@ -202,7 +202,16 @@ async fn search_handler(
             modality: q.modality,
         };
         let rows = app.store.search(&q.query, &opts, limit, offset)?;
-        Ok(serde_json::to_value(rows).unwrap())
+        let mut found = serde_json::to_value(rows).unwrap();
+        // A page holds `limit` passages and `limit` notes from `offset`. A
+        // note names `modality: "notes"` and follows the passages.
+        if opts.modality.reads_notes() {
+            let (hits, _) = crate::notes::search_notes(&app.store, &q.query, &opts, limit, offset)?;
+            if let Value::Array(items) = &mut found {
+                items.extend(hits.iter().map(|hit| serde_json::to_value(hit).unwrap()));
+            }
+        }
+        Ok(found)
     })
     .await
     .unwrap_or_else(|_| Err(worker_failed()));

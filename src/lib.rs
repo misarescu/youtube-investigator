@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod media;
 pub mod models;
 pub mod monitor;
+pub mod notes;
 pub mod operations;
 pub mod parsers;
 pub mod providers;
