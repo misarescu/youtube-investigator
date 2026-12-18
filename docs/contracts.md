@@ -14,6 +14,12 @@ The `find_evidence.channel` filter now accepts at most 256 characters, matching 
 
 The contract number is independent of the crate version and SQLite schema. Back up the database before changing binaries. A new workspace starts at schema 15. The CLI and servers upgrade v1 schema 12, 13 or 14 in one transaction and refuse earlier layouts.
 
+## Added in v1.5.1
+
+This addition keeps contract 4 and schema 15.
+
+- **Download failure class.** Every job gains `error_class`. It is null unless `error` is one of the seven fixed URL download messages, and then names the kind: `refused`, `unavailable`, `no_stream`, `proxy_unreachable`, `downloader`, `over_limit` or `other`. The generic `Audio download failed` message is gone. The class is derived from the fixed message, so no stored row changes, and neither field ever contains text from the downloader. See [why a download failed](ingestion.md#why-a-download-failed).
+
 ## Added in v1.5.0
 
 These additions keep contract 4. Existing fields, compact rows, source IDs and citation IDs are unchanged, so a client written for v1.4.1 keeps working.

@@ -202,7 +202,23 @@ yt-investigator transcript --video VIDEO_ID
 - **Cleanup.** The audio is deleted when the job completes. With `KEEP_AUDIO=1` it is kept as `url-audio/VIDEO_ID.EXT`. A download that cannot be decoded or does not match the listed duration is deleted at once. After any other failure it stays for up to seven days so that a retry can continue without fetching again. Cancelling a running job removes its download when the attempt stops. The worker removes leftover files in its own naming pattern (`VIDEO_ID.16-hex.EXT`) once they are seven days old and never touches other names. Mount `IMPORT_ROOT` read-write for the worker only when you use this feature.
 - **Not a local recording.** `submit_job` refuses files under `url-audio/`, so kept audio cannot be queued again under another video ID or origin. To transcribe it with another model, call `transcribe_url` again.
 - **Record.** `channel`, `title`, `published_at`, duration and chapters come from yt-dlp's metadata. The source records the origin `YouTube audio downloaded with yt-dlp`, the file's SHA-256, the model and its revision. Because that metadata comes from the platform, the source expires after 30 days like an enriched import. Pass `no_expiry=true` (`--no-expiry`) when you may keep it longer.
-- **Limits.** yt-dlp changes often and YouTube may require a JavaScript runtime or refuse a network. A failed download reports `Audio download failed` without the tool's output. Check `yt-dlp --version` and try the same video by hand. The Docker media image does not include yt-dlp.
+- **Limits.** yt-dlp changes often and YouTube may require a JavaScript runtime or refuse a network. A failed download reports one fixed message and an `error_class`, never the tool's output: see [why a download failed](#why-a-download-failed). The Docker media image does not include yt-dlp.
+
+### Why a download failed
+
+The downloader's own output is untrusted text, so the worker never stores, logs or returns it. It holds the last 64 KiB of that output in memory, matches it against fixed patterns, and reports one of seven fixed messages. `job_status` and `list_jobs` give the kind as `error_class` beside `error`. A job that failed for any other reason has `error_class` null.
+
+| `error_class` | What happened | What to do |
+| --- | --- | --- |
+| `refused` | The platform refused the request from the worker's network address: HTTP 403 or 429, or a sign-in challenge | Wait before retrying. Check whether that address is blocked or rate-limited, for example a datacenter address. Cookies and account logins are not supported |
+| `unavailable` | The video is private, removed, age-restricted, members-only or blocked in the worker's region | Check the video ID and that the video is public |
+| `no_stream` | The video has no stream of the requested kind: it is live, upcoming or still being processed | Retry once the platform has finished processing it |
+| `proxy_unreachable` | The downloader could not reach the operator's proxy | Check that the proxy is running and reachable from the worker. The worker never falls back to a direct download |
+| `downloader` | yt-dlp is missing, outdated or has no usable JavaScript runtime | Update yt-dlp in the worker's environment and check `yt-dlp --version` and the runtime on the worker's `PATH` |
+| `over_limit` | The video is longer than `MAX_MEDIA_SECONDS`, or its stream is larger than `MAX_MEDIA_BYTES` | Raise the limit if the machine can take it, or leave the video out |
+| `other` | Anything the patterns do not recognize, including a network or disk error | Check the worker's connection and free disk space, then retry later |
+
+The patterns are few and anchored to the downloader's own line format. Output that fits no class, or points at two, is reported as `other`: a vague class is better than a wrong one. Whatever the class, a failed download is never a reason to obtain the audio another way.
 
 ## Transcript versions
 

@@ -6,12 +6,16 @@ use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use regex::Regex;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
+use super::download_errors::{DownloadFailure, STDERR_LIMIT, classify, listing, tail};
 use super::{Jobs, RESUME_SECONDS, URL_AUDIO_DIR, URL_AUDIO_DISABLED, now_unix};
 use crate::config::Settings;
 use crate::error::{Error, Result};
@@ -19,12 +23,16 @@ use crate::evidence::{Chapter, validate_chapters};
 use crate::ingestion::executable;
 
 pub(crate) const ORIGIN: &str = "YouTube audio downloaded with yt-dlp";
-const FAILED: &str = "Audio download failed. Check that the video is public, not live and within \
-     MAX_MEDIA_SECONDS and MAX_MEDIA_BYTES, and that yt-dlp is current";
 /// Printed after the download. The fields are untrusted text and stay data.
 const TEMPLATE: &str =
     "after_move:%(.{id,ext,title,channel,uploader,upload_date,timestamp,duration,chapters})j";
+/// Printed before the length filter and before the media download, so a video
+/// the downloader skips without an error can still be told apart.
+const LISTED: &str = r#"pre_process:{"listed":%(.{id,duration,is_live})j}"#;
+const SELECTED: &str = r#"video:{"selected":%(.{id,filesize,filesize_approx})j}"#;
 const INFO_LIMIT: u64 = 1 << 20;
+/// How long the error output may take to end once the downloader has exited.
+const STDERR_WAIT: Duration = Duration::from_secs(5);
 
 /// What the worker keeps from a download.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,7 +112,7 @@ fn chapters(raw: Option<Vec<InfoChapter>>) -> Vec<Chapter> {
 
 /// Read the one JSON line yt-dlp printed for `video`, the only video requested.
 pub(crate) fn parse_info(output: &[u8], video: &str, stem: &str) -> Result<UrlMedia> {
-    let failed = || Error::archive(FAILED);
+    let failed = || Error::archive(DownloadFailure::Other.message());
     let line = output
         .split(|b| *b == b'\n')
         .rfind(|line| !line.trim_ascii().is_empty())
@@ -173,9 +181,8 @@ pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlM
     if let Some(media) = stored(&dir, stem) {
         return Ok(media);
     }
-    let failed = || Error::archive(FAILED);
-    let program = executable("yt-dlp")
-        .map_err(|_| Error::archive("Install yt-dlp on PATH for URL audio"))?;
+    let failed = |class: DownloadFailure| Error::archive(class.message());
+    let program = executable("yt-dlp").map_err(|_| failed(DownloadFailure::Downloader))?;
     let mut command = Command::new(program);
     command
         .args([
@@ -184,7 +191,6 @@ pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlM
             "--no-cache-dir",
             "--no-playlist",
             "--no-progress",
-            "--no-warnings",
             "--color",
             "never",
             "--no-mtime",
@@ -208,38 +214,59 @@ pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlM
             &format!("{stem}.%(ext)s"),
             "--no-simulate",
             "--print",
+            LISTED,
+            "--print",
+            SELECTED,
+            "--print",
             TEMPLATE,
             "--",
             &format!("https://www.youtube.com/watch?v={video}"),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         // The downloader gets no credential, lease, database or setting.
         .env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
-    let mut child = command.spawn().map_err(|_| failed())?;
+    let mut child = command.spawn().map_err(|_| failed(DownloadFailure::Downloader))?;
+    // The error output is untrusted. Its last 64 KiB are held in memory long
+    // enough to pick one fixed message, and are never stored, logged or returned.
+    let (send, errors) = mpsc::channel();
+    if let Some(pipe) = child.stderr.take() {
+        thread::spawn(move || {
+            let _ = send.send(tail(pipe, STDERR_LIMIT));
+        });
+    }
     let mut output = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .ok_or_else(failed)?
-        .take(INFO_LIMIT + 1)
-        .read_to_end(&mut output);
-    if read.is_err() || output.len() as u64 > INFO_LIMIT {
+    let read = match child.stdout.take() {
+        Some(pipe) => pipe.take(INFO_LIMIT + 1).read_to_end(&mut output).is_ok(),
+        None => false,
+    };
+    if !read || output.len() as u64 > INFO_LIMIT {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(failed());
+        return Err(failed(DownloadFailure::Other));
     }
-    if !child.wait().map_err(|_| failed())?.success() {
-        return Err(failed());
-    }
-    let media = parse_info(&output, video, stem)?;
+    let finished = child.wait().is_ok_and(|status| status.success());
+    // A process the downloader left behind may still hold the pipe open.
+    let said = errors.recv_timeout(STDERR_WAIT).unwrap_or_default();
+    let media = finished.then(|| parse_info(&output, video, stem).ok()).flatten();
+    let Some(media) = media else {
+        let class = classify(
+            &said,
+            &listing(&output, video),
+            settings.max_media_seconds,
+            settings.max_media_bytes as u64,
+        );
+        return Err(failed(class));
+    };
+    drop(said);
     // Lets a retry reuse this download without asking the platform again.
-    let note = serde_json::to_vec(&media).map_err(|_| failed())?;
-    fs::write(dir.join(format!("{stem}.json")), note).map_err(|_| failed())?;
+    let note = serde_json::to_vec(&media).map_err(|_| failed(DownloadFailure::Other))?;
+    fs::write(dir.join(format!("{stem}.json")), note)
+        .map_err(|_| failed(DownloadFailure::Other))?;
     Ok(media)
 }
 

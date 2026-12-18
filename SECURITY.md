@@ -17,7 +17,7 @@ The operator is trusted: the person who sets the environment and chooses the dat
 - tool arguments from any MCP or HTTP client, including an agent steered by text it read
 - a remote actor holding a low-privilege bearer key
 - a web page open in a browser on the same machine (cross-site requests, DNS rebinding)
-- transcript, caption, comment, metadata and media content, and provider responses
+- transcript, caption, comment, metadata and media content, provider responses and anything the downloader prints
 
 Reports in scope include: reading or writing outside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, starting a media download without the operator's `ALLOW_URL_AUDIO` switch or steering one to another address, a remote role reaching a tool it was not granted, credentials appearing in output, logs or errors, one request or one file causing a crash or unbounded processor, memory or disk use, SQL injection, silent change or loss of stored evidence, hashes or citations, and weaknesses in the build and release pipeline.
 

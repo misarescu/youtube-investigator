@@ -670,16 +670,16 @@ fn failed_downloads_store_nothing_and_a_retry_reuses_a_finished_one() {
         id
     };
     // The downloader's own output never reaches the job record.
-    failure("echo 'private detail' >&2; exit 1", "Audio download failed");
-    failure("echo 'private detail'; exit 0", "Audio download failed");
+    failure("echo 'private detail' >&2; exit 1", "Download failed for another reason");
+    failure("echo 'private detail'; exit 0", "Download failed for another reason");
     // A reply about another video, or another kind of file, is refused.
     failure(
         r#"printf '%s\n' '{"id":"bbbbbbbbbbb","ext":"m4a","duration":1}'"#,
-        "Audio download failed",
+        "Download failed for another reason",
     );
     failure(
         r#"printf '%s\n' '{"id":"abcdefghijk","ext":"../../private","duration":1}'"#,
-        "Audio download failed",
+        "Download failed for another reason",
     );
     // A download the decoder cannot read is dropped, so the retry fetches it again.
     failure(
@@ -730,6 +730,124 @@ fn failed_downloads_store_nothing_and_a_retry_reuses_a_finished_one() {
     }
     f.once(0);
     assert_eq!(url_audio_files(&f), ["abcdefghijk.m4a", "operator-notes.txt"]);
+}
+
+#[test]
+fn a_failed_download_reports_one_fixed_class_and_none_of_the_downloader_output() {
+    let f = url_fixture();
+    let jobs = &f.app.jobs;
+    let run = |reply: &str| {
+        downloader(&f, reply);
+        let id = jobs.transcribe_url(VIDEO, None, 0, false).unwrap().job_id;
+        let mut cmd = f.worker();
+        cmd.env("ALLOW_URL_AUDIO", "1");
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        // Nothing the downloader wrote reaches the worker's own output either.
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("SENTINEL"));
+        }
+        let failed = jobs.status(&id).unwrap();
+        assert_eq!(failed.state, "failed", "{reply}");
+        f.no_evidence();
+        assert_eq!(url_audio_files(&f), Vec::<String>::new(), "{reply}");
+        jobs.cancel(&id).unwrap();
+        (failed.error.unwrap(), failed.error_class)
+    };
+    // Each stand-in writes what the real downloader writes for that failure,
+    // with a marker that must never leave the worker.
+    let cases: [(&str, &str, &str); 9] = [
+        (
+            r#"echo "ERROR: [youtube] abcdefghijk: Sign in to confirm you're not a bot. SENTINEL" >&2; exit 1"#,
+            "refused",
+            "Download refused by the platform from this network address",
+        ),
+        (
+            r#"echo "WARNING: [youtube] abcdefghijk: Unable to download API page: HTTP Error 403: Forbidden SENTINEL" >&2
+               echo "ERROR: [youtube] abcdefghijk: Failed to extract any player response; SENTINEL Confirm you are on the latest version using  yt-dlp -U" >&2; exit 1"#,
+            "refused",
+            "HTTP 403 or 429",
+        ),
+        (
+            r#"echo "ERROR: [youtube] abcdefghijk: Private video. SENTINEL" >&2; exit 1"#,
+            "unavailable",
+            "Video unavailable",
+        ),
+        (
+            r#"echo "ERROR: [youtube] abcdefghijk: Requested format is not available. SENTINEL" >&2; exit 1"#,
+            "no_stream",
+            "No stream of the requested kind",
+        ),
+        (
+            r#"echo "ERROR: [youtube] abcdefghijk: Unable to download API page: SocksHTTPSConnection(host='SENTINEL.invalid', port=443): Failed" >&2; exit 1"#,
+            "proxy_unreachable",
+            "Proxy unreachable",
+        ),
+        (
+            r#"echo "ERROR: [youtube] abcdefghijk: Unable to extract SENTINEL; please report this issue. Confirm you are on the latest version using  yt-dlp -U" >&2; exit 1"#,
+            "downloader",
+            "Downloader missing, outdated or without a required runtime",
+        ),
+        // A video over the length limit is skipped without an error line.
+        (
+            r#"printf '%s\n' '{"listed":{"id":"abcdefghijk","duration":7200,"is_live":false}}'; exit 0"#,
+            "over_limit",
+            "over MAX_MEDIA_SECONDS or the size limit",
+        ),
+        (
+            r#"printf '%s\n' '{"listed":{"id":"abcdefghijk","duration":60,"is_live":false}}' '{"selected":{"id":"abcdefghijk","filesize":999999999999}}'; exit 0"#,
+            "over_limit",
+            "over MAX_MEDIA_SECONDS or the size limit",
+        ),
+        // Output that imitates a refusal inside a title, far more of it than
+        // the worker holds, and bytes that are not text: all one vague class.
+        (
+            r#"echo "ERROR: [youtube] abcdefghijk: Fictional title: ERROR: unable to download video data: HTTP Error 403: Forbidden SENTINEL" >&2
+               /bin/dd if=/dev/urandom bs=65536 count=8 >&2 2>/dev/null; exit 1"#,
+            "other",
+            "Download failed for another reason",
+        ),
+    ];
+    for (reply, class, start) in cases {
+        let (error, found) = run(reply);
+        assert_eq!(found.as_deref(), Some(class), "{reply}");
+        assert!(error.contains(start), "{error}");
+        assert!(!error.contains("SENTINEL") && !error.contains("abcdefghijk"), "{error}");
+        // The message is the fixed text for that class and nothing else.
+        let fixed = youtube_investigator::jobs::download_errors::DownloadFailure::ALL
+            .into_iter()
+            .find(|known| known.class() == class)
+            .unwrap();
+        assert_eq!(error, fixed.message());
+    }
+
+    // A missing downloader is reported as that class without running anything.
+    fs::remove_file(f.dir.path().join("yt-dlp")).unwrap();
+    let id = jobs.transcribe_url(VIDEO, None, 0, false).unwrap().job_id;
+    let mut cmd = f.worker();
+    cmd.env("ALLOW_URL_AUDIO", "1");
+    assert!(cmd.output().unwrap().status.success());
+    assert_eq!(jobs.status(&id).unwrap().error_class.as_deref(), Some("downloader"));
+
+    // The class is told from the fixed message alone, so another failure has none,
+    // and the stored text of every job is one of the fixed messages.
+    downloader(&f, &DOWNLOADED.replace("printf fictional", "printf damaged"));
+    let id = jobs.transcribe_url(VIDEO, Some("ro"), 0, false).unwrap().job_id;
+    let mut cmd = f.worker();
+    cmd.env("ALLOW_URL_AUDIO", "1");
+    assert!(cmd.output().unwrap().status.success());
+    let undecodable = jobs.status(&id).unwrap();
+    assert!(undecodable.error.unwrap().contains("Cannot decode the downloaded audio"));
+    assert_eq!(undecodable.error_class, None);
+    let db = f.app.store.connect().unwrap();
+    let leaked: i64 = db
+        .query_row(
+            "SELECT count(*) FROM media_jobs WHERE error LIKE '%SENTINEL%' OR error LIKE '%youtube]%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked, 0);
 }
 
 /// Date a file past the period a failed job may still be retried in.
