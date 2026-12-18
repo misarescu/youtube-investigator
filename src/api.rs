@@ -16,7 +16,7 @@ use crate::evidence::{validate_limit, validate_offset};
 use crate::http::{from_another_site, protect_response, single_host};
 use crate::ingestion::Investigator;
 use crate::providers::Discovery;
-use crate::search::{MatchMode, SearchOptions, Version, WordMode};
+use crate::search::{MatchMode, Modality, SearchOptions, Version, WordMode};
 
 /// Accept only a loopback name. A rebound DNS name arrives with its own `Host`.
 fn check_trusted_host(headers: &HeaderMap) -> bool {
@@ -168,6 +168,8 @@ struct SearchQuery {
     case_sensitive: bool,
     #[serde(default)]
     version: Option<Version>,
+    #[serde(default)]
+    modality: Modality,
 }
 fn default_search_limit() -> i64 {
     20
@@ -195,6 +197,7 @@ async fn search_handler(
             fuzzy: false,
             speakers: None,
             version: q.version,
+            modality: q.modality,
         };
         let rows = app.store.search(&q.query, &opts, limit, offset)?;
         Ok(serde_json::to_value(rows).unwrap())
@@ -216,6 +219,8 @@ struct ContextQuery {
     limit: i64,
     #[serde(default)]
     offset: i64,
+    #[serde(default)]
+    modality: Modality,
 }
 fn default_ctx_limit() -> i64 {
     100
@@ -228,7 +233,9 @@ async fn context_handler(
     let res = tokio::task::spawn_blocking(move || -> Result<Value> {
         let limit = validate_limit(q.limit)?;
         let offset = validate_offset(q.offset)?;
-        let rows = app.store.context(&q.source_id, q.start, q.end, limit, offset)?;
+        let rows = app
+            .store
+            .context(&q.source_id, q.start, q.end, limit, offset, q.modality)?;
         Ok(serde_json::to_value(rows).unwrap())
     })
     .await

@@ -140,6 +140,7 @@ pub fn validate_run_request(raw: &Value) -> Result<RunRequest> {
         fuzzy: s.fuzzy,
         speakers: s.speakers.as_deref(),
         version: s.version,
+        modality: s.modality.unwrap_or_default(),
     };
     search_clause(q, &opts)?;
 
@@ -191,7 +192,8 @@ fn checkpoint(store: &Store, key: &str, lease: &str, progress: &Map<String, Valu
 }
 
 fn local_videos(store: &Store, search: &ResultRequest) -> Result<Vec<String>> {
-    let mut conds = vec![sources::ACTIVE.to_string()];
+    let modality = search.modality.unwrap_or_default();
+    let mut conds = vec![sources::ACTIVE.to_string(), modality.sources().to_string()];
     let mut params: Vec<String> = Vec::new();
     if let Some(ref v) = search.video {
         conds.push("s.video=?".into());
@@ -220,6 +222,7 @@ fn local_videos(store: &Store, search: &ResultRequest) -> Result<Vec<String>> {
         &db,
         search.source_id.as_deref(),
         search.source_ids.as_deref(),
+        modality,
     )?;
     let mut all_p: Vec<String> = Vec::with_capacity(params.len() + 1);
     all_p.push(stamp);
@@ -422,11 +425,13 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
 
     let run_res = (|| -> Result<Value> {
         let search_req = plan.search.clone().unwrap();
+        let modality = search_req.modality.unwrap_or_default();
         if plan.discovery.is_none() {
             let all_videos = local_videos(store, &search_req)?;
             let accessible: Vec<String> = all_videos.iter().take(plan.max_videos).cloned().collect();
             let matching = if let Some(ref lang) = search_req.language {
-                app.sources.indexed_videos(&accessible, Some(lang))?
+                app.sources
+                    .indexed_videos(&accessible, Some(lang), modality)?
             } else {
                 accessible.clone()
             };
@@ -562,7 +567,7 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
             }
         }
 
-        let available = app.sources.indexed_videos(&videos, None)?;
+        let available = app.sources.indexed_videos(&videos, None, modality)?;
         let avail_set: HashSet<&str> = available.iter().map(String::as_str).collect();
         let missing: Vec<String> = videos
             .iter()
@@ -570,7 +575,7 @@ pub fn investigate(app: &Investigator, raw: &Value) -> Result<Value> {
             .cloned()
             .collect();
         let matching = if let Some(ref lang) = search_req.language {
-            app.sources.indexed_videos(&available, Some(lang))?
+            app.sources.indexed_videos(&available, Some(lang), modality)?
         } else {
             available.clone()
         };

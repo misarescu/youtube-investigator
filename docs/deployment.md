@@ -35,8 +35,8 @@ On a shared machine, supply a random `LOCAL_API_TOKEN` through the server's envi
 The following endpoints are available on loopback.
 - `GET /videos`: `query`, `channel_id` (`UC…` or `@handle`), `limit` (1–50, default 10), `page_token`, `published_after`, `published_before`
 - `GET /metadata?video=abcdefghijk`
-- `GET /search`: `query`, `video`, `limit` (1–100, default 20), `offset` (default 0), `channel`, `language`, `source_id`, `match` (`all`|`any`|`phrase`), `word_mode` (`exact`|`prefix`|`romanian`|`substring`), `accent_insensitive`, `case_sensitive`, `version` (`asr`|`youtube`|`best`)
-- `GET /context`: `source_id`, `start`, `end`, `limit` (1–100, default 100), `offset` (default 0)
+- `GET /search`: `query`, `video`, `limit` (1–100, default 20), `offset` (default 0), `channel`, `language`, `source_id`, `match` (`all`|`any`|`phrase`), `word_mode` (`exact`|`prefix`|`romanian`|`substring`), `accent_insensitive`, `case_sensitive`, `version` (`asr`|`youtube`|`best`), `modality` (`speech`|`ocr`|`notes`|`visual`|`any`, default `speech`)
+- `GET /context`: `source_id`, `start`, `end`, `limit` (1–100, default 100), `offset` (default 0), `modality` (default `speech`: pass `ocr` with a visual source's ID to read its [on-screen text](ingestion.md#reading-on-screen-text))
 - `GET /evidence/{evidence_id}`
 
 With or without a token, a `Host` other than `127.0.0.1` or `localhost` gets 400 to prevent DNS rebinding. A request carrying `Origin` or a `Sec-Fetch-Site` value other than `same-origin` or `none` gets 403. The browser checks run before authentication.

@@ -76,13 +76,18 @@ for name, words in ((\"a\", \"SYNTHETIC CAPTION\"), (\"b\", \"SECOND SLIDE 2026\
             yt-investigator worker --once >/dev/null
             job="$(yt-investigator job-status "$id")"
             source="$(printf "%s" "$job" | sed -n "s/.*\"source_id\": *\"\([a-f0-9]*\)\".*/\1/p")"
-            printf "{\"job\":%s,\"passages\":%s}\n" "$job" "$(yt-investigator transcript "$source")"
+            # On-screen text is not a transcript: it is read only when asked for.
+            if yt-investigator transcript "$source" >/dev/null 2>&1; then exit 1; fi
+            test "$(yt-investigator search caption)" = "[]"
+            printf "{\"job\":%s,\"passages\":%s}\n" "$job" \
+                "$(yt-investigator context "$source" 0 6 --modality ocr)"
         ')"
         printf '%s' "$text" | jq -e '
             .job.state == "completed" and .job.text_passages == 2 and
             ([.passages[] | [.start, .end, .text]] ==
                 [[0, 3, "SYNTHETIC CAPTION"], [3, 6, "SECOND SLIDE 2026"]]) and
-            (.passages | all(.extraction_method == "video-frames" and .model == "PP-OCRv6-small"))
+            (.passages | all(.extraction_method == "video-frames" and .model == "PP-OCRv6-small" and
+                .modality == "ocr" and (.frame | test(":f[12]$"))))
         ' >/dev/null
     fi
 done

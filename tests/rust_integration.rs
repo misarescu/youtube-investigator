@@ -106,6 +106,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
             language: None,
             speakers: None,
             version: None,
+            modality: None,
             sort: Default::default(),
             group_by: None,
             format: ResultFormat::Compact,

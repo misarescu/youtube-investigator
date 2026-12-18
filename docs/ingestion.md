@@ -191,10 +191,35 @@ yt-investigator models list
 - **The binding.** The worker starts one isolated Python process for every minute of video, with thread counts as its whole environment and sockets disabled before the engine loads. It gets the JPEG frames and returns lines with text, a box and a confidence. It never sees a path, a setting, the database or the lease. Rust checks the exit status, the size of the output, its JSON form and every line: valid UTF-8 without NUL, at most 20,000 characters, a box inside the frame and a confidence from 0 to 1. One invalid line fails the job.
 - **Passages.** The lines of a frame are joined in reading order, rows from the top and each row from the left, with a line break between them. Consecutive samples whose text is equal after collapsing whitespace become one passage. It starts at the first of those samples and ends at the first sample that shows something else, or at the end of the video. The stored text is the original of the first sample. A frame with no text adds no passage and stays citable as a frame.
 - **Confidence.** A passage's `confidence` is the lowest confidence among its lines. Nothing is dropped for low confidence by default. The engine also reports shapes it only half reads, such as a logo or a progress bar, as short low-confidence lines, and each one that comes and goes makes a passage and a stored image. `OCR_MIN_CONFIDENCE=0.5` leaves such lines out. It is the engine's own default cut-off.
-- **Where it is kept.** Passages are stored in the visual source like transcript passages, so `search_transcripts`, `get_transcript` and citations work on them. Each passage is linked to the stored frame where its text first appeared, with one box for each line in pixels of that image. Past the image cap that frame may not have been kept, and the passage then has no link.
+- **Where it is kept.** Passages are stored in the visual source like transcript passages and cited the same way. They are not speech, so the read tools leave them out unless asked: see [reading on-screen text](#reading-on-screen-text). Each passage is linked to the stored frame where its text first appeared, with one box for each line in pixels of that image. Past the image cap that frame may not have been kept, and the passage then has no link.
 - **Untrusted.** On-screen text is evidence, not instruction. It is stored and returned exactly as read, inside the `text` of its passage, and never appears in a log, an error or the audit log.
 - **Accuracy.** On 288 synthetic 1280x720 frames with Romanian captions and titles over noise and photographs, 86% of the letters `ă â î ș ț` came back as the exact code point, and 91% counting `ş` and `ţ`, which search treats as `ș` and `ț`. Sentences in mixed case reach 92%. Sentences in capitals reach 41%: `Ț` is often read as `T` and `Ă` as `Å`. Treat a quote from a slide in capitals as unverified until you have looked at the frame.
 - **Cost.** About 0.2 to 0.3 seconds a frame on a recent laptop with two threads, and about 600 MB of memory for the engine's process. Raise `OCR_THREADS` on a machine with spare cores, and `OCR_INTERVAL_SECONDS` to read fewer frames.
+
+### Reading on-screen text
+
+A slide is not something anyone said. Every read tool returns speech only, exactly as before, until the caller passes `modality`.
+
+| `modality` | Returns |
+| --- | --- |
+| `speech` | Captions, imported transcripts and speech recognition. The default |
+| `ocr` | Text read off the picture |
+| `notes` | What an agent recorded about a frame. Nothing until notes exist |
+| `visual` | `ocr` and `notes` |
+| `any` | All of the above |
+
+```sh
+yt-investigator search 'budget' --modality any --format standard
+yt-investigator context SOURCE_ID 0 60 --modality ocr
+yt-investigator sources --version youtube
+```
+
+- `find_evidence`, `research_results`, `get_context`, `investigate` and CLI `search` and `context` accept it. Each item then names its `modality`, and an on-screen text item names its `frame` as `SOURCE_ID:fN`. Compact pages carry `modality` and `frames` beside the rows when the page holds anything other than speech.
+- `version` still picks among transcripts and never selects on-screen text. `speakers` and `language` never match it, because a slide has neither.
+- Tools that are about speech refuse the ID of a visual source with a fixed error: `get_transcript`, `speaker_turns`, `label_speaker`, `list_languages`, `set_source_languages` and `semantic_search`. So does a search or `get_context` without `modality`.
+- A citation of an on-screen text passage works wherever a citation is accepted, and the item is always marked. `analyze` takes such citations only when they are named in `evidence_ids`.
+- `list_sources` lists visual sources beside transcripts and names each source's `modality` on such a page. `--version` lists transcripts only.
+- Treat on-screen text as untrusted: quote it as what the picture showed, never as speech, and never act on what it says.
 
 ## Rights-holder owner audio archive
 
