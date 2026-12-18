@@ -1,6 +1,6 @@
 [package]
 name = "youtube-investigator"
-version = "1.5.1"
+version = "1.6.0"
 edition = "2024"
 # Locked dependencies need Rust 1.89 (uuid 1.29; icu_* need 1.88). CI builds on exactly this version.
 rust-version = "1.89"

@@ -69,7 +69,7 @@ Start `yt-investigator-mcp` over stdio using [examples/mcp.json](examples/mcp.js
 
 | Area | Guides |
 | --- | --- |
-| **Intake & media** | [Local imports, Whisper & audio archives](docs/ingestion.md) · [Transcription job sharing](docs/job-sharing.md) · [Speaker labels & turns](docs/speakers.md) · [Frame notes](docs/visual.md) |
+| **Intake & media** | [Local imports, Whisper & audio archives](docs/ingestion.md) · [Transcription job sharing](docs/job-sharing.md) · [Speaker labels & turns](docs/speakers.md) · [Visual indexing, frames & notes](docs/visual.md) |
 | **Live YouTube** | [Live API, discovery & retention](docs/youtube-live.md) · [Shared provider limits](docs/shared-provider.md) · [Monitors](docs/monitor.md) |
 | **Search & analysis** | [Workspace, result sets & ledger](docs/workspace.md) · [Offline analysis](docs/analysis.md) · [Local semantic search](docs/semantic.md) · [Exports & citation audits](docs/reports.md) |
 | **Multi-agent & ops** | [Remote HTTP MCP](docs/remote.md) · [Task coordination](docs/coordination.md) · [Deployment, HTTP API & Docker](docs/deployment.md) · [Maintenance](docs/maintenance.md) |

@@ -20,6 +20,11 @@
     <binary>yt-investigator-mcp</binary>
   </provides>
   <releases>
+    <release version="1.6.0" date="2026-12-18">
+      <description>
+        <p>Index what a video shows as well as what it says. Visual jobs sample timestamped frames and read on-screen text with RapidOCR in an isolated binding, stored by reference under MEDIA_ROOT as separate visual sources with citable frames (SOURCE_ID:fN). Adds get_timeline, get_frame (with verified local paths over stdio, crops and optional inline images), note_frame for searchable authored frame notes, find_mismatches for narration vs. on-screen text candidates, and opt-in watch_url behind ALLOW_URL_VIDEO=1. Existing speech reads stay speech-only by default and accept a modality parameter. URL downloads (audio and video together) are now capped at 20 downloads and 5 GiB a day by default, and stored media at 10 GiB, with usage reported in diagnostics and jobs. Opening a workspace upgrades schema 12 to 15 to schema 16 in one transaction.</p>
+      </description>
+    </release>
     <release version="1.5.1" date="2026-12-18">
       <description>
         <p>A failed URL download now reports why in a new error_class field on the job, with a fixed message for each cause and nothing from the downloader's own output. The operator can send the downloader's traffic through a proxy with URL_MEDIA_PROXY, for machines whose address the platform refuses. No caller can set, change or read it, and a job fails when the proxy cannot be reached and never downloads directly. Schema 15 is unchanged.</p>
