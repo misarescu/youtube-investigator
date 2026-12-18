@@ -12,9 +12,10 @@ use sha2::{Digest, Sha256};
 
 use crate::db::Store;
 use crate::error::{Error, Result};
-use crate::evidence::{Provenance, VISUAL_METHOD, digest_json, video_id};
+use crate::evidence::{Provenance, Segment, VISUAL_METHOD, digest_json, video_id};
 use crate::jobs::IMAGE_CAP;
 use crate::jobs::frames::{Kept, MAX_IMAGE_BYTES, MAX_SIDE};
+use crate::jobs::ocr::{Corners, MAX_LINES, TextPassage};
 use crate::media::{Kind, Local, MediaKey, Storage, register};
 use crate::sources;
 
@@ -23,12 +24,14 @@ pub const STAGED_CHANGED: &str = "A sampled image changed before it was stored";
 /// What one sampling run found, ready to be stored.
 pub struct VisualRun<'a> {
     pub video: &'a str,
-    /// Origin, the acquisition record of the file, and later the OCR engine.
+    /// Origin, the acquisition record of the file, and the text recognition model.
     pub provenance: Provenance,
     /// The settings and fixed parameters that decided which frames were kept.
     pub sampling: Value,
     /// In time order. A frame's position is its citation number, from one.
     pub frames: &'a [Kept],
+    /// On-screen text in time order. Untrusted, and stored exactly as read.
+    pub passages: &'a [TextPassage],
     /// Platform metadata came with the recording, so the source expires like other enriched ones.
     pub enriched: bool,
     pub no_expiry: bool,
@@ -40,6 +43,8 @@ pub struct Stored {
     pub source_id: String,
     pub duplicate: bool,
     pub frames: usize,
+    /// On-screen text passages.
+    pub passages: usize,
     /// Bytes of the distinct images the source refers to.
     pub bytes: u64,
 }
@@ -51,10 +56,20 @@ pub fn frame_citation(source_id: &str, ordinal: i64) -> String {
 
 /// The immutable ID of a visual source. It covers the video, the provenance,
 /// the sampling record, the text passages and the ordered frame times and hashes.
-pub fn version_id(video: &str, provenance: &Provenance, sampling: &Value, frames: &[Kept]) -> String {
+pub fn version_id(
+    video: &str,
+    provenance: &Provenance,
+    sampling: &Value,
+    passages: &[TextPassage],
+    frames: &[Kept],
+) -> String {
     let frames: Vec<Value> = frames
         .iter()
         .map(|frame| json!([frame.time, frame.sha256]))
+        .collect();
+    let passages: Vec<Value> = passages
+        .iter()
+        .map(|passage| json!([passage.start, passage.end, passage.text, passage.confidence]))
         .collect();
     let payload = json!([
         "visual",
@@ -62,8 +77,7 @@ pub fn version_id(video: &str, provenance: &Provenance, sampling: &Value, frames
         provenance.origin,
         Value::Object(provenance.extras_for_digest()),
         sampling,
-        // Text passages. None until on-screen text is read.
-        [],
+        passages,
         frames,
     ]);
     hex::encode(Sha256::digest(digest_json(&payload).as_bytes()))
@@ -90,6 +104,26 @@ fn validate(run: &VisualRun<'_>) -> Result<()> {
         MediaKey::content(Kind::Frame, &frame.sha256).map_err(|_| bad())?;
         last = frame.time;
     }
+    let mut last = 0.0;
+    for passage in run.passages {
+        Segment {
+            start: passage.start,
+            end: passage.end,
+            text: passage.text.clone(),
+            speaker: None,
+            confidence: Some(passage.confidence),
+            language: None,
+        }
+        .validate()
+        .map_err(|_| bad())?;
+        let boxed = passage.boxes.len() <= MAX_LINES
+            && passage.boxes.iter().flatten().flatten().all(|at| (0..=i64::from(MAX_SIDE)).contains(at));
+        if passage.start < last || !boxed {
+            return Err(bad());
+        }
+        MediaKey::content(Kind::Frame, &passage.frame).map_err(|_| bad())?;
+        last = passage.start;
+    }
     Ok(())
 }
 
@@ -106,7 +140,7 @@ where
     run.provenance.validate_and_normalize()?;
     validate(&run)?;
     let sampling = digest_json(&run.sampling);
-    let source_id = version_id(&video, &run.provenance, &run.sampling, run.frames);
+    let source_id = version_id(&video, &run.provenance, &run.sampling, run.passages, run.frames);
     let acquisition = serde_json::to_string(&run.provenance.acquisition)
         .map_err(|_| Error::runtime("Invalid visual source"))?;
 
@@ -144,6 +178,7 @@ where
             source_id: source_id.clone(),
             duplicate: false,
             frames: run.frames.len(),
+            passages: run.passages.len(),
             bytes: images.values().map(|(_, bytes)| bytes).sum(),
         };
         let db = store.connect()?;
@@ -265,6 +300,34 @@ where
         ])?;
     }
     drop(frame);
+    let mut text = db.prepare(
+        "INSERT INTO passages(source_id,ordinal,start,end,text,speaker,confidence,language) \
+         VALUES (?,?,?,?,?,NULL,?,NULL)",
+    )?;
+    let mut link =
+        db.prepare("INSERT INTO passage_frames(source_id,ordinal,frame,boxes) VALUES(?,?,?,?)")?;
+    for (index, passage) in run.passages.iter().enumerate() {
+        let ordinal = index as i64 + 1;
+        text.execute(params![
+            stored.source_id,
+            ordinal,
+            passage.start,
+            passage.end,
+            passage.text,
+            passage.confidence,
+        ])?;
+        // The image where the text first appeared, unless the cap left it out.
+        let frame = run
+            .frames
+            .iter()
+            .position(|kept| kept.time == passage.start && kept.sha256 == passage.frame);
+        if let Some(frame) = frame {
+            let boxes = serde_json::to_string(&passage.boxes)
+                .map_err(|_| Error::runtime("Invalid visual source"))?;
+            link.execute(params![stored.source_id, ordinal, frame as i64 + 1, boxes])?;
+        }
+    }
+    drop((text, link));
     db.execute("UPDATE cache_epoch SET generation=generation+1", [])?;
     Ok(stored.clone())
 }
@@ -326,6 +389,47 @@ pub fn frames(db: &Connection, source_id: &str) -> Result<Vec<FrameRow>> {
                 height: row.get(5)?,
                 reason: row.get(6)?,
                 key: row.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// One on-screen text passage with the frame where it first appeared.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct TextRow {
+    pub evidence_id: String,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub confidence: Option<f64>,
+    /// The citation of the frame, when that image was stored.
+    pub frame: Option<String>,
+    pub boxes: Vec<Corners>,
+}
+
+/// The on-screen text of one visual source in time order.
+pub fn texts(db: &Connection, source_id: &str) -> Result<Vec<TextRow>> {
+    let mut query = db.prepare(
+        "SELECT p.ordinal,p.start,p.end,p.text,p.confidence,l.frame,l.boxes
+         FROM passages p LEFT JOIN passage_frames l ON l.source_id=p.source_id AND l.ordinal=p.ordinal
+         WHERE p.source_id=? ORDER BY p.ordinal",
+    )?;
+    let rows = query
+        .query_map([source_id], |row| {
+            let ordinal: i64 = row.get(0)?;
+            let frame: Option<i64> = row.get(5)?;
+            let boxes: Option<String> = row.get(6)?;
+            Ok(TextRow {
+                evidence_id: format!("{source_id}:{ordinal}"),
+                start: row.get(1)?,
+                end: row.get(2)?,
+                text: row.get(3)?,
+                confidence: row.get(4)?,
+                frame: frame.map(|frame| frame_citation(source_id, frame)),
+                boxes: boxes
+                    .and_then(|boxes| serde_json::from_str(&boxes).ok())
+                    .unwrap_or_default(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

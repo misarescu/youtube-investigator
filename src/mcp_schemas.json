@@ -7067,10 +7067,11 @@
           "title": "Cap Reached",
           "type": "boolean"
         },
-        "notice": {
-          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
-          "title": "Notice",
-          "type": "string"
+        "text_passages": {
+          "description": "Present only on a completed visual job: how many on-screen text passages its source holds. Zero means no text was read on any sampled frame.",
+          "minimum": 0,
+          "title": "Text Passages",
+          "type": "integer"
         }
       },
       "required": [
@@ -7391,10 +7392,11 @@
           "title": "Cap Reached",
           "type": "boolean"
         },
-        "notice": {
-          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
-          "title": "Notice",
-          "type": "string"
+        "text_passages": {
+          "description": "Present only on a completed visual job: how many on-screen text passages its source holds. Zero means no text was read on any sampled frame.",
+          "minimum": 0,
+          "title": "Text Passages",
+          "type": "integer"
         }
       },
       "required": [
@@ -7718,10 +7720,11 @@
           "title": "Cap Reached",
           "type": "boolean"
         },
-        "notice": {
-          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
-          "title": "Notice",
-          "type": "string"
+        "text_passages": {
+          "description": "Present only on a completed visual job: how many on-screen text passages its source holds. Zero means no text was read on any sampled frame.",
+          "minimum": 0,
+          "title": "Text Passages",
+          "type": "integer"
         }
       },
       "required": [
@@ -8016,10 +8019,11 @@
           "title": "Cap Reached",
           "type": "boolean"
         },
-        "notice": {
-          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
-          "title": "Notice",
-          "type": "string"
+        "text_passages": {
+          "description": "Present only on a completed visual job: how many on-screen text passages its source holds. Zero means no text was read on any sampled frame.",
+          "minimum": 0,
+          "title": "Text Passages",
+          "type": "integer"
         }
       },
       "required": [
@@ -8341,10 +8345,11 @@
               "title": "Cap Reached",
               "type": "boolean"
             },
-            "notice": {
-              "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
-              "title": "Notice",
-              "type": "string"
+            "text_passages": {
+              "description": "Present only on a completed visual job: how many on-screen text passages its source holds. Zero means no text was read on any sampled frame.",
+              "minimum": 0,
+              "title": "Text Passages",
+              "type": "integer"
             }
           },
           "required": [
@@ -8655,10 +8660,11 @@
           "title": "Cap Reached",
           "type": "boolean"
         },
-        "notice": {
-          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
-          "title": "Notice",
-          "type": "string"
+        "text_passages": {
+          "description": "Present only on a completed visual job: how many on-screen text passages its source holds. Zero means no text was read on any sampled frame.",
+          "minimum": 0,
+          "title": "Text Passages",
+          "type": "integer"
         }
       },
       "required": [
@@ -8953,10 +8959,11 @@
           "title": "Cap Reached",
           "type": "boolean"
         },
-        "notice": {
-          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
-          "title": "Notice",
-          "type": "string"
+        "text_passages": {
+          "description": "Present only on a completed visual job: how many on-screen text passages its source holds. Zero means no text was read on any sampled frame.",
+          "minimum": 0,
+          "title": "Text Passages",
+          "type": "integer"
         }
       },
       "required": [

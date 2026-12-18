@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::ocr::{self, Reading};
 use super::frames::{
     BadStream, Jpeg, JpegSplitter, Kept, MAX_SIDE, MIN_GAP_SECONDS, Probe,
     ProbeFault, ProbeReader, Reason, SCENE_THRESHOLD, SIGNATURE_BYTES, STRETCH_SECONDS, Selector,
@@ -50,6 +51,11 @@ const TIME_SLACK: f64 = 0.002;
 const ACTIVE_CHECK: Duration = Duration::from_secs(2);
 /// Changes whenever a change to this file would select or encode frames differently.
 const SAMPLER_REVISION: u32 = 1;
+/// The engine loads its models once for every run, and then reads frame after frame.
+const OCR_START: Duration = Duration::from_secs(120);
+const OCR_FRAME: Duration = Duration::from_secs(30);
+/// Everything the engine may write about the frames of one stretch.
+const MAX_OCR_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) const VISUAL_FAILED: &str =
     "Visual analysis failed. Check FFmpeg, the video file, MEDIA_ROOT, the cache and the limits";
@@ -65,6 +71,23 @@ const TOO_MUCH: &str = "The decoder output is not a bounded stream of JPEG frame
 const CHANGED: &str = "The video file changed while it was read";
 const UNAVAILABLE: &str = "Video file unavailable. Check the file, IMPORT_ROOT and MAX_VIDEO_BYTES";
 const INACTIVE: &str = "Job no longer active";
+const NO_OCR: &str = "Install Python 3 and the pinned text recognition packages for visual \
+     analysis. See docs/deployment.md";
+const OCR_NOT_PINNED: &str = "The installed text recognition package or model is not the pinned \
+     one. Reinstall the packages in locks/media.txt";
+const OCR_FAILED: &str =
+    "Text recognition failed. Check the Python packages, JOB_MEMORY_MB and OCR_THREADS";
+const OCR_INVALID: &str = "Text recognition returned invalid output";
+const OCR_TIMEOUT: &str = "Text recognition timeout. Raise OCR_THREADS or OCR_INTERVAL_SECONDS";
+const TEXT_TOO_LARGE: &str = "On-screen text exceeds MAX_SEGMENTS or MAX_TRANSCRIPT_BYTES";
+
+/// How long a child process may run, and what to say when it does not finish well.
+struct Watch {
+    until: Instant,
+    timeout: &'static str,
+    failed: &'static str,
+    overflow: &'static str,
+}
 
 /// What a retry needs to continue after the last finished stretch.
 #[derive(Serialize, Deserialize)]
@@ -81,6 +104,8 @@ struct Progress {
     last_sha256: Option<String>,
     /// Thumbnail of the last image that was offered for storing, in hex.
     last_signature: Option<String>,
+    /// The on-screen text so far, with the passage still on screen.
+    texts: ocr::Texts,
 }
 
 impl Progress {
@@ -92,6 +117,7 @@ impl Progress {
             last_pts: None,
             last_sha256: None,
             last_signature: None,
+            texts: ocr::Texts::default(),
         }
     }
 }
@@ -227,22 +253,32 @@ impl Jobs {
         })
     }
 
-    /// Wait for a decoder whose pipes are being read by `readers`. It is
-    /// stopped at `DECODE_TIMEOUT`, when a reader gives up, and when the job is
-    /// cancelled or loses its lease or deadline.
+    /// The limits of one decoder run.
+    fn decoding(&self) -> Watch {
+        Watch {
+            until: Instant::now() + Duration::from_secs(self.store.settings.decode_timeout),
+            timeout: TIMEOUT,
+            failed: DECODE_FAILED,
+            overflow: TOO_MUCH,
+        }
+    }
+
+    /// Wait for a child whose pipes are being served by `readers`. It is
+    /// stopped at the time `watch` gives, when a reader gives up, and when the
+    /// job is cancelled or loses its lease or deadline.
     fn attend(
         &self,
         lease: &str,
         child: &mut Child,
         readers: &[&dyn Fn() -> bool],
         abort: &AtomicBool,
+        watch: Watch,
     ) -> Result<ExitStatus> {
-        let deadline = Instant::now() + Duration::from_secs(self.store.settings.decode_timeout);
         let mut checked = Instant::now();
         loop {
             if abort.load(Ordering::Relaxed) {
                 stop(child);
-                return Err(Error::archive(TOO_MUCH));
+                return Err(Error::archive(watch.overflow));
             }
             if readers.iter().all(|finished| finished()) {
                 match child.try_wait() {
@@ -250,13 +286,13 @@ impl Jobs {
                     Ok(None) => {}
                     Err(_) => {
                         stop(child);
-                        return Err(Error::archive(DECODE_FAILED));
+                        return Err(Error::archive(watch.failed));
                     }
                 }
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= watch.until {
                 stop(child);
-                return Err(Error::archive(TIMEOUT));
+                return Err(Error::archive(watch.timeout));
             }
             if checked.elapsed() >= ACTIVE_CHECK {
                 checked = Instant::now();
@@ -313,6 +349,7 @@ impl Jobs {
                 &mut child,
                 &[&|| listing.is_finished(), &|| errors.is_finished()],
                 abort,
+                self.decoding(),
             );
             (status, listing.join(), errors.join())
         });
@@ -455,6 +492,7 @@ impl Jobs {
                 &mut child,
                 &[&|| images.is_finished(), &|| signatures.is_finished(), &|| stamps.is_finished()],
                 abort,
+                self.decoding(),
             );
             (status, images.join(), signatures.join(), stamps.join())
         });
@@ -465,16 +503,100 @@ impl Jobs {
         Ok(Stretch { images, signatures, stamps, status })
     }
 
+    /// Read the text on each image with the pinned engine, in one run of the
+    /// binding. The answer has one list of checked lines for every image.
+    fn read_text(&self, lease: &str, images: &[&Jpeg]) -> Result<Vec<Vec<ocr::Line>>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let s = &self.store.settings;
+        let threads = s.ocr_threads.to_string();
+        let mut command = Command::new(executable("python3").map_err(|_| Error::archive(NO_OCR))?);
+        command
+            .args(["-I", "-c", include_str!("ocr_binding.py")])
+            // Frames are untrusted. The engine gets no credential, lease, path or setting.
+            .env_clear()
+            .env("OMP_NUM_THREADS", &threads)
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("MKL_NUM_THREADS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|_| Error::archive(NO_OCR))?;
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            stop(&mut child);
+            return Err(Error::archive(OCR_FAILED));
+        };
+        let sent: Vec<_> = images
+            .iter()
+            .map(|image| json!({"bytes": image.bytes.len(), "width": image.width, "height": image.height}))
+            .collect();
+        let options = json!({
+            "frames": sent,
+            "threads": s.ocr_threads,
+            "version": ocr::ENGINE_VERSION,
+            "models": ocr::MODELS,
+        });
+        let flag = AtomicBool::new(false);
+        let abort = &flag;
+        let (status, output) = thread::scope(|scope| {
+            // The binding reads all of its input before it writes anything.
+            let sending = scope.spawn(move || {
+                let sent = writeln!(stdin, "{options}")
+                    .and_then(|()| images.iter().try_for_each(|image| stdin.write_all(&image.bytes)));
+                drop(stdin);
+                sent.is_ok()
+            });
+            let receiving = scope.spawn(move || {
+                let found = read_capped(stdout, MAX_OCR_BYTES + 1);
+                if found.len() > MAX_OCR_BYTES {
+                    abort.store(true, Ordering::Relaxed);
+                }
+                found
+            });
+            let status = self.attend(
+                lease,
+                &mut child,
+                &[&|| sending.is_finished(), &|| receiving.is_finished()],
+                abort,
+                Watch {
+                    until: Instant::now() + OCR_START + OCR_FRAME * images.len() as u32,
+                    timeout: OCR_TIMEOUT,
+                    failed: OCR_FAILED,
+                    overflow: OCR_INVALID,
+                },
+            );
+            let _ = sending.join();
+            (status, receiving.join())
+        });
+        let status = status?;
+        match status.code() {
+            Some(0) => {}
+            Some(3) => return Err(Error::archive(NO_OCR)),
+            Some(4) => return Err(Error::archive(OCR_NOT_PINNED)),
+            _ => return Err(Error::archive(OCR_FAILED)),
+        }
+        let output = output.map_err(|_| Error::archive(OCR_FAILED))?;
+        let frames: Vec<(u32, u32)> = images.iter().map(|image| (image.width, image.height)).collect();
+        ocr::parse(&output, &frames).map_err(|_| Error::archive(OCR_INVALID))
+    }
+
     /// Sample a queued visual job and store what it found.
     pub(super) fn execute_visual(&self, lease: &str) -> Result<()> {
         let started = Instant::now();
         let s = &self.store.settings;
+        let revision = ocr::model_revision();
         let (job, key) = self.with_tx(|db| {
-            Ok(db.query_row(
+            let row = db.query_row(
                 &format!("{INPUT_SQL} WHERE lease=? AND state='running'"),
                 [lease],
                 JobInput::from_row,
-            )?)
+            )?;
+            db.execute(
+                "UPDATE media_jobs SET model_revision=? WHERE lease=?",
+                params![revision, lease],
+            )?;
+            Ok(row)
         })?;
         let image_cap = job.image_cap;
         let key = key.ok_or_else(|| Error::runtime(INACTIVE))?;
@@ -543,6 +665,8 @@ impl Jobs {
                 STRETCH_SECONDS,
                 MAX_SIDE,
                 JPEG_QSCALE,
+                revision,
+                s.ocr_min_confidence,
             ])
             .to_string(),
         ));
@@ -626,6 +750,8 @@ impl Jobs {
             // Files of images that leave the selection go only once the new
             // state is saved, so a retry never resumes from a state without its files.
             let mut dropped: BTreeSet<String> = BTreeSet::new();
+            // First the times, and identical neighbours out before anything reads them.
+            let mut samples: Vec<(Jpeg, String, f64, usize, f64)> = Vec::new();
             for (position, (image, stamp)) in stretch.images.into_iter().zip(&stretch.stamps).enumerate() {
                 let pts = stamp.pts.ok_or_else(|| Error::archive(BAD_TIME))?;
                 let seconds = pts as f64 / ticks;
@@ -637,18 +763,32 @@ impl Jobs {
                 progress.sampled += 1;
                 let sha256 = hex::encode(Sha256::digest(&image.bytes));
                 if progress.last_sha256.as_deref() == Some(&sha256) {
-                    // Pixel for pixel the frame before it.
+                    // Pixel for pixel the frame before it, so its text is the same too.
                     continue;
                 }
                 progress.last_sha256 = Some(sha256.clone());
+                samples.push((image, sha256, seconds, position, stamp.scene_score));
+            }
+            let pictures: Vec<&Jpeg> = samples.iter().map(|sample| &sample.0).collect();
+            let pages = self.read_text(lease, &pictures)?;
+            for ((image, sha256, seconds, position, scene_score), lines) in samples.into_iter().zip(pages) {
+                // A picture that starts before the sound has no earlier time to go to.
+                let time = (seconds - zero).max(0.0);
+                let reading: Option<Reading> = ocr::read(lines, s.ocr_min_confidence);
+                let new_text = progress
+                    .texts
+                    .sample(time, &sha256, reading, s.max_segments, s.max_transcript_bytes)
+                    .map_err(|_| Error::archive(TEXT_TOO_LARGE))?;
                 let signature = &stretch.signatures[position * SIGNATURE_BYTES..][..SIGNATURE_BYTES];
                 let before = progress.last_signature.as_deref().and_then(|text| hex::decode(text).ok());
                 let reason = if progress.selector.untouched() {
                     Reason::First
-                } else if stamp.scene_score > SCENE_THRESHOLD {
+                } else if scene_score > SCENE_THRESHOLD {
                     Reason::Cut
                 } else if before.is_none_or(|before| picture_changed(&before, signature)) {
                     Reason::Picture
+                } else if new_text {
+                    Reason::Text
                 } else {
                     continue;
                 };
@@ -659,8 +799,7 @@ impl Jobs {
                         .map_err(|_| Error::archive(VISUAL_FAILED))?;
                 }
                 let kept = Kept {
-                    // A picture that starts before the sound has no earlier time to go to.
-                    time: (seconds - zero).max(0.0),
+                    time,
                     sha256,
                     bytes: image.bytes.len() as u64,
                     width: image.width,
@@ -716,9 +855,16 @@ impl Jobs {
         }
         unchanged(&media)?;
         check_config()?;
+        let passages = progress
+            .texts
+            .clone()
+            .finish((found.video_end - zero).max(0.0), s.max_segments, s.max_transcript_bytes)
+            .map_err(|_| Error::archive(TEXT_TOO_LARGE))?;
 
         let mut meta = Provenance::new(job.origin.as_deref().unwrap_or_default());
         meta.extraction_method = VISUAL_METHOD.into();
+        meta.model = Some(ocr::MODEL.into());
+        meta.model_revision = Some(revision);
         meta.acquisition = Some(Acquisition {
             method: LOCAL_VIDEO_METHOD.into(),
             sha256: file_sha256,
@@ -738,6 +884,13 @@ impl Jobs {
             "cap_reached": progress.selector.cap_reached,
             "frames_sampled": progress.sampled,
             "codec": found.codec,
+            "ocr": {
+                "engine": ocr::ENGINE,
+                "version": ocr::ENGINE_VERSION,
+                "binding": ocr::BINDING_REVISION,
+                "models": ocr::MODELS,
+                "min_confidence": s.ocr_min_confidence,
+            },
         });
         let sampled = progress.sampled as i64;
         let cap_reached = progress.selector.cap_reached;
@@ -748,6 +901,7 @@ impl Jobs {
                 provenance: meta,
                 sampling,
                 frames: &frames,
+                passages: &passages,
                 enriched: false,
                 no_expiry: job.no_expiry,
             },
