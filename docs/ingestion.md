@@ -155,6 +155,10 @@ Use `yt-investigator cancel-job JOB_ID` to stop queued or running work and `yt-i
 
 See [job sharing](job-sharing.md) for multi-agent deduplication and priorities.
 
+### Speech, visual or both
+
+`submit-job` takes `--analysis speech` (the default), `visual` or `both`. A visual job samples the picture of a video file and needs the operator's [`MEDIA_ROOT`](deployment.md#stored-media-and-the-working-cache). Without it the request is refused with a message that names the setting. `both` queues two jobs with separate work keys: the speech job runs exactly as before, and each can be cancelled or retried without the other. A queued visual job that cannot have its working space yet shows `waiting: "waiting_for_cache"` and starts once other jobs release it.
+
 ## Rights-holder owner audio archive
 
 For authorized captionless videos, a publisher can mount a read-only local archive via `AUDIO_ARCHIVE_ROOT` (separate from `IMPORT_ROOT`) with one UTF-8 JSON catalog file per video at `catalog/VIDEO_ID.json` (≤16 KiB):

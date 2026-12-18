@@ -19,7 +19,7 @@ The operator is trusted: the person who sets the environment and chooses the dat
 - a web page open in a browser on the same machine (cross-site requests, DNS rebinding)
 - transcript, caption, comment, metadata and media content, provider responses and anything the downloader prints
 
-Reports in scope include: reading or writing outside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, starting a media download without the operator's `ALLOW_URL_AUDIO` switch or steering one to another address, a caller setting, changing or reading the operator's `URL_MEDIA_PROXY`, a download that goes out directly while that proxy is set, a remote role reaching a tool it was not granted, credentials appearing in output, logs or errors, one request or one file causing a crash or unbounded processor, memory or disk use, SQL injection, silent change or loss of stored evidence, hashes or citations, and weaknesses in the build and release pipeline.
+Reports in scope include: reading or writing outside `IMPORT_ROOT`, `AUDIO_ARCHIVE_ROOT`, `MEDIA_ROOT` or the media cache, a caller choosing where the worker writes or what a stored file is called, starting a media download without the operator's `ALLOW_URL_AUDIO` switch or steering one to another address, a caller setting, changing or reading the operator's `URL_MEDIA_PROXY`, a download that goes out directly while that proxy is set, a remote role reaching a tool it was not granted, credentials appearing in output, logs or errors, one request or one file causing a crash or unbounded processor, memory or disk use, SQL injection, silent change or loss of stored evidence, hashes or citations, and weaknesses in the build and release pipeline.
 
 Out of scope:
 

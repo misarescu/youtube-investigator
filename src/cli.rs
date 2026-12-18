@@ -358,6 +358,9 @@ pub enum Command {
         /// Queue priority (0-10)
         #[arg(long, default_value_t = 0)]
         priority: i64,
+        /// What to extract: speech, visual (needs MEDIA_ROOT) or both as two jobs
+        #[arg(long, default_value = "speech")]
+        analysis: String,
     },
     /// Queue a rights-holder archive recording
     AcquireAudio {
@@ -894,12 +897,14 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             origin,
             language,
             priority,
-        } => serde_json::to_value(app.jobs.submit(
+            analysis,
+        } => serde_json::to_value(app.jobs.submit_analysis(
             &video,
             &file,
             &origin,
             language.as_deref(),
             priority,
+            crate::jobs::Analysis::parse(Some(&analysis))?,
         )?)
         .unwrap(),
         Command::AcquireAudio {

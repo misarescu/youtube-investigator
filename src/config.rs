@@ -131,6 +131,14 @@ pub struct Settings {
     pub chunk_overlap_seconds: u64,
     /// Where `models fetch` installs CTranslate2 model directories.
     pub model_dir: PathBuf,
+    /// The one directory the worker writes stored media to. Unset turns visual analysis off.
+    pub media_root: Option<PathBuf>,
+    /// The working cache. Unset places it beside the database.
+    pub media_cache_dir: Option<PathBuf>,
+    /// The most the working cache may hold, counting space promised to running jobs.
+    pub media_cache_max_bytes: u64,
+    /// The largest video file a visual job may read. Audio keeps `max_media_bytes`.
+    pub max_video_bytes: u64,
 }
 
 impl Default for Settings {
@@ -185,9 +193,15 @@ impl Default for Settings {
             chunk_seconds: 600,
             chunk_overlap_seconds: 15,
             model_dir: PathBuf::from("models"),
+            media_root: None,
+            media_cache_dir: None,
+            media_cache_max_bytes: 20 * GIB,
+            max_video_bytes: GIB,
         }
     }
 }
+
+const GIB: u64 = 1024 * 1024 * 1024;
 
 fn env_nonempty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
@@ -445,7 +459,22 @@ impl Settings {
         if let Some(dir) = env_nonempty("MODEL_DIR") {
             s.model_dir = PathBuf::from(dir);
         }
+        s.media_root = env_nonempty("MEDIA_ROOT").map(PathBuf::from);
+        s.media_cache_dir = env_nonempty("MEDIA_CACHE_DIR").map(PathBuf::from);
+        s.media_cache_max_bytes =
+            parse_range_u64("MEDIA_CACHE_MAX_BYTES", s.media_cache_max_bytes, GIB, 1024 * GIB)?;
+        s.max_video_bytes = parse_range_u64("MAX_VIDEO_BYTES", s.max_video_bytes, 1, 8 * GIB)?;
         Ok(s)
+    }
+
+    /// The working cache directory: `MEDIA_CACHE_DIR`, or `media-cache` beside the database.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.media_cache_dir.clone().unwrap_or_else(|| {
+            self.evidence_db
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""))
+                .join("media-cache")
+        })
     }
 
     pub fn provider_name(&self) -> &'static str {

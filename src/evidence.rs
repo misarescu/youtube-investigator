@@ -282,6 +282,8 @@ pub const URL_AUDIO_METHOD: &str = "url_audio";
 pub const URL_AUDIO_ALIGNMENT: &str = "platform_audio_stream";
 /// Speech recognition output, the `version="asr"` of a video.
 pub const ASR_METHOD: &str = "faster-whisper";
+/// The extraction method of a source made by sampling a video's picture.
+pub const VISUAL_METHOD: &str = "video-frames";
 
 impl Acquisition {
     pub fn validate(&self) -> Result<()> {

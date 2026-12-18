@@ -72,6 +72,18 @@ fn stdio_contract() {
             );
             assert_eq!(class["anyOf"][1]["type"], "null");
             assert!(job["required"].as_array().unwrap().contains(&json!("error_class")));
+            // Fields added in v1.6 are optional, so a speech job reads as it did.
+            assert_eq!(job["properties"]["analysis"]["enum"], json!(["visual"]));
+            assert_eq!(job["properties"]["waiting"]["enum"], json!(["waiting_for_cache"]));
+            for optional in ["analysis", "waiting", "visual_job"] {
+                assert!(!job["required"].as_array().unwrap().contains(&json!(optional)));
+            }
+        }
+        if tool["name"] == "submit_job" {
+            let analysis = &tool["inputSchema"]["properties"]["analysis"];
+            assert_eq!(analysis["enum"], json!(["speech", "visual", "both"]));
+            assert_eq!(analysis["default"], "speech");
+            assert_eq!(tool["outputSchema"]["properties"]["visual_job"]["type"], "object");
         }
         if tool["name"] == "find_evidence" {
             let channel = &tool["inputSchema"]["properties"]["channel"];
@@ -171,7 +183,7 @@ fn stdio_contract() {
 
 #[test]
 fn unsupported_databases_are_untouched() {
-    for version in [0, 1, 3, 10, 11, 12, 13, 14, 15] {
+    for version in [0, 1, 3, 10, 11, 12, 13, 14, 15, 16] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE sources(id TEXT PRIMARY KEY, video TEXT, origin TEXT, added TEXT);

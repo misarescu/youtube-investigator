@@ -688,13 +688,17 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
             Ok(serde_json::to_value(rem).unwrap())
         }
         "submit_job" => {
-            reject_unknown_keys(args, &["video", "file", "origin", "language", "priority"])?;
-            let job = app.jobs.submit(
+            reject_unknown_keys(
+                args,
+                &["video", "file", "origin", "language", "priority", "analysis"],
+            )?;
+            let job = app.jobs.submit_analysis(
                 req_str(args, "video")?,
                 req_str(args, "file")?,
                 req_str(args, "origin")?,
                 opt_str(args, "language")?,
                 opt_i64(args, "priority", 0)?,
+                crate::jobs::Analysis::parse(opt_str(args, "analysis")?)?,
             )?;
             Ok(serde_json::to_value(job).unwrap())
         }

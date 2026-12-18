@@ -60,12 +60,29 @@ Settings are read from the process environment (see [.env.example](../.env.examp
 - Workspace: `YOUTUBE_PROVIDER=youtube` (`.env.example` sets `fixture` for offline trials), `EVIDENCE_DB=evidence.sqlite3`, `IMPORT_ROOT` unset (disabled in MCP; CLI defaults to CWD for `ingest` and `ingest-batch` only), `AGENT_NAME=local`, `MAX_ACTIVE_RUNS=16`
 - Transcripts: `MAX_TRANSCRIPT_BYTES=8388608` (8 MiB), `MAX_SEGMENTS=100000`
 - Media & worker: `WHISPER_MODEL=./models/tiny`, `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`, `MAX_QUEUED_JOBS=1000`, `MODEL_DIR=./models`, `WHISPER_DEVICE=cpu`, `WHISPER_VAD=true`, `CHUNK_SECONDS=600`, `CHUNK_OVERLAP_SECONDS=15`, `ALLOW_URL_AUDIO=0`, `KEEP_AUDIO=0`, `URL_MEDIA_PROXY` unset (the worker's [download proxy](ingestion.md#download-proxy))
+- Stored media: `MEDIA_ROOT` unset (visual analysis off), `MEDIA_CACHE_DIR` unset (`media-cache` beside the database), `MEDIA_CACHE_MAX_BYTES=21474836480` (20 GiB, range 1 GiB to 1 TiB), `MAX_VIDEO_BYTES=1073741824` (1 GiB, at most 8 GiB). See [stored media](#stored-media-and-the-working-cache)
 - Provider: `YOUTUBE_CACHE_SECONDS=300`, `YOUTUBE_REQUESTS_PER_MINUTE=30`, `YOUTUBE_DAILY_BUDGET=10000` units across all resources, `DISCOVERY_DAILY_BUDGET=100` search calls (OAuth responses bypass cache)
 - MCP, remote & audit: `MCP_PROFILE=complete`, `MCP_TEXT_CONTENT=compact`, `READER_POOL_SIZE=4` (`8` in remote mode), `READ_TIMEOUT=30` seconds per pooled read (`10` in remote mode), `REMOTE_PORT=8765`, `REMOTE_WAL=false`, `AUDIT_CALLS=false`, `ACTOR_REQUESTS_PER_MINUTE=0`
 
 On POSIX systems a database created by v1.2 or later is readable by its owner only (mode `0600`, including its journal and WAL files). An existing database keeps its mode, so tighten older files and the directory yourself (`chmod 600` and `chmod 700`). On Windows, access follows the directory's ACL.
 
-Back up existing databases with SQLite's backup API before upgrading. Drain queued jobs and stop all clients and workers before switching binaries or model settings. Opening a v1 schema-12, schema-13 or schema-14 database upgrades it to schema 15 in one transaction. New databases start at 15. v1.4.1 and earlier binaries refuse a schema-15 database, so a rollback needs the backup. Older layouts and unexpected triggers or views are refused. Keep the backup until you have verified citations and [maintenance](maintenance.md) on the upgraded copy. Keep the matching executable and database together for archival access. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
+Back up existing databases with SQLite's backup API before upgrading. Drain queued jobs and stop all clients and workers before switching binaries or model settings. Opening a v1 schema-12 to schema-15 database upgrades it to schema 16 in one transaction. New databases start at 16. v1.5 and earlier binaries refuse a schema-16 database and name both versions, so a rollback needs the backup. Older layouts and unexpected triggers or views are refused. Keep the backup until you have verified citations and [maintenance](maintenance.md) on the upgraded copy. Keep the matching executable and database together for archival access. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
+
+### Stored media and the working cache
+
+From v1.6 the worker can write files of its own. The database refers to each by a root name (`import` or `media`), a key, a SHA-256 and a size. It never holds a path or the bytes.
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| `MEDIA_ROOT` | unset | The one directory the worker writes stored media to. Created with mode `0700`, files `0600`. Without it a visual job is refused at submission |
+| `MEDIA_CACHE_DIR` | `media-cache` beside the database | Working files of running jobs |
+| `MEDIA_CACHE_MAX_BYTES` | `21474836480` | Cap on the working cache (1 GiB to 1 TiB), counting space promised to running jobs |
+| `MAX_VIDEO_BYTES` | `1073741824` | Largest video file a visual job reads (up to 8 GiB). Audio keeps `MAX_MEDIA_BYTES` |
+
+- **Keep `MEDIA_ROOT` and the database on durable storage, and back them up together.** A database without its media has citations that point at nothing. Some hosts drop folders named `dist`, `build`, `out` or `target`, and hidden cache folders such as `.cache`, when a machine is rebuilt or replaced. Never put `MEDIA_ROOT` or the database in one. The cache may live there: losing it costs a retry and no evidence.
+- **Keep the three places apart.** `MEDIA_ROOT` must not be inside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, nor contain either. The cache must be outside all of them. A process that finds an overlap stops at startup with a fixed message. `IMPORT_ROOT` is only ever read.
+- **Names come from content.** A stored file's key is derived from its SHA-256, never from a caller's text, and every path component is opened without following a link. Two sources that hold the same image share one file, which is deleted when the last of them is deleted or expires.
+- **The cache is reserved before use.** A job is promised its full working space before it starts, all or nothing. If the space is taken, the job stays queued, `job_status` and `list_jobs` show `waiting: "waiting_for_cache"`, and later jobs are not held up. Files that no queued or running job needs are evicted, least recently used first. A job that needs more than the whole cap fails at once. A crashed worker's reservation is released when its lease expires.
 
 ## Release checks
 

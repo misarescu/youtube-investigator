@@ -85,15 +85,25 @@ fn verify_backup(app: &Investigator) -> Result<Value> {
         for (label, query) in [
             (
                 "source",
-                "SELECT 1 FROM sources s WHERE NOT EXISTS (SELECT 1 FROM passages p WHERE p.source_id=s.id)",
+                "SELECT 1 FROM sources s WHERE NOT EXISTS (SELECT 1 FROM passages p WHERE p.source_id=s.id) \
+                 AND NOT EXISTS (SELECT 1 FROM frames f WHERE f.source_id=s.id)",
             ),
             (
                 "finding",
-                "SELECT 1 FROM findings f WHERE NOT EXISTS (SELECT 1 FROM finding_refs r WHERE r.finding=f.id)",
+                "SELECT 1 FROM findings f WHERE NOT EXISTS (SELECT 1 FROM finding_refs r WHERE r.finding=f.id) \
+                 AND NOT EXISTS (SELECT 1 FROM finding_frames r WHERE r.finding=f.id)",
             ),
             (
                 "citation",
                 "SELECT 1 FROM finding_refs r WHERE NOT EXISTS (SELECT 1 FROM passages p WHERE p.source_id=r.source_id AND p.ordinal=r.ordinal)",
+            ),
+            (
+                "frame citation",
+                "SELECT 1 FROM finding_frames r WHERE NOT EXISTS (SELECT 1 FROM frames f WHERE f.source_id=r.source_id AND f.ordinal=r.frame)",
+            ),
+            (
+                "frame",
+                "SELECT 1 FROM frames f WHERE NOT EXISTS (SELECT 1 FROM media_objects m WHERE m.id=f.media_id)",
             ),
             (
                 "job",
@@ -110,6 +120,9 @@ fn verify_backup(app: &Investigator) -> Result<Value> {
                 [],
             )
             .is_err()
+            || db
+                .execute("INSERT INTO note_fts(note_fts,rank) VALUES('integrity-check',1)", [])
+                .is_err()
         {
             return Err(Error::validation("FTS integrity check failed"));
         }

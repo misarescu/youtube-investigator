@@ -56,6 +56,7 @@ impl Store {
             path: db_path,
             pool,
         };
+        crate::media::prepare(&store.settings)?;
         let conn = store.connect()?;
         migrate(&conn)?;
         Ok(store)

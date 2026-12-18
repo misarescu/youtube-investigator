@@ -911,9 +911,237 @@ mod workspace_upgrade {
         db
     }
 
+    /// A v1.5 workspace: schema 14 plus the schema 15 delta, with job progress,
+    /// a resumable window, a quality flag and a second passage.
+    fn schema15() -> Connection {
+        let db = schema14();
+        db.execute_batch(include_str!("../src/db/schema15.sql"))
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA user_version=15;
+             INSERT INTO passages(source_id,ordinal,start,end,text,speaker,confidence)
+             VALUES('original',2,1,2.5,'imaginary budget','Ingested',0.75);
+             INSERT INTO passage_flags VALUES('original',2,'repetition');
+             UPDATE media_jobs SET audio_seconds=90,done_seconds=30,resumed_seconds=0,started=1001,
+                 updated=1002,device='cpu',no_expiry=1 WHERE id='work';
+             INSERT INTO job_chunks VALUES('key',0,'plan','en','[]',1002);
+             INSERT INTO findings VALUES('finding','local','now','claim',NULL,NULL,'{}');
+             INSERT INTO finding_refs VALUES('finding','original',2);",
+        )
+        .unwrap();
+        db
+    }
+
     fn version(db: &Connection) -> i64 {
         db.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
+    }
+
+    /// Every value of the listed columns, as text, in a stable order.
+    fn rows(db: &Connection, table: &str, columns: &str) -> Vec<String> {
+        let mut query = db
+            .prepare(&format!("SELECT quote({}) FROM {table} ORDER BY 1", columns.replace(',', ")||'|'||quote(")))
+            .unwrap();
+        query
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn schema15_upgrade_adds_media_tables_beside_unchanged_evidence_and_jobs() {
+        let db = schema15();
+        let kept = [
+            ("sources", "id,video,origin,added,channel,published_at,language,extraction_method,track_id,model,model_revision,refreshed_at,refresh_after,expires_at,acquisition,chapters,title,enriched,languages"),
+            ("passages", "id,source_id,ordinal,start,end,text,speaker,confidence,language"),
+            ("transcript_fts", "rowid,text"),
+            ("speaker_labels", "source_id,ordinal,speaker,actor,created"),
+            ("passage_flags", "source_id,ordinal,flag"),
+            ("media_jobs", "id,video,file,identity,origin,language,model_revision,state,error,created,lease,lease_until,deadline,source_id,input_kind,work_key,no_expiry,audio_seconds,done_seconds,resumed_seconds,started,updated,flagged,device"),
+            ("job_subscribers", "id,work_id,created,priority,cancelled,requested_language"),
+            ("job_chunks", "work_key,idx,plan,language,segments,created"),
+            ("findings", "id,actor,created,kind,subject,object,payload"),
+            ("finding_refs", "finding,source_id,ordinal"),
+            ("result_sets", "id,expires,citations,partial,actor"),
+        ];
+        let before: Vec<_> = kept.iter().map(|(table, columns)| rows(&db, table, columns)).collect();
+        assert_eq!(before[1].len(), 2);
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        assert_eq!(version(&db), 16);
+        let after: Vec<_> = kept.iter().map(|(table, columns)| rows(&db, table, columns)).collect();
+        assert_eq!(before, after);
+        // The index still finds each passage under its unchanged citation ordinal.
+        let found: Vec<i64> = db
+            .prepare(
+                "SELECT p.ordinal FROM passages p JOIN transcript_fts f ON p.id=f.rowid
+                 WHERE transcript_fts MATCH 'budget OR fictional' ORDER BY p.ordinal",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(found, [1, 2]);
+        // Existing rows are speech, and every new table starts empty.
+        let speech: bool = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sources WHERE modality<>'speech' OR sampling IS NOT NULL)=0
+                 AND (SELECT count(*) FROM media_jobs WHERE analysis<>'speech' OR waiting IS NOT NULL
+                     OR image_cap IS NOT NULL OR frames_sampled IS NOT NULL OR images_stored IS NOT NULL
+                     OR cap_reached IS NOT NULL OR download_day IS NOT NULL OR downloaded_bytes IS NOT NULL
+                     OR cpu_seconds IS NOT NULL OR wall_seconds IS NOT NULL OR stored_bytes IS NOT NULL)=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(speech);
+        for table in [
+            "media_objects", "media_deletions", "frames", "source_media", "passage_frames",
+            "frame_notes", "note_fts", "finding_frames", "cache_entries", "cache_reservations",
+            "download_ledger", "worker_locks",
+        ] {
+            let count: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn frames_links_and_notes_sit_beside_the_record_and_leave_with_their_source() {
+        let db = schema15();
+        migrate(&db).unwrap();
+        let hash = "ab".repeat(32);
+        db.execute_batch(&format!(
+            "INSERT INTO sources(id,video,modality) VALUES('visual','abcdefghijk','visual');
+             INSERT INTO sources(id,video,modality) VALUES('second','abcdefghijk','visual');
+             INSERT INTO passages(source_id,ordinal,start,end,text) VALUES('visual',1,4,6,'Santa Barbara 1972');
+             INSERT INTO media_objects(id,root,key,sha256,bytes,kind,created)
+                 VALUES(1,'media','frames/ab/{hash}.jpg','{hash}',10,'frame','now'),
+                       (2,'media','frames/cd/{other}.jpg','{other}',20,'frame','now'),
+                       (3,'import','recordings/demo.mp4','{hash}',30,'video','now');
+             INSERT INTO frames VALUES('visual',1,4.0,1,1280,720,'cut'),('visual',2,6.0,2,1280,720,'text'),
+                 ('second',1,4.0,1,1280,720,'cut');
+             INSERT INTO source_media VALUES('second',3,'input');
+             INSERT INTO passage_frames VALUES('visual',1,1,'[]');
+             INSERT INTO frame_notes(source_id,frame,actor,created,note)
+                 VALUES('visual',1,'local','now','single-coil pickups'),('second',1,'local','now','a title card');
+             INSERT INTO findings VALUES('seen','local','now','claim',NULL,NULL,'{{}}');
+             INSERT INTO finding_frames VALUES('seen','visual',2);",
+            other = "cd".repeat(32),
+        ))
+        .unwrap();
+        let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+        // A link needs its passage and its frame, a note needs its frame, and
+        // neither is ever written into the passage they describe.
+        assert!(db.execute("INSERT INTO passage_frames VALUES('visual',2,1,'[]')", []).is_err());
+        assert!(db.execute("INSERT INTO passage_frames VALUES('original',1,1,'[]')", []).is_err());
+        assert!(
+            db.execute(
+                "INSERT INTO frame_notes(source_id,frame,actor,created,note) VALUES('visual',9,'a','now','x')",
+                [],
+            )
+            .is_err()
+        );
+        assert!(db.execute("INSERT INTO frames VALUES('visual',3,1.0,99,1,1,'cut')", []).is_err());
+        assert_eq!(count("SELECT count(*) FROM note_fts WHERE note_fts MATCH 'pickups'"), 1);
+        assert_eq!(count("SELECT count(*) FROM transcript_fts WHERE transcript_fts MATCH 'pickups'"), 0);
+        let text: String = db
+            .query_row("SELECT text FROM passages WHERE source_id='visual'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(text, "Santa Barbara 1972");
+        db.execute("UPDATE frame_notes SET note='humbuckers' WHERE source_id='visual'", [])
+            .unwrap();
+        assert_eq!(count("SELECT count(*) FROM note_fts WHERE note_fts MATCH 'pickups'"), 0);
+        assert_eq!(count("SELECT count(*) FROM note_fts WHERE note_fts MATCH 'humbuckers'"), 1);
+
+        // Removing the source removes its passages, frames, links, notes and the
+        // finding that cites a frame. The passage index is told about the passage.
+        db.execute("DELETE FROM passages WHERE source_id='visual'", []).unwrap();
+        db.execute("DELETE FROM sources WHERE id='visual'", []).unwrap();
+        assert_eq!(count("SELECT count(*) FROM transcript_fts WHERE transcript_fts MATCH 'Barbara'"), 0);
+        assert_eq!(count("SELECT count(*) FROM frames WHERE source_id='visual'"), 0);
+        assert_eq!(count("SELECT count(*) FROM passage_frames"), 0);
+        assert_eq!(count("SELECT count(*) FROM frame_notes WHERE source_id='visual'"), 0);
+        assert_eq!(count("SELECT count(*) FROM note_fts WHERE note_fts MATCH 'humbuckers'"), 0);
+        assert_eq!(count("SELECT count(*) FROM findings WHERE id='seen'"), 0);
+        assert_eq!(count("SELECT count(*) FROM findings WHERE id='finding'"), 1);
+        // The image only this source used is queued for deletion. The shared one stays.
+        let queued: Vec<String> = db
+            .prepare("SELECT key FROM media_deletions ORDER BY key")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(queued, [format!("frames/cd/{}.jpg", "cd".repeat(32))]);
+        assert_eq!(count("SELECT count(*) FROM media_objects"), 2);
+
+        // The last reference takes the shared image with it. A file under the
+        // read-only import root is forgotten and never queued for deletion.
+        db.execute("DELETE FROM sources WHERE id='second'", []).unwrap();
+        assert_eq!(count("SELECT count(*) FROM media_objects"), 0);
+        assert_eq!(count("SELECT count(*) FROM media_deletions"), 2);
+        assert_eq!(count("SELECT count(*) FROM media_deletions WHERE root<>'media'"), 0);
+        assert_eq!(count("SELECT count(*) FROM frame_notes"), 0);
+        // The evidence that was there before the upgrade is untouched by all of it.
+        assert_eq!(count("SELECT count(*) FROM passages WHERE source_id='original'"), 2);
+    }
+
+    #[test]
+    fn failed_schema16_table_creation_rolls_back_the_whole_upgrade() {
+        for start in [12, 13, 14, 15] {
+            let db = match start {
+                12 => schema12(),
+                13 => schema13(),
+                14 => schema14(),
+                _ => schema15(),
+            };
+            db.execute("CREATE TABLE worker_locks(unrelated)", []).unwrap();
+            assert!(migrate(&db).is_err());
+            assert!(db.is_autocommit());
+            assert_eq!(version(&db), start);
+            // Neither this delta nor an earlier one stays behind.
+            assert!(db.prepare("SELECT modality FROM sources").is_err());
+            assert!(db.prepare("SELECT analysis FROM media_jobs").is_err());
+            assert!(db.prepare("SELECT 1 FROM frames").is_err());
+            assert_eq!(db.prepare("SELECT 1 FROM job_chunks").is_ok(), start == 15);
+            let triggers: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='release_frame_media'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(triggers, 0);
+            db.execute("DROP TABLE worker_locks", []).unwrap();
+            migrate(&db).unwrap();
+            assert_eq!(version(&db), 16);
+        }
+    }
+
+    #[test]
+    fn a_database_claiming_schema16_without_its_tables_is_refused() {
+        let db = schema15();
+        db.execute_batch("PRAGMA user_version=16;").unwrap();
+        assert!(migrate(&db).is_err());
+        assert!(db.is_autocommit());
+        assert!(db.prepare("SELECT 1 FROM frames").is_err());
+        assert!(db.prepare("SELECT modality FROM sources").is_err());
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_with_both_versions_named() {
+        // v1.5 binaries hold the same rule with 15 as their limit, so they
+        // refuse a schema 16 database in these words.
+        let db = schema15();
+        migrate(&db).unwrap();
+        db.execute_batch("PRAGMA user_version=17;").unwrap();
+        let error = migrate(&db).unwrap_err().to_string();
+        assert_eq!(error, "database schema 17 is newer than this binary supports (16)");
+        assert_eq!(version(&db), 17);
     }
 
     #[test]
@@ -923,7 +1151,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=15
+                "SELECT (SELECT user_version FROM pragma_user_version)=16
              AND NOT EXISTS (SELECT 1 FROM passage_flags)
              AND NOT EXISTS (SELECT 1 FROM job_chunks)
              AND EXISTS (SELECT 1 FROM speaker_labels WHERE source_id='original' AND speaker='Fictional')
@@ -982,7 +1210,7 @@ mod workspace_upgrade {
             assert_eq!(passages, 1);
             db.execute("DROP TABLE passage_flags", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 15);
+            assert_eq!(version(&db), 16);
         }
     }
 
@@ -1008,7 +1236,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=15
+                "SELECT (SELECT user_version FROM pragma_user_version)=16
              AND NOT EXISTS (SELECT 1 FROM speaker_labels)
              AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
                  spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7)
@@ -1061,7 +1289,7 @@ mod workspace_upgrade {
             assert_eq!(passages, 1);
             db.execute("DROP TABLE speaker_labels", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 15);
+            assert_eq!(version(&db), 16);
         }
     }
 
@@ -1081,7 +1309,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=15
+                "SELECT (SELECT user_version FROM pragma_user_version)=16
              AND NOT EXISTS (SELECT 1 FROM speaker_labels)
              AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
                  spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7 AND unit_budget IS NULL)
@@ -1123,14 +1351,20 @@ mod workspace_upgrade {
             "DROP TRIGGER index_passage;
              CREATE TRIGGER index_passage AFTER INSERT ON passages BEGIN DELETE FROM sources; END",
             "CREATE TRIGGER extra AFTER UPDATE ON discovery_quota BEGIN DELETE FROM result_sets; END",
+            // Schema 16 has triggers of its own. One that belongs there is foreign before it.
+            "DROP TRIGGER IF EXISTS release_frame_media;
+             CREATE TRIGGER release_frame_media AFTER DELETE ON result_sets BEGIN DELETE FROM sources; END",
+            "DROP TRIGGER IF EXISTS unindex_note;
+             CREATE TRIGGER remove_frame_findings_too BEFORE DELETE ON sources BEGIN SELECT 1; END",
         ] {
-            for version in [12, 13, 14, 15] {
+            for version in [12, 13, 14, 15, 16] {
                 let db = match version {
                     12 => schema12(),
                     13 => schema13(),
-                    _ => schema14(),
+                    14 => schema14(),
+                    _ => schema15(),
                 };
-                if version == 15 {
+                if version == 16 {
                     migrate(&db).unwrap();
                 }
                 db.execute_batch(ddl).unwrap();
@@ -2381,5 +2615,421 @@ mod url_media_proxy {
         assert!(rig.worker(Some(&open), true).status.success());
         assert_eq!(rig.job(&id)["error_class"], json!("proxy_unreachable"));
         assert_eq!(rig.runs(), 2);
+    }
+}
+
+#[cfg(unix)]
+mod media_storage {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use youtube_investigator::media::{
+        self, CACHE_LAYOUT, Cache, Kind, Local, MEDIA_ROOT_LAYOUT, MEDIA_ROOT_REQUIRED, MediaKey,
+        Reservation, Root, Storage,
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    struct Rig {
+        dir: TempDir,
+        settings: Settings,
+    }
+
+    /// An import root, a media root and a cache, each in its own folder.
+    fn rig() -> Rig {
+        let dir = TempDir::new().unwrap();
+        let mut settings = fixture_settings(dir.path().join("db").join("evidence.db"));
+        for name in ["db", "imports"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        settings.import_root = Some(dir.path().join("imports"));
+        settings.media_root = Some(dir.path().join("media"));
+        Rig { dir, settings }
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn stored_files_are_private_and_named_by_their_content_alone() {
+        let rig = rig();
+        let store = Store::open(None, rig.settings.clone()).unwrap();
+        let root = rig.dir.path().join("media");
+        assert_eq!(mode(&root), 0o700);
+        let storage = Local::new(&store.settings);
+        let image = b"synthetic image bytes";
+        let hash = sha256(image);
+        let key = MediaKey::content(Kind::Frame, &hash).unwrap();
+        assert_eq!(key.as_str(), format!("frames/{}/{hash}.jpg", &hash[..2]));
+        assert_eq!(storage.check(&key).unwrap(), None);
+        storage.write(&key, &mut &image[..], image.len() as u64).unwrap();
+        let path = root.join(key.as_str());
+        assert_eq!(fs::read(&path).unwrap(), image);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&root.join("frames")), 0o700);
+        assert_eq!(storage.check(&key).unwrap(), Some(image.len() as u64));
+        assert_eq!(storage.local_path(&key).unwrap(), fs::canonicalize(&path).unwrap());
+        let mut read = Vec::new();
+        storage
+            .read(Root::Media, key.as_str(), 1024)
+            .unwrap()
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, image);
+        // Nothing but the object is left in its folder, and a second write is harmless.
+        storage.write(&key, &mut &image[..], image.len() as u64).unwrap();
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        // A stream of the wrong length stores nothing.
+        let other = MediaKey::content(Kind::Frame, &sha256(b"other")).unwrap();
+        assert!(storage.write(&other, &mut &b"other"[..], 99).is_err());
+        assert!(storage.write(&other, &mut &b"other and more"[..], 5).is_err());
+        assert_eq!(storage.check(&other).unwrap(), None);
+        storage.delete(&key).unwrap();
+        storage.delete(&key).unwrap();
+        assert!(!path.exists());
+
+        // A key is a content hash in a fixed shape. Caller text can never be one.
+        for bad in ["", "abc", &hash.to_uppercase(), &format!("{hash}/../x"), "../../etc/passwd"] {
+            assert!(MediaKey::content(Kind::Frame, bad).is_err(), "{bad}");
+        }
+        for bad in [
+            "frames/../../outside.jpg",
+            "/etc/passwd",
+            &format!("frames/{}/{hash}.jpg/..", &hash[..2]),
+            &format!("frames/zz/{hash}.jpg"),
+            &format!("other/{}/{hash}.jpg", &hash[..2]),
+            &format!("frames/{}/{hash}.png", &hash[..2]),
+            "demo.mp4",
+        ] {
+            assert!(MediaKey::stored(bad).is_err(), "{bad}");
+            assert!(storage.read(Root::Media, bad, 1024).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_storage_call_follows_a_link_out_of_the_media_root() {
+        let rig = rig();
+        let store = Store::open(None, rig.settings.clone()).unwrap();
+        let storage = Local::new(&store.settings);
+        let outside = rig.dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let image = b"synthetic image bytes";
+        let hash = sha256(image);
+        let key = MediaKey::content(Kind::Frame, &hash).unwrap();
+        fs::create_dir(outside.join(&hash[..2])).unwrap();
+        let planted = outside.join(&hash[..2]).join(format!("{hash}.jpg"));
+        fs::write(&planted, image).unwrap();
+
+        // The first folder of every key is a link to somewhere else.
+        let root = rig.dir.path().join("media");
+        std::os::unix::fs::symlink(&outside, root.join("frames")).unwrap();
+        assert!(storage.check(&key).is_err());
+        assert!(storage.read(Root::Media, key.as_str(), 1024).is_err());
+        assert!(storage.delete(&key).is_err());
+        assert!(planted.exists());
+        let other = MediaKey::content(Kind::Frame, &sha256(b"other")).unwrap();
+        assert!(storage.write(&other, &mut &b"other"[..], 5).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+
+        // The object itself is a link to a file outside.
+        fs::remove_file(root.join("frames")).unwrap();
+        fs::create_dir_all(root.join("frames").join(&hash[..2])).unwrap();
+        let link = root.join(key.as_str());
+        std::os::unix::fs::symlink(&planted, &link).unwrap();
+        assert!(storage.check(&key).is_err());
+        assert!(storage.read(Root::Media, key.as_str(), 1024).is_err());
+        // Writing replaces the link with the object. The file outside is not written through.
+        fs::write(&planted, b"untouched").unwrap();
+        storage.write(&key, &mut &image[..], image.len() as u64).unwrap();
+        assert_eq!(fs::read(&planted).unwrap(), b"untouched");
+        assert!(!fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&link).unwrap(), image);
+    }
+
+    #[test]
+    fn the_roots_and_the_cache_must_not_overlap() {
+        let rig = rig();
+        let base = rig.dir.path();
+        let layout = |media: &str, cache: Option<&str>| {
+            let mut settings = rig.settings.clone();
+            settings.audio_archive_root = Some(base.join("archive"));
+            settings.media_root = Some(base.join(media));
+            settings.media_cache_dir = cache.map(|dir| base.join(dir));
+            Store::open(None, settings).map(drop).map_err(|error| error.to_string())
+        };
+        for media in ["imports", "imports/media", "archive/kept", "imports/../imports/x", "."] {
+            assert_eq!(layout(media, Some("cache")).unwrap_err(), MEDIA_ROOT_LAYOUT, "{media}");
+        }
+        assert!(!base.join("imports/media").exists());
+        for cache in ["media", "media/cache", "imports/cache", "archive", "."] {
+            assert_eq!(layout("media", Some(cache)).unwrap_err(), CACHE_LAYOUT, "{cache}");
+        }
+        // A link does not hide an overlap.
+        std::os::unix::fs::symlink(base.join("imports"), base.join("alias")).unwrap();
+        assert_eq!(layout("alias/media", Some("cache")).unwrap_err(), MEDIA_ROOT_LAYOUT);
+        // The default cache sits beside the database, apart from both roots.
+        layout("media", None).unwrap();
+        layout("media", Some("cache")).unwrap();
+        assert_eq!(rig.settings.cache_dir(), base.join("db").join("media-cache"));
+        // Without MEDIA_ROOT nothing is checked or created, as before v1.6.
+        let mut plain = rig.settings.clone();
+        plain.media_root = None;
+        plain.media_cache_dir = Some(base.join("imports"));
+        Store::open(None, plain).unwrap();
+    }
+
+    #[test]
+    fn a_visual_job_needs_the_operators_media_root_and_a_video_file() {
+        let rig = rig();
+        fs::write(rig.dir.path().join("imports/demo.mp4"), b"fictional").unwrap();
+        fs::write(rig.dir.path().join("imports/demo.wav"), b"fictional").unwrap();
+        let mut without = rig.settings.clone();
+        without.media_root = None;
+        let app = Investigator::new(without).unwrap();
+        let submit = |app: &Investigator, arguments: Value| {
+            call_tool(app, None, "submit_job", arguments.as_object().unwrap())
+        };
+        let request = |analysis: &str| {
+            json!({"video":"abcdefghijk","file":"demo.mp4","origin":"Synthetic","analysis":analysis})
+        };
+        for analysis in ["visual", "both"] {
+            let refused = submit(&app, request(analysis));
+            assert_eq!(refused["isError"], json!(true));
+            assert_eq!(refused["content"][0]["text"], json!(MEDIA_ROOT_REQUIRED));
+        }
+        // No caller argument stands in for the operator's setting.
+        for extra in ["media_root", "MEDIA_ROOT", "root", "path", "key"] {
+            let mut arguments = request("visual");
+            arguments[extra] = json!(rig.dir.path().join("imports").to_str().unwrap());
+            assert_eq!(submit(&app, arguments)["isError"], json!(true), "{extra}");
+        }
+        assert_eq!(submit(&app, request("picture"))["isError"], json!(true));
+        let jobs: i64 = app
+            .store
+            .connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM media_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs, 0);
+        assert!(!rig.dir.path().join("media").exists());
+
+        let app = Investigator::new(rig.settings.clone()).unwrap();
+        let audio_only = submit(
+            &app,
+            json!({"video":"abcdefghijk","file":"demo.wav","origin":"Synthetic","analysis":"visual"}),
+        );
+        assert_eq!(audio_only["isError"], json!(true));
+        let queued = submit(&app, request("visual"));
+        assert_eq!(queued["isError"], json!(false), "{queued}");
+        assert_eq!(queued["structuredContent"]["analysis"], json!("visual"));
+        assert_eq!(queued["structuredContent"]["state"], json!("queued"));
+        // A retry asks for the media root again.
+        let id = queued["structuredContent"]["job_id"].as_str().unwrap();
+        app.store
+            .connect()
+            .unwrap()
+            .execute("UPDATE media_jobs SET state='failed',error='Worker interrupted'", [])
+            .unwrap();
+        let mut without = rig.settings.clone();
+        without.media_root = None;
+        let app = Investigator::new(without).unwrap();
+        let retried = call_tool(&app, None, "retry_job", json!({"job_id": id}).as_object().unwrap());
+        assert_eq!(retried["content"][0]["text"], json!(MEDIA_ROOT_REQUIRED));
+    }
+
+    #[test]
+    fn two_processes_cannot_both_reserve_the_last_cache_space() {
+        let rig = rig();
+        let mut settings = rig.settings.clone();
+        settings.media_cache_max_bytes = 10 * GIB;
+        let store = Store::open(None, settings.clone()).unwrap();
+        let cache = Cache::new(&store.settings);
+        let setup = store.connect().unwrap();
+        for (id, state) in [("a", "running"), ("b", "running"), ("c", "queued")] {
+            setup
+                .execute(
+                    "INSERT INTO media_jobs(id,video,state,created,work_key,lease_until,deadline,analysis)
+                     VALUES(?1,'abcdefghijk',?2,1,'key-'||?1,9e12,9e12,'visual')",
+                    [id, state],
+                )
+                .unwrap();
+        }
+        // Each worker process has its own connection and reserves under an
+        // immediate transaction, as `claim` does.
+        let reserve = |key: &'static str, bytes: u64| {
+            let settings = settings.clone();
+            std::thread::spawn(move || {
+                let store = Store::attach(settings.evidence_db.clone(), settings);
+                let db = store.connect().unwrap();
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let outcome = Cache::new(&store.settings).reserve(&db, key, bytes, 1.0).unwrap();
+                db.execute_batch("COMMIT").unwrap();
+                outcome
+            })
+        };
+        let (first, second) = (reserve("key-a", 6 * GIB), reserve("key-b", 6 * GIB));
+        let mut outcomes = [first.join().unwrap(), second.join().unwrap()];
+        outcomes.sort_by_key(|outcome| *outcome == Reservation::Waiting);
+        assert_eq!(outcomes, [Reservation::Reserved, Reservation::Waiting]);
+        assert_eq!(Cache::used(&setup).unwrap(), 6 * GIB);
+        // More than the whole cache can never fit, and nothing is taken for it.
+        assert_eq!(cache.reserve(&setup, "key-c", 10 * GIB + 1, 1.0).unwrap(), Reservation::TooLarge);
+        assert_eq!(cache.reserve(&setup, "key-c", 4 * GIB + 1, 1.0).unwrap(), Reservation::Waiting);
+        assert_eq!(cache.reserve(&setup, "key-c", 4 * GIB, 1.0).unwrap(), Reservation::Reserved);
+        assert_eq!(Cache::used(&setup).unwrap(), 10 * GIB);
+        // A reservation only ever shrinks.
+        Cache::shrink(&setup, "key-c", 5 * GIB).unwrap();
+        assert_eq!(Cache::used(&setup).unwrap(), 10 * GIB);
+        Cache::shrink(&setup, "key-c", GIB).unwrap();
+        assert_eq!(Cache::used(&setup).unwrap(), 7 * GIB);
+
+        // A crashed worker stops renewing its lease. The next job operation
+        // fails the job and gives its space back.
+        setup
+            .execute("UPDATE media_jobs SET lease_until=1 WHERE state='running'", [])
+            .unwrap();
+        let app = Investigator::from_store(store.clone()).unwrap();
+        app.jobs.list_jobs(None, 10, 0).unwrap();
+        let (running, reservations): (i64, i64) = setup
+            .query_row(
+                "SELECT (SELECT count(*) FROM media_jobs WHERE state='running'),
+                        (SELECT count(*) FROM cache_reservations)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((running, reservations), (0, 0));
+        assert_eq!(Cache::used(&setup).unwrap(), 0);
+    }
+
+    #[test]
+    fn eviction_takes_the_least_recently_used_file_and_never_one_a_job_needs() {
+        let rig = rig();
+        let mut settings = rig.settings.clone();
+        settings.media_cache_max_bytes = 10 * GIB;
+        settings.media_cache_dir = Some(rig.dir.path().join("cache"));
+        let store = Store::open(None, settings).unwrap();
+        let cache = Cache::new(&store.settings);
+        let db = store.connect().unwrap();
+        for (id, state) in [("q", "queued"), ("r", "running"), ("f", "failed"), ("n", "queued")] {
+            db.execute(
+                "INSERT INTO media_jobs(id,video,state,created,work_key,lease_until,deadline,analysis)
+                 VALUES(?1,'abcdefghijk',?2,1,'key-'||?1,9e12,9e12,'visual')",
+                [id, state],
+            )
+            .unwrap();
+        }
+        let dir = cache.dir();
+        fs::create_dir_all(dir.join("stage")).unwrap();
+        let entries = [
+            ("stage/queued", Some("key-q"), 1.0),
+            ("stage/running", Some("key-r"), 2.0),
+            ("stage/failed", Some("key-f"), 5.0),
+            ("view-old.jpg", None, 3.0),
+            ("view-new.jpg", None, 4.0),
+        ];
+        for (name, key, used) in entries {
+            cache.record(&db, name, "test", 2 * GIB, key, used).unwrap();
+            if name.starts_with("stage/") {
+                fs::create_dir(dir.join(name)).unwrap();
+                fs::write(dir.join(name).join("frame.jpg"), b"x").unwrap();
+            } else {
+                fs::write(dir.join(name), b"x").unwrap();
+            }
+        }
+        assert_eq!(Cache::used(&db).unwrap(), 10 * GIB);
+        let names = |db: &Connection| -> Vec<String> {
+            db.prepare("SELECT name FROM cache_entries ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        // Room for 2 GiB: only the oldest file that no job needs goes, although
+        // the queued and the running job's files are older.
+        assert_eq!(cache.reserve(&db, "key-n", 2 * GIB, 9.0).unwrap(), Reservation::Reserved);
+        assert_eq!(names(&db), ["stage/failed", "stage/queued", "stage/running", "view-new.jpg"]);
+        assert!(!dir.join("view-old.jpg").exists() && dir.join("view-new.jpg").exists());
+        // Using a file makes it the last to go.
+        assert!(Cache::touch(&db, "view-new.jpg", 6.0).unwrap());
+        db.execute("DELETE FROM cache_reservations", []).unwrap();
+        assert_eq!(cache.reserve(&db, "key-n", 4 * GIB, 9.0).unwrap(), Reservation::Reserved);
+        assert_eq!(names(&db), ["stage/queued", "stage/running", "view-new.jpg"]);
+        assert!(!dir.join("stage/failed").exists());
+        // What is left belongs to live jobs or would not make enough room, so
+        // nothing more is removed and the request waits.
+        db.execute("DELETE FROM cache_reservations", []).unwrap();
+        assert_eq!(cache.reserve(&db, "key-n", 7 * GIB, 9.0).unwrap(), Reservation::Waiting);
+        assert_eq!(names(&db), ["stage/queued", "stage/running", "view-new.jpg"]);
+        assert!(dir.join("stage/queued/frame.jpg").exists() && dir.join("stage/running").exists());
+        // An entry name is generated by the worker and never leaves the cache folder.
+        for bad in ["../outside", "/etc/passwd", "a/b/c", "a/../b", "A", ""] {
+            assert!(cache.record(&db, bad, "test", 1, None, 1.0).is_err(), "{bad}");
+        }
+        // The sweep removes what no job needs once it is old enough.
+        assert_eq!(cache.sweep(&db, 5.0).unwrap(), 0);
+        assert_eq!(cache.sweep(&db, 6.0).unwrap(), 1);
+        assert_eq!(names(&db), ["stage/queued", "stage/running"]);
+    }
+
+    #[test]
+    fn a_stored_file_is_deleted_only_after_its_last_reference_is_gone() {
+        let rig = rig();
+        let store = Store::open(None, rig.settings.clone()).unwrap();
+        let storage = Local::new(&store.settings);
+        let db = store.connect().unwrap();
+        let (one, two) = ("1".repeat(64), "2".repeat(64));
+        let mut keys = Vec::new();
+        for (index, body) in [&b"first"[..], &b"second"[..]].into_iter().enumerate() {
+            let key = MediaKey::content(Kind::Frame, &sha256(body)).unwrap();
+            storage.write(&key, &mut &body[..], body.len() as u64).unwrap();
+            let id = media::register(&db, &key, Kind::Frame, body.len() as u64, "now").unwrap();
+            assert_eq!(media::register(&db, &key, Kind::Frame, body.len() as u64, "now").unwrap(), id);
+            // Both sources show the first image. Only the first source shows the second.
+            for source in [&one, &two] {
+                db.execute(
+                    "INSERT OR IGNORE INTO sources(id,video,modality) VALUES(?,'abcdefghijk','visual')",
+                    [source],
+                )
+                .unwrap();
+                if index == 0 || *source == one {
+                    db.execute(
+                        "INSERT INTO frames VALUES(?,?,0,?,16,16,'cut')",
+                        rusqlite::params![source, index as i64 + 1, id],
+                    )
+                    .unwrap();
+                }
+            }
+            keys.push(key);
+        }
+        assert_eq!(media::stored_bytes(&db).unwrap(), 11);
+        let app = Investigator::from_store(store.clone()).unwrap();
+        drop(db);
+        app.sources.delete(&one, true).unwrap();
+        // The image only that source used is gone. The shared one is still there.
+        assert_eq!(storage.check(&keys[1]).unwrap(), None);
+        assert_eq!(storage.check(&keys[0]).unwrap(), Some(5));
+        let db = store.connect().unwrap();
+        assert_eq!(media::stored_bytes(&db).unwrap(), 5);
+        let queued: i64 = db
+            .query_row("SELECT count(*) FROM media_deletions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(queued, 0);
+        // A reference that arrives before the purge keeps the file.
+        db.execute("DELETE FROM frames", []).unwrap();
+        assert_eq!(media::stored_bytes(&db).unwrap(), 0);
+        let id = media::register(&db, &keys[0], Kind::Frame, 5, "now").unwrap();
+        db.execute("INSERT INTO frames VALUES(?,7,0,?,16,16,'cut')", rusqlite::params![two, id])
+            .unwrap();
+        drop(db);
+        assert_eq!(media::purge(&store).unwrap(), 0);
+        assert_eq!(storage.check(&keys[0]).unwrap(), Some(5));
     }
 }

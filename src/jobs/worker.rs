@@ -18,7 +18,10 @@ use super::chunks::{
     OVERLAP, Piece, REPETITION, SAMPLE_RATE, confidence, covered_seconds, overlap_flags,
     plan_windows, repetition_flags, stitch,
 };
-use super::{INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, now_unix, url_audio};
+use super::{
+    INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, RESUME_SECONDS, VISUAL_UNAVAILABLE,
+    now_unix, url_audio,
+};
 use crate::config::{Settings, WhisperDevice};
 use crate::db::Store;
 use crate::error::{Error, Result};
@@ -28,6 +31,7 @@ use crate::evidence::{
 };
 use crate::imports::{file_identity, open_import};
 use crate::ingestion::{authorize_archive, decode_ffmpeg_fd, executable, verify_archive_pcm};
+use crate::media::{CACHE_TOO_SMALL, Cache, Reservation, WAITING_FOR_CACHE};
 
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
 const INTERRUPTED: &str = "Worker interrupted or resource limit reached";
@@ -216,18 +220,53 @@ impl Jobs {
             if running >= s.worker_concurrency as i64 {
                 return Ok(None);
             }
-            let lease = Uuid::new_v4().simple().to_string();
             let now = now_unix();
-            let updated = db.execute(
-                "UPDATE media_jobs SET state='running',lease=?,lease_until=?,deadline=?,
-                    audio_seconds=NULL,done_seconds=NULL,resumed_seconds=NULL,started=NULL,
-                    updated=NULL,flagged=NULL,device=NULL
-                 WHERE id=(SELECT w.id FROM media_jobs w WHERE w.state='queued'
-                    ORDER BY w.created - 60 * (SELECT max(priority) FROM job_subscribers
-                    WHERE work_id=w.id AND cancelled=0),w.created,w.id LIMIT 1)",
-                params![lease, now + LEASE_SECONDS, now + s.job_timeout as f64],
-            )?;
-            Ok((updated == 1).then_some(lease))
+            // In claim order. A visual job that cannot have its working space
+            // yet is passed over, so it never holds up the jobs behind it.
+            let queued: Vec<(String, bool, Option<String>, Option<i64>)> = {
+                let mut query = db.prepare(
+                    "SELECT w.id,w.analysis='visual',w.work_key,w.image_cap FROM media_jobs w
+                     WHERE w.state='queued'
+                     ORDER BY w.created - 60 * (SELECT max(priority) FROM job_subscribers
+                        WHERE work_id=w.id AND cancelled=0),w.created,w.id LIMIT 64",
+                )?;
+                query
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let cache = Cache::new(s);
+            for (id, visual, key, image_cap) in queued {
+                if visual {
+                    let Some(key) = key else { continue };
+                    match cache.reserve(db, &key, self.cache_need(image_cap), now)? {
+                        Reservation::Reserved => {}
+                        Reservation::Waiting => {
+                            db.execute(
+                                "UPDATE media_jobs SET waiting=?1 WHERE id=?2 AND waiting IS NOT ?1",
+                                params![WAITING_FOR_CACHE, id],
+                            )?;
+                            continue;
+                        }
+                        Reservation::TooLarge => {
+                            db.execute(
+                                "UPDATE media_jobs SET state='failed',error=?,waiting=NULL WHERE id=?",
+                                params![CACHE_TOO_SMALL, id],
+                            )?;
+                            continue;
+                        }
+                    }
+                }
+                let lease = Uuid::new_v4().simple().to_string();
+                let updated = db.execute(
+                    "UPDATE media_jobs SET state='running',lease=?,lease_until=?,deadline=?,
+                        audio_seconds=NULL,done_seconds=NULL,resumed_seconds=NULL,started=NULL,
+                        updated=NULL,flagged=NULL,device=NULL,waiting=NULL
+                     WHERE id=? AND state='queued'",
+                    params![lease, now + LEASE_SECONDS, now + s.job_timeout as f64, id],
+                )?;
+                return Ok((updated == 1).then_some(lease));
+            }
+            Ok(None)
         })
     }
 
@@ -246,6 +285,20 @@ impl Jobs {
         })
         .ok()
         .flatten()
+    }
+
+    /// Remove cache files no job will resume from, and stored files whose last
+    /// reference is gone.
+    fn sweep_media(&self) -> Result<()> {
+        let s = &self.store.settings;
+        if s.media_root.is_none() {
+            return Ok(());
+        }
+        self.with_tx(|db| {
+            Cache::new(s).sweep(db, now_unix() - RESUME_SECONDS)?;
+            crate::media::purge_deleted(db, &crate::media::Local::new(s), 10_000)?;
+            Ok(())
+        })
     }
 
     fn heartbeat(&self, lease: &str) -> Result<bool> {
@@ -322,6 +375,17 @@ impl Jobs {
 
     fn execute_job(&self, lease: &str, transcriber: &impl Transcriber) -> Result<()> {
         let s = &self.store.settings;
+        let visual: bool = self.with_tx(|db| {
+            Ok(db.query_row(
+                "SELECT analysis='visual' FROM media_jobs WHERE lease=? AND state='running'",
+                [lease],
+                |row| row.get(0),
+            )?)
+        })?;
+        if visual {
+            // The speech model plays no part in a visual run.
+            return Err(Error::archive(VISUAL_UNAVAILABLE));
+        }
         let model = Path::new(&s.whisper_model);
         let revision = model_revision(model)?;
         let (job, key) = self.with_tx(|db| {
@@ -661,6 +725,10 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "CHUNK_OVERLAP_SECONDS",
         "ALLOW_URL_AUDIO",
         "KEEP_AUDIO",
+        "MEDIA_ROOT",
+        "MEDIA_CACHE_DIR",
+        "MEDIA_CACHE_MAX_BYTES",
+        "MAX_VIDEO_BYTES",
         // Read by the attempt and passed to the downloader's command line alone.
         "URL_MEDIA_PROXY",
         // Read only when WHISPER_DEVICE=cuda, and passed to the binding alone.
@@ -716,10 +784,12 @@ pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
     // attempt and every few minutes. A failed sweep never stops the worker.
     let mut swept = Instant::now();
     let _ = url_audio::sweep(&jobs, None);
+    let _ = jobs.sweep_media();
     loop {
         if swept.elapsed() >= SWEEP_EVERY {
             swept = Instant::now();
             let _ = url_audio::sweep(&jobs, None);
+            let _ = jobs.sweep_media();
         }
         while active.len() < jobs.store.settings.worker_concurrency && !(once && started > 0) {
             let Some(lease) = jobs.claim()? else {

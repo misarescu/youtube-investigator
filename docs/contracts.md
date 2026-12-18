@@ -12,7 +12,14 @@ The server embeds [src/mcp_schemas.json](../src/mcp_schemas.json). Edit that fil
 
 The `find_evidence.channel` filter now accepts at most 256 characters, matching the stored channel limit. Refresh cached tool lists. The removed names now return a `Renamed in contract 4: use ...` error hint. `find_evidence`, `get_context`, and `get_transcript` default to `format="compact"` (pass `format="full"` for complete provenance records). Read `structuredContent` directly. Lists appear under `result` or `items`, including empty lists. Successful calls have one matching JSON text block in `compact` (default) or `pretty` mode, and none in `omit` mode. Check `isError` first.
 
-The contract number is independent of the crate version and SQLite schema. Back up the database before changing binaries. A new workspace starts at schema 15. The CLI and servers upgrade v1 schema 12, 13 or 14 in one transaction and refuse earlier layouts.
+The contract number is independent of the crate version and SQLite schema. Back up the database before changing binaries. A new workspace starts at schema 16. The CLI and servers upgrade v1 schema 12 to 15 in one transaction and refuse earlier layouts.
+
+## Added in v1.6
+
+These additions keep contract 4. Every tool that existed in v1.5 gives the same output for the same input.
+
+- **Analysis.** `submit_job` accepts `analysis`: `speech` (the default), `visual` or `both`. A visual job needs the operator's `MEDIA_ROOT` and a video file (`mp4`, `mov`, `webm` or `mkv`) and is refused otherwise with a fixed message. `language` applies to speech only. With `both` the call queues two jobs with separate work keys and returns the speech job with the visual one in `visual_job`. Each is cancelled and retried on its own.
+- **Optional job fields.** A job gains `analysis` (`visual`) only when it samples the picture, and `waiting` (`waiting_for_cache`) only while it is queued for a known reason. Both are left out otherwise, so speech jobs read as before. A visual job reports the extraction method `video-frames`. See [stored media](deployment.md#stored-media-and-the-working-cache).
 
 ## Added in v1.5.1
 
