@@ -65,6 +65,7 @@ give each creator a distinct name. Local names are self-assigned.
 | --- | ---: | ---: |
 | `MAX_TASKS_PER_ACTOR` | 1,000 | 1–10,000 |
 | `MAX_FINDINGS_PER_ACTOR` | 10,000 | 1–1,000,000 |
+| `MAX_NOTES_PER_ACTOR` | 10,000 | 1–1,000,000 |
 | `MAX_REVIEWS_PER_ACTOR` | 10,000 | 1–1,000,000 |
 | `MAX_RUNS_PER_ACTOR` | 1,000 | 1–1,000,000 |
 | `MAX_RESULT_SETS_PER_ACTOR` | 1,000 | 1–10,000 |
