@@ -72,7 +72,7 @@ installed version are available.
 | Role | Additional tools |
 | --- | --- |
 | reader | None |
-| investigator | investigate, list_caption_tracks, analyze, submit_finding, label_speaker, note_frame |
+| investigator | investigate, list_caption_tracks, analyze, find_mismatches, submit_finding, label_speaker, note_frame |
 | worker | coordinate |
 | reviewer | review_finding, audit_citations, export_evidence |
 | administrator | coordinate, events, audit_citations, export_evidence, diagnostics |

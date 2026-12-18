@@ -88,6 +88,49 @@ fn fact_re() -> &'static Regex {
     })
 }
 
+/// Which rule of the fact pattern matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FactGroup {
+    Legislation,
+    /// A number with a scale word, a unit or both.
+    Amount,
+    /// A year from 1900 to 2099, or a valid ISO date in those years.
+    Date,
+    /// A number with neither.
+    Number,
+}
+
+/// One fact as the pattern found it. Offsets are bytes of the passage text.
+pub(crate) struct FactSpan<'t> {
+    pub group: FactGroup,
+    pub text: &'t str,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Every fact the lexical rules find in a passage, in order. This is the one
+/// place those rules run: `analyze` and `find_mismatches` both read from it.
+/// A date that is not on the calendar is not a fact.
+pub(crate) fn fact_spans(text: &str) -> impl Iterator<Item = FactSpan<'_>> {
+    fact_re().captures_iter(text).filter_map(|caps| {
+        let full = caps.get(0)?;
+        let group = if caps.name("legislation").is_some() {
+            FactGroup::Legislation
+        } else if caps.name("amount").is_some() {
+            FactGroup::Amount
+        } else if caps.name("date").is_some() {
+            FactGroup::Date
+        } else {
+            FactGroup::Number
+        };
+        let value = full.as_str();
+        if group == FactGroup::Date && value.len() > 4 && Date::strptime("%F", value).is_err() {
+            return None;
+        }
+        Some(FactSpan { group, text: value, start: full.start(), end: full.end() })
+    })
+}
+
 fn place_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -207,7 +250,7 @@ fn stop_words() -> &'static HashSet<&'static str> {
     })
 }
 
-fn byte_to_char_offset(text: &str, byte_idx: usize) -> usize {
+pub(crate) fn byte_to_char_offset(text: &str, byte_idx: usize) -> usize {
     text[..byte_idx].chars().count()
 }
 
@@ -270,7 +313,7 @@ fn entity_is_case_sensitive(term: &str, explicit: Option<bool>) -> bool {
         && term.chars().all(char::is_uppercase)
 }
 
-struct EntityPattern {
+pub(crate) struct EntityPattern {
     needle: String,
     sensitive: bool,
     indices: Vec<usize>,
@@ -293,7 +336,7 @@ impl EntityPattern {
     }
 }
 
-fn build_dictionary(entities: &[Entity]) -> Vec<EntityPattern> {
+pub(crate) fn build_dictionary(entities: &[Entity]) -> Vec<EntityPattern> {
     let mut patterns: Vec<EntityPattern> = Vec::new();
     let mut index_map: HashMap<(String, bool), usize> = HashMap::new();
     for (idx, entity) in entities.iter().enumerate() {
@@ -340,21 +383,54 @@ struct PassageAnalysis {
     amounts: BTreeSet<String>,
 }
 
-struct RawMention {
-    start: usize,
-    end: usize,
-    text: String,
-    indices: Vec<usize>,
+/// One place a passage names supplied entities. Offsets are characters.
+pub(crate) struct RawMention {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    /// Indices into the supplied entities, sorted.
+    pub indices: Vec<usize>,
 }
 
-fn extract_passage(
-    row: &Evidence,
-    entities: &[Entity],
-    dictionary: &[EntityPattern],
-    non_place_names: &HashSet<String>,
-    speakers: &HashMap<(String, Option<String>), String>,
-) -> Result<PassageAnalysis> {
-    let text = &row.text;
+/// The supplied entities a caller may pass, checked as `analyze` checks them.
+pub(crate) fn checked_entities(inputs: Vec<EntityInput>) -> Result<Vec<Entity>> {
+    if inputs.len() > 32 {
+        return Err(Error::validation("At most 32 entities allowed"));
+    }
+    let mut entities = Vec::with_capacity(inputs.len());
+    for item in inputs {
+        let e = match item {
+            EntityInput::Label(name) => Entity {
+                name,
+                kind: "other".into(),
+                aliases: Vec::new(),
+                case_sensitive: None,
+            },
+            EntityInput::Full(e) => e,
+        };
+        validate_label(&e.name, 128)?;
+        if !matches!(
+            e.kind.as_str(),
+            "person" | "organization" | "place" | "legislation" | "other"
+        ) {
+            return Err(Error::validation(
+                "Invalid entity kind: expected one of person, organization, place, legislation, other",
+            ));
+        }
+        if e.aliases.len() > 10 {
+            return Err(Error::validation("At most 10 aliases per entity"));
+        }
+        for a in &e.aliases {
+            validate_label(a, 128)?;
+        }
+        entities.push(e);
+    }
+    Ok(entities)
+}
+
+/// Where a passage names the supplied entities: literal names and aliases at
+/// word boundaries, the longest match first.
+pub(crate) fn mentions(text: &str, dictionary: &[EntityPattern]) -> Result<Vec<RawMention>> {
     let mut raw_mentions: Vec<RawMention> = Vec::new();
 
     let text_lower = text.to_lowercase();
@@ -422,6 +498,18 @@ fn extract_passage(
             ));
         }
     }
+    Ok(accepted)
+}
+
+fn extract_passage(
+    row: &Evidence,
+    entities: &[Entity],
+    dictionary: &[EntityPattern],
+    non_place_names: &HashSet<String>,
+    speakers: &HashMap<(String, Option<String>), String>,
+) -> Result<PassageAnalysis> {
+    let text = &row.text;
+    let accepted = mentions(text, dictionary)?;
     let mut non_place_spans: Vec<(usize, usize)> = Vec::new();
     let mut mentions_json: Vec<Value> = Vec::with_capacity(accepted.len());
     for m in accepted {
@@ -452,39 +540,28 @@ fn extract_passage(
     let mut last_end = 0usize;
     let mut dates = BTreeSet::new();
     let mut amounts = BTreeSet::new();
-    for caps in fact_re().captures_iter(text) {
-        let full = caps.get(0).unwrap();
-        masked.push_str(&text[last_end..full.start()]);
-        let val = full.as_str();
-        let kind = if caps.name("legislation").is_some() {
-            "legislation"
-        } else if caps.name("amount").is_some() {
-            "amount"
-        } else if caps.name("date").is_some() {
-            "date"
-        } else {
-            "number"
+    for fact in fact_spans(text) {
+        masked.push_str(&text[last_end..fact.start]);
+        let val = fact.text;
+        let fkind = match fact.group {
+            FactGroup::Legislation => "legislation",
+            FactGroup::Date => "date",
+            FactGroup::Amount | FactGroup::Number => "amount",
         };
-        if kind == "date" && val.len() > 4 && Date::strptime("%F", val).is_err() {
-            masked.push_str(val);
-            last_end = full.end();
-            continue;
-        }
-        let fkind = if kind == "number" { "amount" } else { kind };
-        let ch_start = byte_to_char_offset(text, full.start());
-        let ch_end = byte_to_char_offset(text, full.end());
+        let ch_start = byte_to_char_offset(text, fact.start);
+        let ch_end = byte_to_char_offset(text, fact.end);
         add_fact(fkind, val, ch_start, ch_end)?;
         if fkind == "date" {
             dates.insert(val.to_string());
         } else if fkind == "amount" {
             amounts.insert(casefold(val));
         }
-        if kind == "legislation" {
+        if fact.group == FactGroup::Legislation {
             masked.push_str(val);
         } else {
             masked.push(' ');
         }
-        last_end = full.end();
+        last_end = fact.end;
     }
     masked.push_str(&text[last_end..]);
 
@@ -704,34 +781,7 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
     if request.speaker_mappings.len() > 100 {
         return Err(Error::validation("At most 100 speaker mappings allowed"));
     }
-    let mut entities = Vec::with_capacity(request.entities.len());
-    for item in request.entities {
-        let e = match item {
-            EntityInput::Label(name) => Entity {
-                name,
-                kind: "other".into(),
-                aliases: Vec::new(),
-                case_sensitive: None,
-            },
-            EntityInput::Full(e) => e,
-        };
-        validate_label(&e.name, 128)?;
-        if !matches!(
-            e.kind.as_str(),
-            "person" | "organization" | "place" | "legislation" | "other"
-        ) {
-            return Err(Error::validation(
-                "Invalid entity kind: expected one of person, organization, place, legislation, other",
-            ));
-        }
-        if e.aliases.len() > 10 {
-            return Err(Error::validation("At most 10 aliases per entity"));
-        }
-        for a in &e.aliases {
-            validate_label(a, 128)?;
-        }
-        entities.push(e);
-    }
+    let entities = checked_entities(request.entities)?;
 
     let mut speakers = HashMap::new();
     for m in &request.speaker_mappings {
