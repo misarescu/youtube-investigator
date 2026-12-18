@@ -661,6 +661,8 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "CHUNK_OVERLAP_SECONDS",
         "ALLOW_URL_AUDIO",
         "KEEP_AUDIO",
+        // Read by the attempt and passed to the downloader's command line alone.
+        "URL_MEDIA_PROXY",
         // Read only when WHISPER_DEVICE=cuda, and passed to the binding alone.
         "LD_LIBRARY_PATH",
         "CUDA_VISIBLE_DEVICES",

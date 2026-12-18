@@ -2105,3 +2105,281 @@ mod url_audio {
         assert_eq!(queued(&on), 0);
     }
 }
+
+/// The download proxy belongs to the operator. A caller cannot set, change or
+/// read it, and it reaches nothing but the downloader's command line.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod url_media_proxy {
+    use super::*;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Output;
+    use youtube_investigator::config::URL_MEDIA_PROXY_INVALID;
+    use youtube_investigator::jobs::download_errors::DownloadFailure;
+
+    const URL: &str = "https://www.youtube.com/watch?v=abcdefghijk";
+
+    struct Rig {
+        dir: TempDir,
+        app: Investigator,
+    }
+
+    fn rig(proxy: Option<&str>) -> Rig {
+        let dir = TempDir::new().unwrap();
+        let model = dir.path().join("model");
+        std::fs::create_dir(&model).unwrap();
+        for part in ["model.bin", "tokenizer.json"] {
+            std::fs::write(model.join(part), b"synthetic").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        let mut settings = fixture_settings(dir.path().join("proxy.sqlite3"));
+        settings.allow_url_audio = true;
+        settings.audit_calls = true;
+        settings.import_root = Some(dir.path().into());
+        settings.whisper_model = model.to_str().unwrap().into();
+        settings.url_media_proxy = proxy.map(Secret::new);
+        let app = Investigator::new(settings).unwrap();
+        let rig = Rig { dir, app };
+        // A stand-in that records what it was started with and then fails.
+        rig.downloader("exit 1");
+        rig
+    }
+
+    impl Rig {
+        fn downloader(&self, body: &str) {
+            let path = self.dir.path().join("bin/yt-dlp");
+            let script = format!(
+                "#!/bin/sh\nhere=\"${{0%/*}}\"\necho run >> \"$here/runs\"\n\
+                 printf '%s\\n' \"$@\" > \"$here/argv\"\nenv > \"$here/env\"\n{body}\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        fn worker(&self, proxy: Option<&str>, allow: bool) -> Output {
+            let mut worker = Command::new(env!("CARGO_BIN_EXE_yt-investigator"));
+            worker
+                .env_clear()
+                .env("PATH", self.dir.path().join("bin"))
+                .env("EVIDENCE_DB", &self.app.settings.evidence_db)
+                .env("IMPORT_ROOT", self.dir.path())
+                .env("WHISPER_MODEL", &self.app.settings.whisper_model)
+                .env("JOB_TIMEOUT", "30")
+                .args(["worker", "--once"]);
+            if allow {
+                worker.env("ALLOW_URL_AUDIO", "1");
+            }
+            if let Some(proxy) = proxy {
+                worker.env("URL_MEDIA_PROXY", proxy);
+            }
+            worker.output().unwrap()
+        }
+
+        fn queue(&self, url: &str) -> String {
+            let job = call_tool(&self.app, None, "transcribe_url", json!({"url": url}).as_object().unwrap());
+            assert_eq!(job["isError"], json!(false), "{job}");
+            job["structuredContent"]["job_id"].as_str().unwrap().to_owned()
+        }
+
+        fn job(&self, id: &str) -> Value {
+            call_tool(&self.app, None, "job_status", json!({"job_id": id}).as_object().unwrap())
+                ["structuredContent"]
+                .clone()
+        }
+
+        fn runs(&self) -> usize {
+            std::fs::read_to_string(self.dir.path().join("bin/runs"))
+                .map(|log| log.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn argv(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("bin/argv"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// Everything a caller or a reader of the workspace could see.
+        fn visible(&self, id: &str, worker: &Output) -> String {
+            let db = self.app.store.connect().unwrap();
+            let mut dump = String::new();
+            for table in ["media_jobs", "job_subscribers", "audit_log", "counters", "job_chunks"] {
+                let columns: Vec<String> = db
+                    .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                    .unwrap()
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                let quoted: Vec<String> =
+                    columns.iter().map(|name| format!("quote({name})")).collect();
+                let mut rows = db
+                    .prepare(&format!("SELECT {} FROM {table}", quoted.join("||'|'||")))
+                    .unwrap();
+                let text: Vec<String> =
+                    rows.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+                dump.push_str(&text.join("\n"));
+            }
+            for (tool, args) in [
+                ("job_status", json!({"job_id": id})),
+                ("list_jobs", json!({})),
+                ("diagnostics", json!({"request": {}})),
+                ("diagnostics", json!({"request": {"format": "prometheus"}})),
+                ("events", json!({"request": {}})),
+            ] {
+                dump.push_str(&call_tool(&self.app, None, tool, args.as_object().unwrap()).to_string());
+            }
+            dump.push_str(&String::from_utf8_lossy(&worker.stdout));
+            dump.push_str(&String::from_utf8_lossy(&worker.stderr));
+            dump.push_str(&format!("{:?}", self.app.settings));
+            dump
+        }
+    }
+
+    /// A loopback port with something listening, standing in for the proxy.
+    fn listening() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("socks5h://localhost:{}", listener.local_addr().unwrap().port());
+        (listener, proxy)
+    }
+
+    #[test]
+    fn only_the_operator_sets_the_proxy_and_only_the_downloader_receives_it() {
+        let (_listener, proxy) = listening();
+        let rig = rig(Some(&proxy));
+        // No argument sets it, and nothing is queued by a call that tries.
+        for extra in ["proxy", "url_media_proxy", "URL_MEDIA_PROXY", "egress"] {
+            let mut args = json!({"url": URL});
+            args[extra] = json!("socks5://caller.invalid:1");
+            let reply = call_tool(&rig.app, None, "transcribe_url", args.as_object().unwrap());
+            assert_eq!(reply["isError"], json!(true), "{extra}");
+        }
+        // Text in the reference is not an argument either: only the ID is kept.
+        let id = rig.queue(&format!("{URL}&proxy=socks5://caller.invalid:1"));
+        let worker = rig.worker(Some(&proxy), true);
+        assert!(worker.status.success());
+        assert_eq!(rig.runs(), 1);
+        let argv = rig.argv();
+        let at: Vec<usize> = (0..argv.len()).filter(|i| argv[*i] == "--proxy").collect();
+        assert_eq!(at.len(), 1, "{argv:?}");
+        assert_eq!(argv[at[0] + 1], proxy);
+        let end = argv.iter().position(|arg| arg == "--").unwrap();
+        assert!(at[0] < end, "the proxy sits with the fixed arguments");
+        assert_eq!(argv[end + 1..], [URL.to_owned()]);
+        assert!(!argv.iter().any(|arg| arg.contains("caller.invalid")));
+        for forbidden in ["--cookies", "--config-locations", "--plugin-dirs", "--exec"] {
+            assert!(!argv.iter().any(|arg| arg.starts_with(forbidden)), "{forbidden}");
+        }
+        assert!(argv.contains(&"--ignore-config".to_owned()));
+        assert!(argv.contains(&"--no-plugin-dirs".to_owned()));
+        // The downloader still gets PATH and nothing else of the operator's.
+        let env = std::fs::read_to_string(rig.dir.path().join("bin/env")).unwrap();
+        for name in ["URL_MEDIA_PROXY", "ALL_PROXY", "HTTPS_PROXY", "EVIDENCE_DB", "JOB_LEASE"] {
+            assert!(!env.contains(name), "{name} reached the downloader");
+        }
+
+        // The value is in no row, no tool result, no log line and no debug output.
+        let job = rig.job(&id);
+        assert_eq!(job["state"], json!("failed"));
+        let visible = rig.visible(&id, &worker);
+        let port = proxy.rsplit(':').next().unwrap();
+        for part in [proxy.as_str(), "socks5h", &format!("localhost:{port}")] {
+            assert!(!visible.contains(part), "{part} is visible");
+        }
+        // Diagnostics says whether one is set, and nothing more.
+        let seen = call_tool(&rig.app, None, "diagnostics", json!({"request": {}}).as_object().unwrap());
+        assert_eq!(seen["structuredContent"]["metrics"]["url_media_proxy_configured"], json!(1));
+        let none = self::rig(None);
+        let seen = call_tool(&none.app, None, "diagnostics", json!({"request": {}}).as_object().unwrap());
+        assert_eq!(seen["structuredContent"]["metrics"]["url_media_proxy_configured"], json!(0));
+
+        // A worker whose operator set no proxy passes none.
+        let direct = none.queue(URL);
+        assert!(none.worker(None, true).status.success());
+        assert!(!none.argv().contains(&"--proxy".to_owned()));
+        assert_eq!(none.job(&direct)["state"], json!("failed"));
+
+        // The proxy does nothing by itself: without the audio switch nothing is fetched.
+        let off = self::rig(Some(&proxy));
+        let refused = off.queue(URL);
+        assert!(off.worker(Some(&proxy), false).status.success());
+        assert_eq!(off.runs(), 0);
+        let error = off.job(&refused)["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("ALLOW_URL_AUDIO=1"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_proxy_stops_the_worker_and_the_message_omits_the_value() {
+        let rig = rig(None);
+        let id = rig.queue(URL);
+        for bad in [
+            "socks5h://operator:hunter2@proxy-host.invalid:1080",
+            "socks5h://proxy-host.invalid:1080/hunter2",
+            "socks5h://proxy-host.invalid:1080?token=hunter2",
+            "socks5h://proxy-host.invalid:1080#hunter2",
+            "socks5h://proxy-host.invalid",
+            "socks4://proxy-host.invalid:1080",
+            "ftp://proxy-host.invalid:21",
+            "proxy-host.invalid:1080",
+            "socks5h://proxy-host.invalid:1080 --exec hunter2",
+            "socks5h://proxy-host.invalid:99999",
+        ] {
+            let worker = rig.worker(Some(bad), true);
+            assert!(!worker.status.success(), "{bad}");
+            let said = String::from_utf8_lossy(&worker.stderr);
+            assert!(said.contains(URL_MEDIA_PROXY_INVALID), "{bad}: {said}");
+            assert!(!said.contains("hunter2") && !said.contains("proxy-host"), "{said}");
+            assert!(worker.stdout.is_empty());
+        }
+        // Nothing ran and the job is still waiting for a correctly configured worker.
+        assert_eq!(rig.runs(), 0);
+        assert_eq!(rig.job(&id)["state"], json!("queued"));
+    }
+
+    #[test]
+    fn an_unreachable_proxy_fails_the_job_and_nothing_is_requested_directly() {
+        // A port that was free a moment ago and has nothing listening.
+        let closed = {
+            let (listener, proxy) = listening();
+            drop(listener);
+            proxy
+        };
+        let rig = rig(Some(&closed));
+        // The stand-in would succeed if it were ever started.
+        rig.downloader("exit 0");
+        let id = rig.queue(URL);
+        let worker = rig.worker(Some(&closed), true);
+        assert!(worker.status.success());
+        let job = rig.job(&id);
+        assert_eq!(job["state"], json!("failed"));
+        assert_eq!(job["error"], json!(DownloadFailure::ProxyUnreachable.message()));
+        assert_eq!(job["error_class"], json!("proxy_unreachable"));
+        // The downloader is the only thing that talks to the platform, and it never started.
+        assert_eq!(rig.runs(), 0);
+        let visible = rig.visible(&id, &worker);
+        assert!(!visible.contains(&closed) && !visible.contains("socks5h"));
+
+        // The job stays retryable, and once the proxy answers the download goes through it.
+        let (_listener, open) = listening();
+        let retried = call_tool(&rig.app, None, "retry_job", json!({"job_id": id}).as_object().unwrap());
+        assert_eq!(retried["structuredContent"]["state"], json!("queued"), "{retried}");
+        assert!(rig.worker(Some(&open), true).status.success());
+        assert_eq!(rig.runs(), 1);
+        let argv = rig.argv();
+        let at = argv.iter().position(|arg| arg == "--proxy").unwrap();
+        assert_eq!(argv[at + 1], open);
+
+        // A proxy that dies during the download is reported the same way, from
+        // the downloader's own words, and still without a second route.
+        rig.downloader(
+            r#"echo "ERROR: [youtube] abcdefghijk: Unable to download API page: SocksHTTPSConnection(host='www.youtube.com', port=443): Failed to establish a new connection" >&2; exit 1"#,
+        );
+        let retried = call_tool(&rig.app, None, "retry_job", json!({"job_id": id}).as_object().unwrap());
+        assert_eq!(retried["structuredContent"]["state"], json!("queued"), "{retried}");
+        assert!(rig.worker(Some(&open), true).status.success());
+        assert_eq!(rig.job(&id)["error_class"], json!("proxy_unreachable"));
+        assert_eq!(rig.runs(), 2);
+    }
+}

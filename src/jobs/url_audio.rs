@@ -3,6 +3,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::download_errors::{DownloadFailure, STDERR_LIMIT, classify, listing, tail};
 use super::{Jobs, RESUME_SECONDS, URL_AUDIO_DIR, URL_AUDIO_DISABLED, now_unix};
-use crate::config::Settings;
+use crate::config::{Secret, Settings, media_proxy_address};
 use crate::error::{Error, Result};
 use crate::evidence::{Chapter, validate_chapters};
 use crate::ingestion::executable;
@@ -31,6 +32,8 @@ const TEMPLATE: &str =
 const LISTED: &str = r#"pre_process:{"listed":%(.{id,duration,is_live})j}"#;
 const SELECTED: &str = r#"video:{"selected":%(.{id,filesize,filesize_approx})j}"#;
 const INFO_LIMIT: u64 = 1 << 20;
+/// How long one address of the operator's proxy may take to accept a connection.
+const PROXY_WAIT: Duration = Duration::from_secs(10);
 /// How long the error output may take to end once the downloader has exited.
 const STDERR_WAIT: Duration = Duration::from_secs(5);
 
@@ -171,6 +174,19 @@ fn stored(dir: &Path, stem: &str) -> Option<UrlMedia> {
     (expected.contains(&media.file) && dir.join(name).is_file()).then_some(media)
 }
 
+/// Whether the operator's proxy accepts a connection right now.
+fn proxy_reachable(proxy: &Secret) -> bool {
+    let Some((host, port)) = media_proxy_address(proxy) else {
+        return false;
+    };
+    let Ok(addresses) = (host.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    addresses
+        .take(4)
+        .any(|address| TcpStream::connect_timeout(&address, PROXY_WAIT).is_ok())
+}
+
 /// Download the audio of one validated video ID, or reuse the download a failed
 /// attempt left for its retry. Nothing from a caller reaches the command line.
 pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlMedia> {
@@ -184,6 +200,15 @@ pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlM
     let failed = |class: DownloadFailure| Error::archive(class.message());
     let program = executable("yt-dlp").map_err(|_| failed(DownloadFailure::Downloader))?;
     let mut command = Command::new(program);
+    if let Some(proxy) = &settings.url_media_proxy {
+        // The downloader is not started unless the proxy answers, so a proxy
+        // that is down can never turn into a direct request.
+        if !proxy_reachable(proxy) {
+            return Err(failed(DownloadFailure::ProxyUnreachable));
+        }
+        // The operator's value, already checked to be scheme://host:port.
+        command.args(["--proxy", proxy.expose()]);
+    }
     command
         .args([
             "--ignore-config",
