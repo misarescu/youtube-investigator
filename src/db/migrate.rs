@@ -13,8 +13,9 @@ const DELTAS: &[(i64, &str)] = &[
     (15, include_str!("schema15.sql")),
     (16, include_str!("schema16.sql")),
     (17, include_str!("schema17.sql")),
+    (18, include_str!("schema18.sql")),
 ];
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 const TABLES: &[&str] = &[
     "sources",
     "passages",
@@ -98,7 +99,7 @@ fn verify_workspace(db: &Connection, version: i64) -> Result<()> {
 }
 
 /// Refuse unknown layouts without changing them. Fresh databases and upgrades
-/// from schema 12 to 16 apply the same deltas in a single immediate transaction.
+/// from schema 12 to 17 apply the same deltas in a single immediate transaction.
 pub fn migrate(db: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -162,6 +163,8 @@ pub fn migrate(db: &Connection) -> Result<()> {
         "SELECT work_key,bytes,created FROM cache_reservations",
         "SELECT day,downloads,bytes FROM download_ledger",
         "SELECT name,owner,until FROM worker_locks",
+        "SELECT claimed,finished FROM media_jobs",
+        "SELECT id,started,seen,until FROM workers",
         "SELECT analysis,waiting,wait_until,image_cap,frames_sampled,images_stored,cap_reached,\
          download_day,downloaded_bytes,cpu_seconds,wall_seconds,stored_bytes FROM media_jobs",
     ] {

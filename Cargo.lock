@@ -2333,7 +2333,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-investigator"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "axum",
  "base64 0.22.1",

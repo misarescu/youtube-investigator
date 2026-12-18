@@ -2,22 +2,22 @@
 
 ## Platform packages
 
-Download [v1.7.0 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.7.0). Use the full `v1.7.0` tag for source builds too.
+Download [v1.7.1 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.7.1). Use the full `v1.7.1` tag for source builds too.
 
 Verify downloads against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows). To check signed build provenance, run `gh attestation verify <file> --repo misarescu/youtube-investigator`.
 
-- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.7.0-1_amd64.deb` (or `youtube-investigator_1.7.0-1_arm64.deb`)
-- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.7.0-1.x86_64.rpm` (or `youtube-investigator-1.7.0-1.aarch64.rpm`)
+- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.7.1-1_amd64.deb` (or `youtube-investigator_1.7.1-1_arm64.deb`)
+- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.7.1-1.x86_64.rpm` (or `youtube-investigator-1.7.1-1.aarch64.rpm`)
 - **Flatpak (Linux `x86_64` or `aarch64`)**:
   ```sh
-  flatpak install --user ./youtube-investigator-1.7.0-x86_64.flatpak   # or -aarch64.flatpak
+  flatpak install --user ./youtube-investigator-1.7.1-x86_64.flatpak   # or -aarch64.flatpak
   flatpak run io.github.misarescu.YoutubeInvestigator --help
   flatpak run --command=yt-investigator-mcp io.github.misarescu.YoutubeInvestigator
   ```
   Pass `--filesystem=/path/to/imports:ro` to grant read-only access to a dedicated `IMPORT_ROOT` directory.
-- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.7.0-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.7.0-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
-- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.7.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.7.0-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
-- **Windows (`.zip`)**: extract `youtube-investigator-1.7.0-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
+- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.7.1-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.7.1-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
+- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.7.1-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.7.1-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
+- **Windows (`.zip`)**: extract `youtube-investigator-1.7.1-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
 
 Building from source requires Rust `1.95` or newer (`rust-version` in [Cargo.toml](../Cargo.toml), checked by CI's `rust-msrv` job). In `.github/workflows/release.yml`, releases are published only for tags; a manual `workflow_dispatch` run without a `tag` input acts as a dry run that builds and uploads every platform's artifacts without creating a release.
 
@@ -63,13 +63,13 @@ Settings are read from the process environment (see [.env.example](../.env.examp
 - Workspace: `YOUTUBE_PROVIDER=youtube` (`.env.example` sets `fixture` for offline trials), `EVIDENCE_DB=evidence.sqlite3`, `IMPORT_ROOT` unset (disabled in MCP; CLI defaults to CWD for `ingest` and `ingest-batch` only), `AGENT_NAME=local`, `MAX_ACTIVE_RUNS=16`
 - Transcripts: `MAX_TRANSCRIPT_BYTES=8388608` (8 MiB), `MAX_SEGMENTS=100000`
 - Media & worker: `WHISPER_MODEL=./models/tiny`, `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`, `MAX_QUEUED_JOBS=1000`, `MODEL_DIR=./models`, `WHISPER_DEVICE=cpu`, `WHISPER_VAD=true`, `CHUNK_SECONDS=600`, `CHUNK_OVERLAP_SECONDS=15`, `ALLOW_URL_AUDIO=0`, `KEEP_AUDIO=0`, `ALLOW_URL_VIDEO=0`, `KEEP_VIDEO=0`, `URL_MEDIA_DAILY_DOWNLOADS=20`, `URL_MEDIA_DAILY_BYTES=5368709120` (5 GiB), `URL_MEDIA_PROXY` unset (the worker's [download proxy](ingestion.md#download-proxy))
-- Stored media: `MEDIA_ROOT` unset (visual analysis off), `MEDIA_CACHE_DIR` unset (`media-cache` beside a local-only database, `<database>.media-cache` with remote roots), `MEDIA_CACHE_MAX_BYTES=21474836480` (20 GiB, range 1 GiB to 1 TiB), `MAX_VIDEO_BYTES=1073741824` (1 GiB, at most 8 GiB), `OCR_INTERVAL_SECONDS=2` (0.5 to 30), `OCR_MIN_CONFIDENCE=0` (0 to 1), `OCR_THREADS=2` (1 to 32). See [stored media](#stored-media-and-the-working-cache)
+- Stored media: `MEDIA_ROOT` unset (visual analysis off), `MEDIA_CACHE_DIR` unset (`media-cache` beside a local-only database, `<database>.media-cache` with remote roots), `MEDIA_CACHE_MAX_BYTES=21474836480` (20 GiB, range 1 GiB to 1 TiB), `MAX_VIDEO_BYTES=1073741824` (1 GiB, at most 8 GiB), `OCR_INTERVAL_SECONDS=2` (0.5 to 30), `OCR_MIN_CONFIDENCE=0` (0 to 1), `OCR_DROP_STRAY_GLYPHS=1`, `OCR_THREADS=2` (1 to 32). See [stored media](#stored-media-and-the-working-cache)
 - Provider: `YOUTUBE_CACHE_SECONDS=300`, `YOUTUBE_REQUESTS_PER_MINUTE=30`, `YOUTUBE_DAILY_BUDGET=10000` units across all resources, `DISCOVERY_DAILY_BUDGET=100` search calls (OAuth responses bypass cache)
 - MCP, remote & audit: `MCP_PROFILE=complete`, `MCP_TEXT_CONTENT=compact`, `READER_POOL_SIZE=4` (`8` in remote mode), `READ_TIMEOUT=30` seconds per pooled read (`10` in remote mode), `REMOTE_PORT=8765`, `REMOTE_WAL=false`, `AUDIT_CALLS=false`, `ACTOR_REQUESTS_PER_MINUTE=0`
 
 On POSIX systems a database created by v1.2 or later is readable by its owner only (mode `0600`, including its journal and WAL files). An existing database keeps its mode, so tighten older files and the directory yourself (`chmod 600` and `chmod 700`). On Windows, access follows the directory's ACL.
 
-Back up existing databases with SQLite's backup API before upgrading. Drain queued jobs and stop all clients and workers before switching binaries or model settings. Opening a v1 schema-12 to schema-16 database upgrades it to schema 17 in one transaction. New databases start at 17. v1.6 and earlier binaries refuse a schema-17 database and name both versions, so a rollback needs the backup. Older layouts and unexpected triggers or views are refused. Keep the backup until you have verified citations and [maintenance](maintenance.md) on the upgraded copy. Keep the matching executable and database together for archival access. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
+Back up existing databases with SQLite's backup API before upgrading. Drain queued jobs and stop all clients and workers before switching binaries or model settings. Opening a v1 schema-12 to schema-17 database upgrades it to schema 18 in one transaction. New databases start at 18. v1.7.0 and earlier binaries refuse a schema-18 database and name both versions, so a rollback needs the backup. Older layouts and unexpected triggers or views are refused. Keep the backup until you have verified citations and [maintenance](maintenance.md) on the upgraded copy. Keep the matching executable and database together for archival access. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
 
 ### Stored media and the working cache
 
@@ -96,6 +96,7 @@ From v1.6 the worker can write files of its own. The database refers to each by 
 | `KEEP_VIDEO` | `0` | `1` keeps a video that [`watch_url`](ingestion.md#url-video-opt-in) downloaded, under `MEDIA_ROOT` as `video/…/SHA256.bin`, until the last source that refers to it is deleted or expires. Otherwise the file is deleted when its job completes |
 | `MEDIA_ROOT_MAX_BYTES` | `10737418240` | Most that stored frames and kept media may take (1 GiB to 1 TiB). At the cap new visual jobs are refused, and nothing is deleted to make room. See [caps and usage](ingestion.md#caps-and-usage) |
 | `OCR_INTERVAL_SECONDS` | `2` | Seconds between samples of the picture when no cut is detected (0.5 to 30). Changing it makes a different job and a different source. See [frames from the picture](ingestion.md#frames-from-the-picture) |
+| `OCR_DROP_STRAY_GLYPHS` | `1` | Leave out a recognized line of one or two characters in a script other than the frame's main one, read with a confidence below 0.9. `0` keeps every such line. Changing it makes a different job and a different source. See [on-screen text](ingestion.md#on-screen-text) |
 | `OCR_MIN_CONFIDENCE` | `0` | Recognized on-screen lines below this confidence are left out (0 to 1). The default keeps every line. Changing it makes a different job and a different source. See [on-screen text](ingestion.md#on-screen-text) |
 | `OCR_THREADS` | `2` | Processor threads the text recognition engine may use (1 to 32). It does not change what is read |
 

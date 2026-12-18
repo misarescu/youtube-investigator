@@ -163,6 +163,8 @@ pub struct Settings {
     pub ocr_interval_ms: u64,
     /// Recognized lines below this confidence are left out. Zero keeps every line.
     pub ocr_min_confidence: f64,
+    /// Leave out lone characters of another script that the engine is unsure of.
+    pub ocr_drop_stray_glyphs: bool,
     /// Processor threads the text recognition engine may use.
     pub ocr_threads: usize,
     /// Whether a read may answer with a path on this machine. Only the stdio
@@ -238,6 +240,7 @@ impl Default for Settings {
             media_root_max_bytes: 10 * GIB,
             ocr_interval_ms: 2000,
             ocr_min_confidence: 0.0,
+            ocr_drop_stray_glyphs: true,
             ocr_threads: 2,
             local_paths: false,
         }
@@ -541,6 +544,7 @@ impl Settings {
             }
             s.ocr_min_confidence = floor;
         }
+        s.ocr_drop_stray_glyphs = parse_bool("OCR_DROP_STRAY_GLYPHS", s.ocr_drop_stray_glyphs)?;
         s.ocr_threads = parse_range_usize("OCR_THREADS", s.ocr_threads, 1, 32)?;
         Ok(s)
     }

@@ -298,6 +298,26 @@ fn storage_backlog(db: &Connection, now: i64) -> Result<Map<String, Value>> {
     ]))
 }
 
+/// Whether any worker process watches the queue, and how long ago one last
+/// did. Read from the heartbeats workers leave in the workspace.
+fn worker_presence(db: &Connection, now: f64) -> Result<Map<String, Value>> {
+    let (running, seen): (i64, Option<f64>) = db.query_row(
+        "SELECT count(*) FILTER (WHERE until>?1),max(seen) FROM workers",
+        [now],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let waiting: i64 = if running == 0 {
+        db.query_row("SELECT count(*) FROM media_jobs WHERE state='queued'", [], |row| row.get(0))?
+    } else {
+        0
+    };
+    Ok(Map::from_iter([
+        ("running".into(), json!(running)),
+        ("last_seen_seconds".into(), json!(seen.map(|seen| (now - seen).max(0.0) as i64))),
+        ("queued_without_worker".into(), json!(waiting)),
+    ]))
+}
+
 pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> {
     if !matches!(request.format.as_str(), "json" | "prometheus") {
         return Err(Error::validation("format must be json or prometheus"));
@@ -503,11 +523,15 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
     );
 
     let storage = storage_backlog(&db, now as i64)?;
+    let workers = worker_presence(&db, now)?;
     if request.format == "prometheus" {
-        for (key, value) in storage {
-            // An empty queue has no age in JSON. Export zero for the numeric gauge.
-            let gauge = if value.is_null() { json!(0) } else { value };
-            values.insert(format!("storage_{key}"), gauge);
+        for (prefix, group) in [("storage", storage), ("workers", workers)] {
+            for (key, value) in group {
+                // An empty queue has no age in JSON, and neither has a worker that
+                // was never seen. Export zero for the numeric gauge.
+                let gauge = if value.is_null() { json!(0) } else { value };
+                values.insert(format!("{prefix}_{key}"), gauge);
+            }
         }
         let mut keys: Vec<&String> = values.keys().collect();
         keys.sort();
@@ -525,6 +549,7 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
     Ok(json!({
         "metrics": values,
         "storage": storage,
+        "workers": workers,
         "operations": calls,
         "measurement": "Retained audited calls. Rate uses starts over 60 seconds. Latency includes completed \
             successes and errors. Dictionary response bytes and net savings vs full items use \

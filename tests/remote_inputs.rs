@@ -271,7 +271,8 @@ fn one_head_for_both_and_no_request_for_invalid_keys_or_url_audio() {
     assert!(job.visual_job.is_some());
     let json = serde_json::to_value(job).unwrap();
     assert_eq!(json.get("transfer"), Some(&Value::Null));
-    assert_eq!(json.get("waiting"), Some(&Value::Null));
+    // No worker is running yet.
+    assert_eq!(json.get("waiting"), Some(&json!("waiting_for_worker")));
     let requests = r.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with("head /example/recordings/a/b.mp4 "));

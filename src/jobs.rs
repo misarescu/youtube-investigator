@@ -60,6 +60,10 @@ pub const URL_VIDEO_DISABLED: &str = "URL video acquisition is disabled. Only th
      ALLOW_URL_AUDIO does not enable it. Otherwise queue an authorized local video with submit_job";
 /// The reason a queued download shows while another download is running.
 pub const WAITING_FOR_DOWNLOAD: &str = "waiting_for_download";
+/// The reason every queued job shows while no worker process watches the queue.
+pub const WAITING_FOR_WORKER: &str = "waiting_for_worker";
+/// How long a worker counts as running after its last heartbeat.
+pub const WORKER_SECONDS: f64 = 30.0;
 /// The name of the lock that lets one URL download run at a time on a workspace.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) const DOWNLOAD_LOCK: &str = "url_download";
@@ -106,7 +110,9 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled THEN w.flagged END flagged,\
         CASE WHEN NOT s.cancelled THEN w.device END device,\
         w.analysis,\
-        CASE WHEN NOT s.cancelled AND w.state='queued' THEN w.waiting END waiting,\
+        CASE WHEN s.cancelled OR w.state<>'queued' THEN NULL \
+            WHEN NOT EXISTS (SELECT 1 FROM workers k WHERE k.until>unixepoch('subsec')) THEN 'waiting_for_worker' \
+            ELSE w.waiting END waiting,\
         CASE WHEN NOT s.cancelled THEN w.frames_sampled END frames_sampled,\
         CASE WHEN NOT s.cancelled THEN w.images_stored END images_stored,\
         CASE WHEN NOT s.cancelled THEN w.cap_reached END cap_reached,\
@@ -117,7 +123,9 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.wall_seconds END wall_seconds,\
         CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.stored_bytes END stored_bytes,\
         CASE WHEN NOT s.cancelled THEN w.transfer_done END transfer_done,\
-        CASE WHEN NOT s.cancelled THEN w.transfer_total END transfer_total \
+        CASE WHEN NOT s.cancelled THEN w.transfer_total END transfer_total,\
+        CASE WHEN NOT s.cancelled THEN w.claimed END claimed,\
+        CASE WHEN NOT s.cancelled THEN w.finished END finished \
     FROM job_subscribers s JOIN media_jobs w ON w.id=s.work_id)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +148,15 @@ pub struct Job {
     pub state: String,
     pub error: Option<String>,
     pub created: f64,
+    /// `created` as an ISO 8601 time in UTC.
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// When a worker claimed the latest attempt. Null while queued.
+    #[serde(default)]
+    pub started_at: Option<String>,
+    /// When the job completed or failed. Null until then.
+    #[serde(default)]
+    pub finished_at: Option<String>,
     pub source_id: Option<String>,
     /// Decoded audio length in seconds, known once the worker has the audio.
     #[serde(default)]
@@ -300,6 +317,13 @@ impl JobInput {
     }
 }
 
+/// Unix seconds as an ISO 8601 time in UTC with microseconds.
+fn iso(unix: f64) -> Option<String> {
+    jiff::Timestamp::from_microsecond((unix * 1e6).round() as i64)
+        .ok()
+        .map(crate::sources::iso_micros)
+}
+
 fn now_unix() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -325,7 +349,7 @@ impl Jobs {
         let res = (|| -> Result<T> {
             let now = now_unix();
             db.execute(
-                "UPDATE media_jobs SET state='failed',lease=NULL,\
+                "UPDATE media_jobs SET state='failed',lease=NULL,finished=?1,\
                  error=CASE WHEN deadline<=?1 AND transfer_done<transfer_total THEN 'Storage unreachable' \
                     WHEN deadline<=?1 THEN 'Runtime limit exceeded' ELSE 'Worker interrupted' END \
                  WHERE state='running' AND (lease_until<=?1 OR deadline<=?1)",
@@ -377,6 +401,9 @@ impl Jobs {
             job_id: r.get(0)?,
             work_id: r.get(1)?,
             created: r.get(2)?,
+            created_at: iso(r.get(2)?),
+            started_at: r.get::<_, Option<f64>>(30)?.and_then(iso),
+            finished_at: r.get::<_, Option<f64>>(31)?.and_then(iso),
             priority: r.get(3)?,
             video_id: r.get(4)?,
             input_kind: r.get(5)?,
@@ -477,6 +504,7 @@ impl Jobs {
                 self.store.settings.ocr_interval_ms,
                 ocr::model_revision(),
                 self.store.settings.ocr_min_confidence,
+                self.store.settings.ocr_drop_stray_glyphs,
             ]);
             return Ok(hex::encode(Sha256::digest(
                 serde_json::to_vec(&payload).unwrap(),

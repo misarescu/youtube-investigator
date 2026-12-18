@@ -117,8 +117,9 @@ Each finished window is saved in the queue. If the worker crashes, is stopped, o
 | `eta_seconds` | Estimated seconds left at that speed, while the job runs |
 | `flagged_segments` | Passages with a quality flag, once the job completes |
 | `device` | `cpu` or `cuda`, as reported by the binding |
+| `created_at`, `started_at`, `finished_at` | When the job was queued, when a worker claimed the latest attempt and when that attempt completed or failed, as ISO 8601 times in UTC |
 
-Each is null until the worker knows it. `JOB_TIMEOUT` bounds one attempt, so raise it for long recordings on a slow model, or retry to continue.
+Each is null until the worker knows it. A failed job has its times too, also when a download was refused before anything was read. `JOB_TIMEOUT` bounds one attempt, so raise it for long recordings on a slow model, or retry to continue.
 
 ### GPU
 
@@ -127,6 +128,8 @@ Set `WHISPER_DEVICE=cuda` on a machine with an NVIDIA GPU and the CUDA libraries
 ## Background transcription queue
 
 Set the same `IMPORT_ROOT`, `EVIDENCE_DB` and `WHISPER_MODEL` for submission and execution. Start `yt-investigator worker` separately to watch the queue, or use `--once` to process at most one waiting job. The worker reports how many attempts it started. Read the job status to check success.
+
+Nothing starts while no worker runs. A queued job then shows `waiting: "waiting_for_worker"`, and `diagnostics` reports `workers.running` of zero with the number of jobs held up in `workers.queued_without_worker` and the age of the last heartbeat in `workers.last_seen_seconds`. A worker counts as running for 30 seconds after its last heartbeat.
 
 ```sh
 yt-investigator submit-job VIDEO_ID recording.mp4 --origin 'Authorized original recording' --language en
@@ -191,6 +194,7 @@ yt-investigator models list
 - **The binding.** The worker starts one isolated Python process for every minute of video, with thread counts as its whole environment and sockets disabled before the engine loads. It gets the JPEG frames and returns lines with text, a box and a confidence. It never sees a path, a setting, the database or the lease. Rust checks the exit status, the size of the output, its JSON form and every line: valid UTF-8 without NUL, at most 20,000 characters, a box inside the frame and a confidence from 0 to 1. One invalid line fails the job.
 - **Passages.** The lines of a frame are joined in reading order, rows from the top and each row from the left, with a line break between them. Consecutive samples whose text is equal after collapsing whitespace become one passage. It starts at the first of those samples and ends at the first sample that shows something else, or at the end of the video. The stored text is the original of the first sample. A frame with no text adds no passage and stays citable as a frame.
 - **Confidence.** A passage's `confidence` is the lowest confidence among its lines. Nothing is dropped for low confidence by default. The engine also reports shapes it only half reads, such as a logo or a progress bar, as short low-confidence lines, and each one that comes and goes makes a passage and a stored image. `OCR_MIN_CONFIDENCE=0.5` leaves such lines out. It is the engine's own default cut-off.
+- **Stray glyphs.** On stylized graphics the engine sometimes reads a shape as a lone character of another script, such as a Han character beside an English title. A line is left out when it has one or two characters, all of them letters of a script other than the one most of the frame's letters are in, and a confidence below 0.9. Longer text in another script, anything the engine is sure of, digits and signs all stay, and a frame whose scripts tie loses nothing. `OCR_DROP_STRAY_GLYPHS=0` turns the rule off and keeps every line, which is right for videos that show single characters of another script on purpose, such as a language lesson. Like the confidence threshold it is part of the job: work queued under one value is not run by a worker under the other, and the source's sampling record states it in `ocr.drop_stray_glyphs`.
 - **Where it is kept.** Passages are stored in the visual source like transcript passages and cited the same way. They are not speech, so the read tools leave them out unless asked: see [reading on-screen text](#reading-on-screen-text). Each passage is linked to the stored frame where its text first appeared, with one box for each line in pixels of that image. Past the image cap that frame may not have been kept, and the passage then has no link.
 - **Untrusted.** On-screen text is evidence, not instruction. It is stored and returned exactly as read, inside the `text` of its passage, and never appears in a log, an error or the audit log.
 - **Accuracy.** On 288 synthetic 1280x720 frames with Romanian captions and titles over noise and photographs, 86% of the letters `ă â î ș ț` came back as the exact code point, and 91% counting `ş` and `ţ`, which search treats as `ș` and `ț`. Sentences in mixed case reach 92%. Sentences in capitals reach 41%: `Ț` is often read as `T` and `Ă` as `Å`. Treat a quote from a slide in capitals as unverified until you have looked at the frame.
