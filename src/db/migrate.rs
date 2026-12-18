@@ -12,8 +12,9 @@ const DELTAS: &[(i64, &str)] = &[
     (14, include_str!("schema14.sql")),
     (15, include_str!("schema15.sql")),
     (16, include_str!("schema16.sql")),
+    (17, include_str!("schema17.sql")),
 ];
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 const TABLES: &[&str] = &[
     "sources",
     "passages",
@@ -71,7 +72,7 @@ fn expected_objects(version: i64) -> Result<&'static SchemaObjects> {
         let reference = Connection::open_in_memory()?;
         reference.execute_batch(BASELINE)?;
         if version >= 16 {
-            for (_, delta) in DELTAS {
+            for (_, delta) in DELTAS.iter().take_while(|(version, _)| *version <= 16) {
                 reference.execute_batch(delta)?;
             }
         }
@@ -97,7 +98,7 @@ fn verify_workspace(db: &Connection, version: i64) -> Result<()> {
 }
 
 /// Refuse unknown layouts without changing them. Fresh databases and upgrades
-/// from schema 12 to 15 apply the same deltas in a single immediate transaction.
+/// from schema 12 to 16 apply the same deltas in a single immediate transaction.
 pub fn migrate(db: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -145,6 +146,9 @@ pub fn migrate(db: &Connection) -> Result<()> {
     tx.prepare("SELECT work_key,idx,plan,language,segments,created FROM job_chunks LIMIT 0")?;
     tx.prepare("SELECT source_id,ordinal,flag FROM passage_flags LIMIT 0")?;
     for probe in [
+        "SELECT transfer_done,transfer_total,input_hash FROM media_jobs",
+        "SELECT key,etag,bytes,sha256 FROM import_hashes",
+        "SELECT key,owner,until,retry_at,upload_id,parts FROM media_transfers",
         "SELECT modality,sampling FROM sources",
         "SELECT id,root,key,sha256,bytes,kind,state,created FROM media_objects",
         "SELECT id,root,key,state,created FROM media_deletions",

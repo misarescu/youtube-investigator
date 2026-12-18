@@ -31,7 +31,7 @@ use crate::evidence::{
 };
 use crate::imports::{file_identity, open_import};
 use crate::ingestion::{authorize_archive, decode_ffmpeg_fd, executable, verify_archive_pcm};
-use crate::media::{CACHE_TOO_SMALL, Cache, Reservation, WAITING_FOR_CACHE};
+use crate::media::{CACHE_TOO_SMALL, Cache, Reservation, waiting_reason};
 
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
 const INTERRUPTED: &str = "Worker interrupted or resource limit reached";
@@ -221,24 +221,45 @@ impl Jobs {
                 return Ok(None);
             }
             let now = now_unix();
-            // In claim order. A visual job that cannot have its working space
-            // yet is passed over, so it never holds up the jobs behind it.
-            let queued: Vec<(String, bool, Option<String>, Option<i64>, String)> = {
+            // In claim order. A job that cannot have its working space yet
+            // is passed over, so it never holds up the jobs behind it.
+            struct Queued {
+                id: String,
+                visual: bool,
+                key: String,
+                image_cap: Option<i64>,
+                kind: String,
+                input_bytes: Option<u64>,
+                cached: bool,
+            }
+            let queued: Vec<Queued> = {
                 let mut query = db.prepare(
-                    "SELECT w.id,w.analysis='visual',w.work_key,w.image_cap,w.input_kind FROM media_jobs w
-                     WHERE w.state='queued'
+                    "SELECT w.id,w.analysis='visual',w.work_key,w.image_cap,w.input_kind,w.transfer_total,
+                        EXISTS(SELECT 1 FROM cache_entries c WHERE c.name='inputs/'||w.input_hash
+                            AND c.bytes=w.transfer_total AND c.kind='input')
+                     FROM media_jobs w WHERE w.state='queued' AND w.work_key IS NOT NULL
                      ORDER BY w.created - 60 * (SELECT max(priority) FROM job_subscribers
                         WHERE work_id=w.id AND cancelled=0),w.created,w.id LIMIT 64",
                 )?;
                 query
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                    .query_map([], |r| {
+                        Ok(Queued {
+                            id: r.get(0)?,
+                            visual: r.get(1)?,
+                            key: r.get(2)?,
+                            image_cap: r.get(3)?,
+                            kind: r.get(4)?,
+                            input_bytes: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                            cached: r.get(6)?,
+                        })
+                    })?
                     .collect::<rusqlite::Result<_>>()?
             };
             let cache = Cache::new(s);
             // One URL download runs at a time on a workspace, whatever the
             // concurrency. A queued one is passed over while another holds the lock.
             let downloading = Self::download_owner(db, now)?.is_some();
-            for (id, visual, key, image_cap, kind) in queued {
+            for Queued { id, visual, key, image_cap, kind, input_bytes, cached } in queued {
                 let download = super::URL_KINDS.contains(&kind.as_str());
                 if download && downloading {
                     db.execute(
@@ -247,35 +268,56 @@ impl Jobs {
                     )?;
                     continue;
                 }
-                if visual {
-                    let Some(key) = key else { continue };
-                    // A downloaded video waits in the cache beside the staged frames.
-                    let file = if kind == "url_video" { s.max_video_bytes } else { 0 };
-                    match cache.reserve(db, &key, self.cache_need(image_cap) + file, now)? {
+                let stage = if visual { self.cache_need(image_cap) } else { 0 };
+                let file = if kind == "url_video" {
+                    self.video_need(s.max_video_bytes)
+                } else {
+                    input_bytes.unwrap_or_default()
+                };
+                // A verified cache entry is already charged, pinned by input_hash.
+                // It need not fit twice, even if another job is reading it.
+                if stage + file > 0 {
+                    let reservation = if stage + file > s.media_cache_max_bytes {
+                        Reservation::TooLarge
+                    } else if cached && stage == 0 {
+                        Reservation::Reserved
+                    } else {
+                        cache.reserve(db, &key, if cached { stage } else { stage + file }, now)?
+                    };
+                    match reservation {
                         Reservation::Reserved => {}
                         Reservation::Waiting => {
                             db.execute(
                                 "UPDATE media_jobs SET waiting=?1 WHERE id=?2 AND waiting IS NOT ?1",
-                                params![WAITING_FOR_CACHE, id],
+                                params![waiting_reason(db)?, id],
                             )?;
                             continue;
                         }
                         Reservation::TooLarge => {
+                            let message = match (input_bytes, visual) {
+                                (Some(_), true) => "Input and staging exceed MEDIA_CACHE_MAX_BYTES. Check MAX_VIDEO_BYTES",
+                                (Some(_), false) => "Input exceeds MEDIA_CACHE_MAX_BYTES. Check MAX_MEDIA_BYTES",
+                                _ => CACHE_TOO_SMALL,
+                            };
                             db.execute(
                                 "UPDATE media_jobs SET state='failed',error=?,waiting=NULL WHERE id=?",
-                                params![CACHE_TOO_SMALL, id],
+                                params![message, id],
                             )?;
                             continue;
                         }
                     }
                 }
                 let lease = Uuid::new_v4().simple().to_string();
+                let timeout = if input_bytes.is_some() { s.transfer_timeout } else { s.job_timeout };
                 let updated = db.execute(
                     "UPDATE media_jobs SET state='running',lease=?,lease_until=?,deadline=?,
                         audio_seconds=NULL,done_seconds=NULL,resumed_seconds=NULL,started=NULL,
-                        updated=NULL,flagged=NULL,device=NULL,waiting=NULL
+                        updated=NULL,flagged=NULL,device=NULL,waiting=NULL,transfer_done=?
                      WHERE id=? AND state='queued'",
-                    params![lease, now + LEASE_SECONDS, now + s.job_timeout as f64, id],
+                    params![
+                        lease, now + LEASE_SECONDS, now + timeout as f64,
+                        input_bytes.map(|size| if cached { size as i64 } else { 0 }), id,
+                    ],
                 )?;
                 if updated == 1 && download {
                     // Taken with the claim, so no second download is claimed
@@ -384,13 +426,16 @@ impl Jobs {
     /// reference is gone.
     fn sweep_media(&self) -> Result<()> {
         let s = &self.store.settings;
-        if s.media_root.is_none() {
+        if !s.has_media_root() && s.remote_import.is_none() {
             return Ok(());
         }
+        super::inputs::sweep(self)?;
         self.with_tx(|db| {
             let cache = Cache::new(s);
             cache.sweep(db, now_unix() - RESUME_SECONDS)?;
-            crate::media::purge_deleted(db, &crate::media::Local::new(s), &cache, 10_000)?;
+            if s.has_media_root() {
+                crate::media::purge_deleted(db, &crate::media::Local::new(s), &cache, 10_000)?;
+            }
             Ok(())
         })
     }
@@ -539,13 +584,17 @@ impl Jobs {
             }
             _ => {
                 limit_memory(s)?;
-                let media = open_import(
-                    s.import_root.as_deref(),
-                    job.file.as_deref().unwrap_or_default(),
-                    s.max_media_bytes,
-                )?;
+                let remote = job.remote()?;
+                let media = match &remote {
+                    Some(identity) => self.fetch_input(lease, &job, &key, identity)?.0,
+                    None => open_import(
+                        s.import_root.as_deref(),
+                        job.file.as_deref().unwrap_or_default(),
+                        s.max_media_bytes,
+                    )?,
+                };
                 let identity = file_identity(&media)?;
-                if identity != job.identity {
+                if remote.is_none() && identity != job.identity {
                     return Err(Error::runtime("Input changed"));
                 }
                 let input = media.try_clone().map_err(|_| Error::runtime(FAILED))?;
@@ -853,6 +902,7 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "FFMPEG_THREADS",
         "WORKER_NICE",
         "JOB_CPU_SECONDS",
+        "JOB_TIMEOUT",
         "JOB_MEMORY_MB",
         "MAX_MEDIA_BYTES",
         "MAX_MEDIA_SECONDS",
@@ -882,7 +932,7 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         // Read only when WHISPER_DEVICE=cuda, and passed to the binding alone.
         "LD_LIBRARY_PATH",
         "CUDA_VISIBLE_DEVICES",
-    ] {
+    ].into_iter().chain(crate::config::STORAGE_ENV.iter().copied()) {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -921,13 +971,21 @@ fn group_memory_kib(pid: u32) -> Result<u64> {
 
 pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
     // A worker that only downloads video for `watch_url` reads neither root.
-    let watches = settings.allow_url_video && settings.media_root.is_some();
-    if settings.import_root.is_none() && settings.audio_archive_root.is_none() && !watches {
+    let watches = settings.allow_url_video && settings.has_media_root();
+    if !settings.has_import_root() && settings.audio_archive_root.is_none() && !watches && settings.remote_media.is_none() {
         return Err(Error::validation(
             "The worker requires IMPORT_ROOT or AUDIO_ARCHIVE_ROOT, or MEDIA_ROOT with ALLOW_URL_VIDEO=1",
         ));
     }
     let jobs = Jobs::new(Store::open(None, settings)?);
+    if !once && jobs.store.settings.remote_media.is_some() {
+        // Network waits must never delay lease heartbeats or cancellation.
+        let store = jobs.store.clone();
+        thread::Builder::new().name("media-delivery".into()).spawn(move || loop {
+            let _ = crate::storage::outputs::drain(&store);
+            thread::sleep(Duration::from_secs(2));
+        }).map_err(|_| Error::runtime("Cannot start media delivery"))?;
+    }
     let mut active = Vec::new();
     let mut started = 0;
     // Downloads of jobs that will not resume are removed at start, after each
@@ -993,6 +1051,7 @@ pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
             }
         }
         if once && active.is_empty() {
+            crate::storage::outputs::drain(&jobs.store)?;
             return Ok(started);
         }
         thread::sleep(Duration::from_millis(if active.is_empty() {

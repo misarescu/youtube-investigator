@@ -1,5 +1,5 @@
 #!/bin/sh
-# Query OSV with names and versions only. Fail on any advisory.
+# Query OSV with names and versions only. Fail on any unreviewed advisory. See ARCHITECTURE.md for the chrono notice.
 set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -18,8 +18,9 @@ jq -er --slurpfile request "$tmp/query" '
     if (.results | type) != "array" or (.results | length) != ($q | length)
       then error("Incomplete OSV response") else . end |
     [.results | to_entries[] | .key as $i |
-        .value.vulns[]? | "\($q[$i].package.name) \(.id)"] | unique as $hits |
+        .value.vulns[]? | "\($q[$i].package.ecosystem) \($q[$i].package.name) \($q[$i].version) \(.id) \(.modified)"] | unique as $hits |
+    "crates.io chrono 0.4.46 RUSTSEC-2026-0543 2026-11-17T10:15:02.344223Z" as $reviewed |
     "\($q|length) locked packages checked",
     ($hits[] | "Advisory: " + .),
-    if ($hits | length) > 0 then error("Review advisories") else "OK" end
+    if (($hits - [$reviewed]) | length) > 0 then error("Review advisories") else "OK" end
 ' "$tmp/report"

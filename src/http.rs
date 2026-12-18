@@ -1,4 +1,4 @@
-//! Serving and request checks shared by the local API and the remote MCP endpoint.
+//! Shared HTTP client setup, serving and request checks.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -10,6 +10,30 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+
+/// reqwest's rustls-no-provider feature requires a process default before
+/// building any client. Concurrent first calls can race to install it.
+pub(crate) fn ensure_tls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[expect(
+            deprecated,
+            reason = "share ring with object_store despite its lack of post-quantum support"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+pub(crate) fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
+    ensure_tls_provider();
+    reqwest::blocking::Client::builder()
+}
+
+#[test]
+fn blocking_and_async_clients_share_a_tls_provider() {
+    let _blocking = blocking_client_builder().build().unwrap();
+    ensure_tls_provider();
+    let _asynchronous = reqwest::Client::builder().build().unwrap();
+}
 
 /// Simultaneous connections per server. Further peers wait in the kernel backlog.
 pub const MAX_CONNECTIONS: usize = 256;

@@ -11,12 +11,13 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
-use youtube_investigator::config::{ProviderKind, Settings};
+use youtube_investigator::config::{ProviderKind, RemoteRoot, Secret, Settings};
 use youtube_investigator::db::Store;
 use youtube_investigator::db::migrate::migrate;
 use youtube_investigator::evidence::{Acquisition, Provenance};
 use youtube_investigator::jobs::frames::{Kept, Reason};
 use youtube_investigator::jobs::ocr::TextPassage;
+use youtube_investigator::operations::{DiagnosticsRequest, diagnostics};
 use youtube_investigator::visual::{self, VisualRun};
 
 const VISUAL_REPLAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/contracts/v4-visual.json");
@@ -170,12 +171,24 @@ fn stdio_contract() {
             );
             assert_eq!(class["anyOf"][1]["type"], "null");
             assert!(job["required"].as_array().unwrap().contains(&json!("error_class")));
-            // Fields added in v1.6 are optional, so a speech job reads as it did.
             assert_eq!(job["properties"]["analysis"]["enum"], json!(["visual"]));
             assert_eq!(
-                job["properties"]["waiting"]["enum"],
-                json!(["waiting_for_cache", "waiting_for_download"])
+                job["properties"]["waiting"]["anyOf"][0]["enum"],
+                json!(["waiting_for_cache", "waiting_for_download", "waiting_for_upload"])
             );
+            assert_eq!(job["properties"]["waiting"]["anyOf"][1]["type"], "null");
+            let transfer = &job["properties"]["transfer"]["anyOf"];
+            assert_eq!(transfer[1]["type"], "null");
+            assert_eq!(
+                transfer[0]["required"],
+                json!(["phase", "bytes_done", "bytes_total"])
+            );
+            assert_eq!(transfer[0]["properties"]["phase"]["const"], "download");
+            assert_eq!(transfer[0]["additionalProperties"], false);
+            for bytes in ["bytes_done", "bytes_total"] {
+                assert_eq!(transfer[0]["properties"][bytes]["type"], "integer");
+                assert_eq!(transfer[0]["properties"][bytes]["minimum"], 0);
+            }
             assert_eq!(job["properties"]["input_kind"]["enum"][3], "url_video");
             let methods = json!(["faster-whisper", "video-frames"]);
             assert_eq!(job["properties"]["extraction_method"]["enum"], methods);
@@ -183,6 +196,7 @@ fn stdio_contract() {
             for optional in [
                 "analysis",
                 "waiting",
+                "transfer",
                 "visual_job",
                 "video_seconds",
                 "frames_sampled",
@@ -195,6 +209,19 @@ fn stdio_contract() {
                     assert!(job["properties"][optional]["description"].is_string(), "{optional}");
                 }
             }
+        }
+        if tool["name"] == "diagnostics" {
+            let storage = &tool["outputSchema"]["properties"]["storage"];
+            assert_eq!(storage["additionalProperties"], false);
+            assert_eq!(
+                storage["required"],
+                json!([
+                    "pending_uploads",
+                    "pending_deletions",
+                    "oldest_upload_seconds",
+                    "oldest_deletion_seconds"
+                ])
+            );
         }
         // A record of the picture has no decoded audio, so that field is no longer required.
         let acquisition = &tool["outputSchema"]["$defs"]["Acquisition"];
@@ -336,8 +363,85 @@ fn stdio_contract() {
 }
 
 #[test]
+fn schema16_jobs_and_storage_queues_survive_upgrade() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("workspace.db");
+    let db = Connection::open(&path).unwrap();
+    for sql in [
+        include_str!("../src/db/schema.sql"),
+        include_str!("../src/db/schema13.sql"),
+        include_str!("../src/db/schema14.sql"),
+        include_str!("../src/db/schema15.sql"),
+        include_str!("../src/db/schema16.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch(
+        "PRAGMA user_version=16;
+         INSERT INTO media_jobs(id,video,state,created,waiting)
+             VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','abcdefghijk','queued',1,'waiting_for_cache');
+         INSERT INTO job_subscribers(id,work_id,created,priority) SELECT id,id,created,0 FROM media_jobs;
+         INSERT INTO media_objects(root,key,sha256,bytes,kind,state,created) VALUES
+             ('media','private-local','h1',10,'frame','local','1970-01-01 00:00:00'),
+             ('media','private-remote','h2',20,'frame','remote','1970-01-01 00:00:01'),
+             ('media','private-old','h3',30,'frame','pending','1970-01-01T00:01:00.000000+00:00'),
+             ('media','private-new','h4',40,'frame','pending','1970-01-01 01:00:00');
+         INSERT INTO media_deletions(root,key,state,created) VALUES
+             ('media','private-first','local','1970-01-01 00:02:00'),
+             ('media','private-next','remote','1970-01-01 02:00:00'),
+             ('media','private-last','pending','1970-01-01 03:00:00');",
+    )
+    .unwrap();
+    let settings = Settings {
+        evidence_db: path,
+        remote_media: Some(RemoteRoot {
+            endpoint: "https://private-host.invalid".into(),
+            prefix: "private-prefix".into(),
+            bucket: Some("private-bucket".into()),
+            region: "private-region".into(),
+            path_style: true,
+            username: Secret::new("private-username"),
+            password: Secret::new("private-password"),
+        }),
+        ..Settings::default()
+    };
+    let store = Store::open(None, settings).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(),
+        17
+    );
+    let job = youtube_investigator::jobs::Jobs::new(store.clone())
+        .status("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .unwrap();
+    assert_eq!(job.waiting.as_deref(), Some("waiting_for_cache"));
+    assert!(job.transfer.is_none());
+
+    let read = |format: &str| diagnostics(&store, DiagnosticsRequest { format: format.into() }).unwrap();
+    let before = Timestamp::now().as_second();
+    let report = read("json");
+    let storage = &report["storage"];
+    assert_eq!(storage["pending_uploads"], 2);
+    assert_eq!(storage["pending_deletions"], 3);
+    let after = Timestamp::now().as_second();
+    for (field, created) in [("oldest_upload_seconds", 60), ("oldest_deletion_seconds", 120)] {
+        assert!((before..=after).contains(&(storage[field].as_i64().unwrap() + created)));
+    }
+    let metrics = read("prometheus");
+    let text = metrics["content"].as_str().unwrap();
+    assert!(text.contains("youtube_investigator_storage_pending_uploads 2\n"));
+    assert!(text.contains("youtube_investigator_storage_pending_deletions 3\n"));
+    assert!(!report.to_string().contains("private-") && !text.contains("private-"));
+
+    db.execute_batch("DELETE FROM media_objects; DELETE FROM media_deletions;").unwrap();
+    let empty = read("prometheus");
+    let text = empty["content"].as_str().unwrap();
+    assert!(text.contains("youtube_investigator_storage_oldest_upload_seconds 0\n"));
+    assert!(text.contains("youtube_investigator_storage_oldest_deletion_seconds 0\n"));
+}
+
+#[test]
 fn unsupported_databases_are_untouched() {
-    for version in [0, 1, 3, 10, 11, 12, 13, 14, 15, 16] {
+    for version in [0, 1, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE sources(id TEXT PRIMARY KEY, video TEXT, origin TEXT, added TEXT);
@@ -500,6 +604,21 @@ fn every_tool_answers_as_v1_5_0_beside_a_visual_source() {
         }
         if old && differs {
             continue;
+        }
+        if case["seed_transfer_jobs"] == true {
+            // Simulate two worker snapshots after the frozen empty-queue cases.
+            // No storage service, worker process or downloaded file is needed.
+            assert!(differs);
+            Connection::open(dir.path().join("workspace.db"))
+                .unwrap()
+                .execute_batch(
+                    "INSERT INTO media_jobs(id,video,state,created,analysis,waiting,transfer_done,transfer_total,lease_until,deadline)
+                     VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','abcdefghijk','queued',1,'visual','waiting_for_upload',NULL,NULL,NULL,NULL),
+                            ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','abcdefghijk','running',2,'speech',NULL,4096,16384,unixepoch()+3600,unixepoch()+3600);
+                     INSERT INTO job_subscribers(id,work_id,created,priority)
+                         SELECT id,id,created,0 FROM media_jobs;",
+                )
+                .unwrap();
         }
         let mut arguments = case["arguments"].clone();
         fill(&mut arguments, &held);

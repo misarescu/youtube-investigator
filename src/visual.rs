@@ -208,6 +208,9 @@ where
         })
         .and_then(|stored| {
             on_save(&db, &stored)?;
+            if store.settings.remote_media.is_some() {
+                crate::media::Cache::new(&store.settings).queue_outputs(&db, &stored.source_id)?;
+            }
             Ok(stored)
         });
         match saved {

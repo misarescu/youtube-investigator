@@ -1,4 +1,4 @@
-//! Samples the picture of a local video inside a worker attempt.
+//! Samples a pinned video descriptor inside a worker attempt.
 //!
 //! FFmpeg reads the pinned descriptor twice. The first run lists packets
 //! without opening a decoder. The second decodes one stretch of the recording
@@ -624,17 +624,23 @@ impl Jobs {
         };
         super::worker::limit_memory(s)?;
         let limit = usize::try_from(s.max_video_bytes).unwrap_or(usize::MAX);
-        let mut media = match &download {
-            Some(found) => url_video::open(s, &key, found).inspect_err(|_| self.discard_video(&key))?,
-            None => open_import(
+        let (mut media, verified_hash) = if let Some(found) = &download {
+            let file = url_video::open(s, &key, found).inspect_err(|_| self.discard_video(&key))?;
+            (file, None)
+        } else if let Some(remote) = job.remote()? {
+            let (file, hash) = self.fetch_input(lease, &job, &key, &remote)?;
+            (file, Some(hash))
+        } else {
+            let file = open_import(
                 s.import_root.as_deref(),
                 job.file.as_deref().unwrap_or_default(),
                 limit,
             )
-            .map_err(|_| Error::archive(UNAVAILABLE))?,
+            .map_err(|_| Error::archive(UNAVAILABLE))?;
+            (file, None)
         };
         let identity = file_identity(&media)?;
-        if download.is_none() && identity != job.identity {
+        if download.is_none() && verified_hash.is_none() && identity != job.identity {
             return Err(Error::archive(CHANGED));
         }
         let unchanged = |media: &File| -> Result<()> {
@@ -643,9 +649,13 @@ impl Jobs {
             }
             Ok(())
         };
-        let mut digest = Sha256::new();
-        io::copy(&mut media, &mut digest).map_err(|_| Error::archive(UNREADABLE))?;
-        let file_sha256 = hex::encode(digest.finalize());
+        let file_sha256 = if let Some(hash) = verified_hash {
+            hash
+        } else {
+            let mut digest = Sha256::new();
+            io::copy(&mut media, &mut digest).map_err(|_| Error::archive(UNREADABLE))?;
+            hex::encode(digest.finalize())
+        };
         let file_bytes = media.metadata().map_err(|_| Error::archive(UNREADABLE))?.len();
         if download.is_none() {
             let kept: bool = self.with_tx(|db| {
@@ -680,7 +690,9 @@ impl Jobs {
                 return Err(Error::archive(url_video::MISMATCH));
             }
             // The file has its real size now. The rest of what was held for it is free.
-            self.with_tx(|db| Cache::shrink(db, &key, self.cache_need(image_cap) + file_bytes))?;
+            self.with_tx(|db| {
+                Cache::shrink(db, &key, self.cache_need(image_cap) + self.video_need(file_bytes))
+            })?;
         }
         if !(duration > 0.0 && duration <= s.max_media_seconds as f64) {
             if download.is_some() {
@@ -727,7 +739,7 @@ impl Jobs {
             dir: cache.path(&stage_name)?,
             name: stage_name,
         };
-        let reserved = self.cache_need(image_cap);
+        let reserved = cap as u64 * super::STAGE_BYTES_PER_IMAGE;
         let mut progress = self.with_tx(|db| {
             db.execute(
                 "DELETE FROM job_chunks WHERE work_key=? AND plan<>?",
@@ -967,9 +979,16 @@ impl Jobs {
             let mut seen = BTreeSet::new();
             for frame in frames.iter().filter(|frame| seen.insert(frame.sha256.as_str())) {
                 let image = MediaKey::content(Kind::Frame, &frame.sha256)?;
+                if s.remote_media.is_some() {
+                    cache.stage_output(db, &image, frame.bytes, &key, now_unix())?;
+                }
                 if !known.exists([image.as_str()])? {
                     adding += frame.bytes;
                 }
+            }
+            if keeps_video && s.remote_media.is_some() {
+                let video = MediaKey::content(Kind::Video, &file_sha256)?;
+                cache.stage_output(db, &video, file_bytes, &key, now_unix())?;
             }
             if keeps_video && !known.exists([MediaKey::content(Kind::Video, &file_sha256)?.as_str()])? {
                 adding += file_bytes;

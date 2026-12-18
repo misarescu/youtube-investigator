@@ -44,6 +44,12 @@ impl From<CliMatch> for MatchMode {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum StorageCommand {
+    /// Probe configured remote roots without printing locations or credentials
+    Check,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ModelsCommand {
     /// Show the models this release can download, with size and license
     List,
@@ -354,6 +360,11 @@ pub enum Command {
         #[arg(long, default_value_t = 100)]
         limit: i64,
     },
+    /// Check the operator’s remote storage configuration
+    Storage {
+        #[command(subcommand)]
+        action: StorageCommand,
+    },
     /// List or download the pinned speech models for the worker
     Models {
         #[command(subcommand)]
@@ -368,11 +379,11 @@ pub enum Command {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(hide = true)]
     WorkerChild,
-    /// Queue authorized local media for transcription
+    /// Queue authorized media under IMPORT_ROOT for transcription
     SubmitJob {
         /// 11-character YouTube video ID or URL
         video: String,
-        /// Local media path under IMPORT_ROOT
+        /// Relative media key under IMPORT_ROOT
         file: String,
         /// Caller-supplied provenance label for the resulting source
         #[arg(long, required = true)]
@@ -786,6 +797,9 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 return Err(Error::validation("The worker requires Linux or macOS"));
             }
         }
+        Command::Storage { action: StorageCommand::Check } => {
+            return Ok(Some(crate::storage::check(&Settings::from_env()?)));
+        }
         Command::Models { action } => {
             return Ok(Some(match action {
                 ModelsCommand::List => crate::models::list(),
@@ -843,7 +857,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
     }
 
     let mut settings = Settings { local_paths: true, ..Settings::from_env()? };
-    if settings.import_root.is_none()
+    if !settings.has_import_root()
         && matches!(cli.command, Command::Ingest { .. } | Command::IngestBatch { .. })
     {
         settings.import_root = std::env::current_dir().ok();
@@ -1379,6 +1393,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         | Command::Remote
         | Command::Api { .. }
         | Command::Worker { .. }
+        | Command::Storage { .. }
         | Command::Models { .. } => unreachable!(),
     };
     Ok(Some(out))
