@@ -82,6 +82,7 @@ pub enum WordMode {
 
 /// Which transcripts of a video a read uses when captions and a local
 /// speech-recognition run both exist. Leaving it out reads every version.
+/// A version is a kind of speech source and never selects on-screen text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Version {
@@ -103,8 +104,10 @@ impl Version {
         }
     }
 
-    /// A condition on `sources s`. `Best` binds one text parameter, the current time.
-    pub fn condition(self) -> String {
+    /// A condition on speech sources. `Best` binds one text parameter, the
+    /// current time. Reads reach it through `source_condition`, which keeps it
+    /// away from visual sources.
+    fn condition(self) -> String {
         match self {
             Self::Asr => format!("s.extraction_method='{ASR_METHOD}'"),
             Self::Youtube => format!("s.extraction_method<>'{ASR_METHOD}'"),
@@ -114,6 +117,130 @@ impl Version {
                  AND (a.expires_at IS NULL OR a.expires_at>?)))"
             ),
         }
+    }
+}
+
+/// What a read returns: what was said, or what was read off the picture.
+/// Every read path separates the two with this type and builds no condition
+/// of its own. Left out, a read returns speech.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modality {
+    /// Captions, imported transcripts and speech recognition.
+    #[default]
+    Speech,
+    /// Text read off the picture.
+    Ocr,
+    /// What an agent recorded about a frame.
+    Notes,
+    /// On-screen text and notes.
+    Visual,
+    /// Speech and everything visual.
+    Any,
+}
+
+/// The modality an item carries when it is speech.
+pub const SPEECH: &str = "speech";
+/// The modality an on-screen text passage carries.
+pub const OCR: &str = "ocr";
+/// `sources.modality` of a source that holds what a video shows.
+pub const VISUAL_SOURCE: &str = "visual";
+
+pub const NOT_SPEECH: &str = "This source holds on-screen text, not speech. Read it with get_timeline, \
+     or pass modality to a tool that accepts it";
+pub const NOT_VISUAL: &str =
+    "This source holds speech, not on-screen text. Leave modality out to read it";
+
+impl Modality {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "speech" => Ok(Self::Speech),
+            "ocr" => Ok(Self::Ocr),
+            "notes" => Ok(Self::Notes),
+            "visual" => Ok(Self::Visual),
+            "any" => Ok(Self::Any),
+            _ => Err(Error::validation(
+                "Expected modality speech, ocr, notes, visual or any",
+            )),
+        }
+    }
+
+    /// Whether a source with this `sources.modality` can hold what is asked for.
+    pub fn accepts(self, source_modality: &str) -> bool {
+        match self {
+            Self::Speech => source_modality == SPEECH,
+            Self::Ocr | Self::Notes | Self::Visual => source_modality == VISUAL_SOURCE,
+            Self::Any => true,
+        }
+    }
+
+    /// The fixed error for a source this modality does not accept.
+    pub fn refusal(self) -> Error {
+        Error::validation(if self == Self::Speech { NOT_SPEECH } else { NOT_VISUAL })
+    }
+
+    /// Whether the caller asked for anything other than speech.
+    pub fn beyond_speech(self) -> bool {
+        self != Self::Speech
+    }
+
+    /// Whether passages read off the picture are asked for.
+    pub fn reads_text(self) -> bool {
+        matches!(self, Self::Ocr | Self::Visual | Self::Any)
+    }
+
+    /// Whether the notes agents wrote about frames are asked for.
+    pub fn reads_notes(self) -> bool {
+        matches!(self, Self::Notes | Self::Visual | Self::Any)
+    }
+
+    /// Whether an item with this modality is asked for. An item that names
+    /// none is speech.
+    pub fn holds(self, item: Option<&str>) -> bool {
+        let item = item.unwrap_or(SPEECH);
+        match self {
+            Self::Speech => item == SPEECH,
+            Self::Ocr => item == OCR,
+            Self::Notes => item == "notes",
+            Self::Visual => item != SPEECH,
+            Self::Any => true,
+        }
+    }
+
+    /// The condition on `sources s` for the sources whose passages are read.
+    /// Notes are not passages, so `notes` selects none.
+    pub fn sources(self) -> &'static str {
+        match self {
+            Self::Speech => "s.modality='speech'",
+            Self::Ocr | Self::Visual => "s.modality='visual'",
+            Self::Notes => "0",
+            Self::Any => "1",
+        }
+    }
+}
+
+/// A language filter keeps tagged passages only, and on-screen text has no
+/// tag. Say so when a search asks for both, so an empty page is not read as
+/// a video with nothing on screen.
+pub fn untagged_text_warning(language: Option<&str>, modality: Modality) -> Option<String> {
+    (language.is_some() && modality.reads_text()).then(|| {
+        "On-screen text has no language tag, so the language filter leaves it out".to_string()
+    })
+}
+
+/// The one condition on `sources s` that every passage read uses. A version
+/// narrows the speech sources and leaves visual sources as the modality has
+/// them. The flag says that one text parameter, the current time, follows.
+pub fn source_condition(modality: Modality, version: Option<Version>) -> (String, bool) {
+    let Some(version) = version else {
+        return (modality.sources().to_string(), false);
+    };
+    let stamped = version == Version::Best;
+    let speech = format!("({} AND {})", Modality::Speech.sources(), version.condition());
+    match modality {
+        Modality::Speech => (speech, stamped),
+        Modality::Any => (format!("({speech} OR {})", Modality::Visual.sources()), stamped),
+        Modality::Ocr | Modality::Notes | Modality::Visual => (modality.sources().to_string(), false),
     }
 }
 
@@ -1443,6 +1570,8 @@ pub struct SearchOptions<'a> {
     pub speakers: Option<&'a [String]>,
     /// Read one kind of transcript per video. `None` reads every version.
     pub version: Option<Version>,
+    /// Speech unless the caller asks for on-screen text.
+    pub modality: Modality,
 }
 
 /// The manual label of a passage, else the speaker recorded at ingestion.
@@ -1489,7 +1618,28 @@ pub struct SearchClause {
     pub matcher: Option<Matcher>,
 }
 
+/// What a query is matched against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// Stored passages, `passages p`, through `transcript_fts`.
+    Passages,
+    /// What agents wrote about frames, `frame_notes n`, through `note_fts`.
+    Notes,
+}
+
 pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<SearchClause> {
+    clause_for(query, opts, Target::Passages)
+}
+
+/// The same filters and query rules for `frame_notes n` joined to `sources s`.
+/// A note has no language tag, speaker or transcript version, so a language
+/// or speakers filter matches none and a version is not applied.
+pub fn note_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<SearchClause> {
+    clause_for(query, opts, Target::Notes)
+}
+
+fn clause_for(query: &str, opts: &SearchOptions<'_>, target: Target) -> Result<SearchClause> {
+    let notes = target == Target::Notes;
     let mut conditions: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
 
@@ -1538,18 +1688,30 @@ pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<Sear
     }
     if let Some(lang) = opts.language {
         let (lsql, lparams) = language_condition(lang)?;
-        conditions.push(lsql);
-        params.extend(lparams);
+        if notes {
+            conditions.push("0".into());
+        } else {
+            conditions.push(lsql);
+            params.extend(lparams);
+        }
     }
     if let Some(names) = opts.speakers {
         let names = speaker_candidates(names)?;
-        let marks = vec!["?"; names.len()].join(",");
-        conditions.push(format!("{EFFECTIVE_SPEAKER_SQL} IN ({marks})"));
-        params.extend(names);
+        if notes {
+            conditions.push("0".into());
+        } else {
+            let marks = vec!["?"; names.len()].join(",");
+            conditions.push(format!("{EFFECTIVE_SPEAKER_SQL} IN ({marks})"));
+            params.extend(names);
+        }
     }
-    if let Some(version) = opts.version {
-        conditions.push(version.condition());
-        if version == Version::Best {
+    if notes {
+        let wanted = if opts.modality.reads_notes() { Modality::Visual.sources() } else { "0" };
+        conditions.push(wanted.into());
+    } else {
+        let (sources, stamped) = source_condition(opts.modality, opts.version);
+        conditions.push(sources);
+        if stamped {
             params.push(crate::sources::iso_micros(crate::sources::now_utc()));
         }
     }
@@ -1561,24 +1723,37 @@ pub fn search_clause_parts(query: &str, opts: &SearchOptions<'_>) -> Result<Sear
         opts.accent_insensitive,
         opts.case_sensitive,
     )?;
-    let (join, order_sql, matcher) = if opts.fuzzy {
-        let m = build_fuzzy_matcher(&groups, opts.match_mode, opts.word_mode)?;
-        ("", "p.id", Some(m))
-    } else if opts.word_mode == WordMode::Substring {
-        let m = build_substring_matcher(&groups, opts.match_mode)?;
-        ("", "p.id", Some(m))
-    } else {
-        conditions.push("transcript_fts MATCH ?".into());
-        let (expr, m) = build_fts(&groups, opts.match_mode, opts.word_mode)?;
-        params.push(expr);
+    let (scan_order, index, index_join, index_order, text) = if notes {
         (
+            "n.id",
+            "note_fts MATCH ?",
+            "JOIN note_fts ON note_fts.rowid=n.id ",
+            "bm25(note_fts),n.id",
+            "matches_query(n.note)",
+        )
+    } else {
+        (
+            "p.id",
+            "transcript_fts MATCH ?",
             "JOIN transcript_fts ON transcript_fts.rowid=p.id ",
             "bm25(transcript_fts),p.id",
-            m,
+            "matches_query(p.text)",
         )
     };
+    let (join, order_sql, matcher) = if opts.fuzzy {
+        let m = build_fuzzy_matcher(&groups, opts.match_mode, opts.word_mode)?;
+        ("", scan_order, Some(m))
+    } else if opts.word_mode == WordMode::Substring {
+        let m = build_substring_matcher(&groups, opts.match_mode)?;
+        ("", scan_order, Some(m))
+    } else {
+        conditions.push(index.into());
+        let (expr, m) = build_fts(&groups, opts.match_mode, opts.word_mode)?;
+        params.push(expr);
+        (index_join, index_order, m)
+    };
     if matcher.is_some() {
-        conditions.push("matches_query(p.text)".into());
+        conditions.push(text.into());
     }
     let where_sql = conditions.join(" AND ");
     Ok(SearchClause {

@@ -104,6 +104,7 @@ pub struct Settings {
     pub max_reviews_per_actor: usize,
     pub max_runs_per_actor: usize,
     pub max_result_sets_per_actor: usize,
+    pub max_notes_per_actor: usize,
     pub audit_calls: bool,
     pub actor_requests_per_minute: usize,
     pub job_timeout: u64,
@@ -119,6 +120,11 @@ pub struct Settings {
     pub allow_url_audio: bool,
     /// Keep downloaded URL audio under `IMPORT_ROOT/url-audio` after its job ends.
     pub keep_audio: bool,
+    /// Operator opt-in for `watch_url`, which downloads one video stream with
+    /// yt-dlp. Separate from `allow_url_audio`: neither implies the other.
+    pub allow_url_video: bool,
+    /// Keep a downloaded URL video under `MEDIA_ROOT`, by reference, after its job ends.
+    pub keep_video: bool,
     /// The operator's proxy for the downloader process, as `scheme://host:port`.
     /// Nothing else uses it, and it is never stored, logged or returned.
     pub url_media_proxy: Option<Secret>,
@@ -131,6 +137,30 @@ pub struct Settings {
     pub chunk_overlap_seconds: u64,
     /// Where `models fetch` installs CTranslate2 model directories.
     pub model_dir: PathBuf,
+    /// The one directory the worker writes stored media to. Unset turns visual analysis off.
+    pub media_root: Option<PathBuf>,
+    /// The working cache. Unset places it beside the database.
+    pub media_cache_dir: Option<PathBuf>,
+    /// The most the working cache may hold, counting space promised to running jobs.
+    pub media_cache_max_bytes: u64,
+    /// The largest video file a visual job may read. Audio keeps `max_media_bytes`.
+    pub max_video_bytes: u64,
+    /// URL downloads a Pacific day, audio and video together. Zero turns them off.
+    pub url_media_daily_downloads: u64,
+    /// Bytes URL downloads may transfer in a Pacific day. Zero turns them off.
+    pub url_media_daily_bytes: u64,
+    /// The most stored frames and kept media may take under `MEDIA_ROOT`.
+    pub media_root_max_bytes: u64,
+    /// How often the picture is sampled when no cut is detected, in milliseconds.
+    pub ocr_interval_ms: u64,
+    /// Recognized lines below this confidence are left out. Zero keeps every line.
+    pub ocr_min_confidence: f64,
+    /// Processor threads the text recognition engine may use.
+    pub ocr_threads: usize,
+    /// Whether a read may answer with a path on this machine. Only the stdio
+    /// server and the CLI turn it on, because only their caller shares this
+    /// file system. It is not read from the environment.
+    pub local_paths: bool,
 }
 
 impl Default for Settings {
@@ -167,6 +197,7 @@ impl Default for Settings {
             max_reviews_per_actor: 10_000,
             max_runs_per_actor: 1_000,
             max_result_sets_per_actor: 1_000,
+            max_notes_per_actor: 10_000,
             audit_calls: false,
             actor_requests_per_minute: 0,
             job_timeout: 1800,
@@ -179,15 +210,30 @@ impl Default for Settings {
             read_timeout: 30,
             allow_url_audio: false,
             keep_audio: false,
+            allow_url_video: false,
+            keep_video: false,
             url_media_proxy: None,
             whisper_vad: true,
             whisper_device: WhisperDevice::Cpu,
             chunk_seconds: 600,
             chunk_overlap_seconds: 15,
             model_dir: PathBuf::from("models"),
+            media_root: None,
+            media_cache_dir: None,
+            media_cache_max_bytes: 20 * GIB,
+            max_video_bytes: GIB,
+            url_media_daily_downloads: 20,
+            url_media_daily_bytes: 5 * GIB,
+            media_root_max_bytes: 10 * GIB,
+            ocr_interval_ms: 2000,
+            ocr_min_confidence: 0.0,
+            ocr_threads: 2,
+            local_paths: false,
         }
     }
 }
+
+const GIB: u64 = 1024 * 1024 * 1024;
 
 fn env_nonempty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
@@ -394,6 +440,8 @@ impl Settings {
             parse_range_usize("MAX_RUNS_PER_ACTOR", s.max_runs_per_actor, 1, 1_000_000)?;
         s.max_result_sets_per_actor =
             parse_range_usize("MAX_RESULT_SETS_PER_ACTOR", s.max_result_sets_per_actor, 1, 10_000)?;
+        s.max_notes_per_actor =
+            parse_range_usize("MAX_NOTES_PER_ACTOR", s.max_notes_per_actor, 1, 1_000_000)?;
         s.audit_calls = parse_bool("AUDIT_CALLS", s.audit_calls)?;
         s.actor_requests_per_minute =
             parse_range_usize("ACTOR_REQUESTS_PER_MINUTE", s.actor_requests_per_minute, 0, 100_000)?;
@@ -423,6 +471,8 @@ impl Settings {
         s.read_timeout = parse_range_u64("READ_TIMEOUT", s.read_timeout, 1, 3600)?;
         s.allow_url_audio = parse_bool("ALLOW_URL_AUDIO", s.allow_url_audio)?;
         s.keep_audio = parse_bool("KEEP_AUDIO", s.keep_audio)?;
+        s.allow_url_video = parse_bool("ALLOW_URL_VIDEO", s.allow_url_video)?;
+        s.keep_video = parse_bool("KEEP_VIDEO", s.keep_video)?;
         s.url_media_proxy = env_nonempty("URL_MEDIA_PROXY")
             .map(|raw| validate_media_proxy(&raw))
             .transpose()?;
@@ -445,7 +495,47 @@ impl Settings {
         if let Some(dir) = env_nonempty("MODEL_DIR") {
             s.model_dir = PathBuf::from(dir);
         }
+        s.media_root = env_nonempty("MEDIA_ROOT").map(PathBuf::from);
+        s.media_cache_dir = env_nonempty("MEDIA_CACHE_DIR").map(PathBuf::from);
+        s.media_cache_max_bytes =
+            parse_range_u64("MEDIA_CACHE_MAX_BYTES", s.media_cache_max_bytes, GIB, 1024 * GIB)?;
+        s.max_video_bytes = parse_range_u64("MAX_VIDEO_BYTES", s.max_video_bytes, 1, 8 * GIB)?;
+        s.url_media_daily_downloads =
+            parse_range_u64("URL_MEDIA_DAILY_DOWNLOADS", s.url_media_daily_downloads, 0, 1000)?;
+        s.url_media_daily_bytes =
+            parse_range_u64("URL_MEDIA_DAILY_BYTES", s.url_media_daily_bytes, 0, 1024 * GIB)?;
+        s.media_root_max_bytes =
+            parse_range_u64("MEDIA_ROOT_MAX_BYTES", s.media_root_max_bytes, GIB, 1024 * GIB)?;
+        if let Some(raw) = env_nonempty("OCR_INTERVAL_SECONDS") {
+            let seconds: f64 = raw
+                .parse()
+                .map_err(|_| Error::validation("Invalid number for OCR_INTERVAL_SECONDS"))?;
+            if !(0.5..=30.0).contains(&seconds) {
+                return Err(Error::validation("OCR_INTERVAL_SECONDS out of range [0.5, 30]"));
+            }
+            s.ocr_interval_ms = (seconds * 1000.0).round() as u64;
+        }
+        if let Some(raw) = env_nonempty("OCR_MIN_CONFIDENCE") {
+            let floor: f64 = raw
+                .parse()
+                .map_err(|_| Error::validation("Invalid number for OCR_MIN_CONFIDENCE"))?;
+            if !(0.0..=1.0).contains(&floor) {
+                return Err(Error::validation("OCR_MIN_CONFIDENCE out of range [0, 1]"));
+            }
+            s.ocr_min_confidence = floor;
+        }
+        s.ocr_threads = parse_range_usize("OCR_THREADS", s.ocr_threads, 1, 32)?;
         Ok(s)
+    }
+
+    /// The working cache directory: `MEDIA_CACHE_DIR`, or `media-cache` beside the database.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.media_cache_dir.clone().unwrap_or_else(|| {
+            self.evidence_db
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""))
+                .join("media-cache")
+        })
     }
 
     pub fn provider_name(&self) -> &'static str {

@@ -1,6 +1,6 @@
 [package]
 name = "youtube-investigator"
-version = "1.5.1"
+version = "1.6.0"
 edition = "2024"
 # Locked dependencies need Rust 1.89 (uuid 1.29; icu_* need 1.88). CI builds on exactly this version.
 rust-version = "1.89"
@@ -24,6 +24,7 @@ path = "src/bin/yt_investigator_mcp.rs"
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 hex = "0.4"
@@ -31,6 +32,7 @@ httpdate = "1"
 # Both come with axum already. Named here to serve with a connection cap and header timeout.
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 jiff = { version = "1.1", default-features = false, features = ["std", "static"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }

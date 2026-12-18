@@ -73,7 +73,8 @@ impl DownloadFailure {
             }
             Self::OverLimit => {
                 "Video is over MAX_MEDIA_SECONDS or the size limit. Check its length against \
-                 MAX_MEDIA_SECONDS and the size of its stream against MAX_MEDIA_BYTES"
+                 MAX_MEDIA_SECONDS and the size of its stream against MAX_MEDIA_BYTES for audio \
+                 or MAX_VIDEO_BYTES for video"
             }
             Self::Other => {
                 "Download failed for another reason. Check the worker's network connection and \

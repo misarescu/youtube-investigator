@@ -10,17 +10,24 @@ use crate::db::migrate::migrate;
 use crate::db::readers::{PoolGuard, ReadConn, Readers, readers};
 use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{
-    ASR_METHOD, Acquisition, Chapter, Evidence, Provenance, Receipt, Segment, id_re, validate_chapters,
-    validate_source_id, version_id, video_id,
+    ASR_METHOD, Acquisition, Chapter, Evidence, Provenance, Receipt, Segment, id_re, name_modalities,
+    validate_chapters, validate_source_id, version_id, video_id,
 };
-use crate::search::{Matcher, SearchOptions, Version, search_clause, search_clause_parts};
+use crate::search::{
+    Matcher, Modality, OCR, SPEECH, SearchOptions, Version, search_clause, search_clause_parts,
+    source_condition,
+};
 use crate::sources::{self, ACTIVE};
 
-const SELECT_SQL: &str = "SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,\
+/// One passage row with its source. It binds the read time first.
+pub(crate) const SELECT_SQL: &str = "SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,\
     coalesce(p.language,s.language) language,s.languages,s.video,s.origin,s.added,s.channel,\
     s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition,\
     (SELECT l.speaker FROM speaker_labels l WHERE l.source_id=p.source_id AND l.ordinal=p.ordinal),\
-    (SELECT group_concat(f.flag) FROM passage_flags f WHERE f.source_id=p.source_id AND f.ordinal=p.ordinal) \
+    (SELECT group_concat(f.flag) FROM passage_flags f WHERE f.source_id=p.source_id AND f.ordinal=p.ordinal),\
+    s.modality,\
+    CASE WHEN s.modality<>'speech' THEN (SELECT k.frame FROM passage_frames k \
+    WHERE k.source_id=p.source_id AND k.ordinal=p.ordinal) END \
     FROM passages p JOIN sources s ON s.id=p.source_id AND (s.expires_at IS NULL OR s.expires_at>?) ";
 
 /// Create a missing database file readable by its owner alone. SQLite gives the
@@ -56,6 +63,7 @@ impl Store {
             path: db_path,
             pool,
         };
+        crate::media::prepare(&store.settings)?;
         let conn = store.connect()?;
         migrate(&conn)?;
         Ok(store)
@@ -343,6 +351,11 @@ impl Store {
             .get::<_, Option<String>>(21)?
             .map(|raw| raw.split(',').map(str::to_owned).collect())
             .unwrap_or_default();
+        // A passage of a visual source is text read off the picture.
+        let modality = (row.get::<_, String>(22)? != SPEECH).then(|| OCR.to_string());
+        let frame = row
+            .get::<_, Option<i64>>(23)?
+            .map(|ordinal| crate::visual::frame_citation(&source_id, ordinal));
 
         let video = if id_re().is_match(&raw_video) {
             raw_video
@@ -387,9 +400,14 @@ impl Store {
             verification_status: "unverified".to_string(),
             related_entities: Vec::new(),
             related_claims: Vec::new(),
+            modality,
+            frame,
         })
     }
 
+    /// `modality` is checked against any named source and decides whether
+    /// the items name theirs. The clause carries the condition that selects.
+    #[allow(clippy::too_many_arguments)]
     fn read_rows(
         &self,
         clause: &str,
@@ -399,13 +417,14 @@ impl Store {
         source_id: Option<&str>,
         source_ids: Option<&[String]>,
         matcher: Option<Matcher>,
+        modality: Modality,
     ) -> Result<Vec<Evidence>> {
         if !(1..=500).contains(&limit) || offset > 10_000_000 {
             return Err(Error::validation("Invalid page size or offset"));
         }
         let conn = self.read()?;
         let res = (|| -> Result<Vec<Evidence>> {
-            let stamp = sources::read_snapshot_sources(&conn, source_id, source_ids)?;
+            let stamp = sources::read_snapshot_sources(&conn, source_id, source_ids, modality)?;
             let has_matcher = matcher.is_some();
             if let Some(m) = matcher {
                 let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
@@ -429,7 +448,9 @@ impl Store {
             if has_matcher {
                 let _ = conn.remove_function("matches_query", 1);
             }
-            Ok(rows_res?)
+            let mut rows = rows_res?;
+            name_modalities(&mut rows, modality.beyond_speech());
+            Ok(rows)
         })();
         if res.is_err() {
             let _ = conn.remove_function("matches_query", 1);
@@ -460,6 +481,7 @@ impl Store {
             opts.source_id,
             opts.source_ids,
             matcher,
+            opts.modality,
         )
     }
 
@@ -476,6 +498,7 @@ impl Store {
         source_id: Option<&str>,
         source_ids: Option<&[String]>,
         matcher: Option<Matcher>,
+        modality: Modality,
     ) -> Result<(Vec<Evidence>, usize)> {
         if !(1..=100).contains(&limit) || offset > 10_000_000 {
             return Err(Error::validation("Invalid page size or offset"));
@@ -485,7 +508,7 @@ impl Store {
             if conn.is_autocommit() {
                 conn.execute_batch("BEGIN")?;
             }
-            let stamp = sources::read_snapshot_sources(&conn, source_id, source_ids)?;
+            let stamp = sources::read_snapshot_sources(&conn, source_id, source_ids, modality)?;
             let has_matcher = matcher.is_some();
             if let Some(m) = matcher {
                 let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
@@ -502,11 +525,12 @@ impl Store {
             paged.push(rusqlite::types::Value::Integer(offset as i64));
             let sql =
                 format!("{SELECT_SQL}{join}WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?");
-            let rows: Vec<Evidence> = {
+            let mut rows: Vec<Evidence> = {
                 let mut stmt = conn.prepare_cached(&sql)?;
                 let mapped = stmt.query_map(params_from_iter(paged.iter()), Self::row_to_evidence)?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>()?
             };
+            name_modalities(&mut rows, modality.beyond_speech());
             // A short first page already holds every match.
             let total = if offset == 0 && rows.len() < limit {
                 rows.len()
@@ -554,6 +578,7 @@ impl Store {
             opts.source_id,
             opts.source_ids,
             parts.matcher,
+            opts.modality,
         )
     }
 
@@ -571,6 +596,7 @@ impl Store {
             opts.source_id,
             opts.source_ids,
             matcher,
+            opts.modality,
         )
     }
 
@@ -592,7 +618,12 @@ impl Store {
             if conn.is_autocommit() {
                 conn.execute_batch("BEGIN")?;
             }
-            let stamp = sources::read_snapshot_sources(&conn, opts.source_id, opts.source_ids)?;
+            let stamp = sources::read_snapshot_sources(
+                &conn,
+                opts.source_id,
+                opts.source_ids,
+                opts.modality,
+            )?;
             let has_matcher = parts.matcher.is_some();
             if let Some(m) = parts.matcher {
                 let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
@@ -618,6 +649,7 @@ impl Store {
             };
             let truncated = rows.len() > 100;
             rows.truncate(100);
+            name_modalities(&mut rows, opts.modality.beyond_speech());
             let total = if truncated && count_total {
                 let count_sql = format!(
                     "SELECT count(*) FROM passages p JOIN sources s ON s.id=p.source_id \
@@ -661,7 +693,12 @@ impl Store {
             if conn.is_autocommit() {
                 conn.execute_batch("BEGIN")?;
             }
-            let stamp = sources::read_snapshot_sources(&conn, opts.source_id, opts.source_ids)?;
+            let stamp = sources::read_snapshot_sources(
+                &conn,
+                opts.source_id,
+                opts.source_ids,
+                opts.modality,
+            )?;
             let has_matcher = parts.matcher.is_some();
             if let Some(m) = parts.matcher {
                 let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
@@ -715,6 +752,7 @@ impl Store {
                     rows.push(ev);
                 }
             }
+            name_modalities(&mut rows, opts.modality.beyond_speech());
             Ok((rows, window_len, true_total, truncated))
         })();
         if res.is_err() {
@@ -723,6 +761,8 @@ impl Store {
         res
     }
 
+    /// The passages of one source that overlap an interval. The source must
+    /// hold the modality asked for.
     pub fn context(
         &self,
         source_id: &str,
@@ -730,6 +770,7 @@ impl Store {
         end: f64,
         limit: usize,
         offset: usize,
+        modality: Modality,
     ) -> Result<Vec<Evidence>> {
         if !start.is_finite() || !end.is_finite() || start < 0.0 || start >= end {
             return Err(Error::validation("Invalid time interval"));
@@ -741,13 +782,17 @@ impl Store {
             rusqlite::types::Value::Real(end),
         ];
         self.read_rows(
-            "WHERE s.id=? AND p.end>? AND p.start<? ORDER BY p.start,p.ordinal",
+            &format!(
+                "WHERE s.id=? AND p.end>? AND p.start<? AND {} ORDER BY p.start,p.ordinal",
+                modality.sources()
+            ),
             &params,
             limit,
             offset,
             Some(&sid),
             None,
             None,
+            modality,
         )
     }
 
@@ -759,6 +804,7 @@ impl Store {
         end: f64,
         limit: usize,
         offset: usize,
+        modality: Modality,
     ) -> Result<(Vec<Evidence>, usize)> {
         if !start.is_finite() || !end.is_finite() || start < 0.0 || start >= end {
             return Err(Error::validation("Invalid time interval"));
@@ -771,7 +817,7 @@ impl Store {
         ];
         self.read_page(
             "",
-            "s.id=? AND p.end>? AND p.start<?",
+            &format!("s.id=? AND p.end>? AND p.start<? AND {}", modality.sources()),
             "p.start,p.ordinal",
             &params,
             limit,
@@ -779,10 +825,12 @@ impl Store {
             Some(&sid),
             None,
             None,
+            modality,
         )
     }
 
-    /// A page of `transcript` with the number of passages in the source.
+    /// A page of `transcript` with the number of passages in the source. A
+    /// transcript is speech: a visual source is refused.
     pub fn transcript_page(
         &self,
         source_id: &str,
@@ -793,7 +841,7 @@ impl Store {
         let params = vec![rusqlite::types::Value::Text(sid.clone())];
         self.read_page(
             "",
-            "s.id=?",
+            &format!("s.id=? AND {}", Modality::Speech.sources()),
             "p.ordinal",
             &params,
             limit,
@@ -801,19 +849,20 @@ impl Store {
             Some(&sid),
             None,
             None,
+            Modality::Speech,
         )
     }
 
     /// The source a transcript read by video uses: the newest of the chosen
-    /// version. `Best` takes the newest speech-recognition run, else the newest source.
+    /// version. `Best` takes the newest speech-recognition run, else the newest
+    /// speech source. A visual source is never chosen.
     pub fn version_source(&self, video: &str, version: Version) -> Result<String> {
         let video = video_id(video)?;
-        let only = match version {
-            Version::Best => String::new(),
-            other => format!(" AND {}", other.condition()),
-        };
+        // `Best` is settled by the ordering below, so it needs no condition of its own.
+        let narrowed = (version != Version::Best).then_some(version);
+        let (only, _) = source_condition(Modality::Speech, narrowed);
         let sql = format!(
-            "SELECT s.id FROM sources s WHERE s.video=? AND {ACTIVE}{only} \
+            "SELECT s.id FROM sources s WHERE s.video=? AND {ACTIVE} AND {only} \
              ORDER BY s.extraction_method='{ASR_METHOD}' DESC,s.added DESC,s.id LIMIT 1"
         );
         let stamp = sources::iso_micros(sources::now_utc());
@@ -839,16 +888,19 @@ impl Store {
         let sid = validate_source_id(source_id)?;
         let params = vec![rusqlite::types::Value::Text(sid.clone())];
         self.read_rows(
-            "WHERE s.id=? ORDER BY p.ordinal",
+            &format!("WHERE s.id=? AND {} ORDER BY p.ordinal", Modality::Speech.sources()),
             &params,
             limit,
             offset,
             Some(&sid),
             None,
             None,
+            Modality::Speech,
         )
     }
 
+    /// One passage by citation, of any modality. On-screen text names its
+    /// modality and its frame.
     pub fn lookup(&self, evidence_id: &str) -> Result<Option<Evidence>> {
         let (sid, ordinal_str) = evidence_id
             .split_once(':')
@@ -867,11 +919,27 @@ impl Store {
             rusqlite::types::Value::Text(sid),
             rusqlite::types::Value::Integer(ord),
         ];
-        let mut rows =
-            self.read_rows("WHERE s.id=? AND p.ordinal=?", &params, 1, 0, None, None, None)?;
+        let mut rows = self.read_rows(
+            "WHERE s.id=? AND p.ordinal=?",
+            &params,
+            1,
+            0,
+            None,
+            None,
+            None,
+            Modality::Any,
+        )?;
+        // The caller named a citation and no modality: speech stays as it was.
+        if let Some(row) = rows.first_mut() {
+            if row.modality.as_deref() == Some(SPEECH) {
+                row.modality = None;
+            }
+        }
         Ok(rows.pop())
     }
 
+    /// Passages by citation, of any modality. Once one of them is on-screen
+    /// text, every item names its modality.
     pub fn resolve(&self, evidence_ids: &[String]) -> Result<Vec<Evidence>> {
         if evidence_ids.len() > 1000 {
             return Err(Error::validation("At most 1000 citations per batch"));
@@ -903,6 +971,7 @@ impl Store {
             }
             out.push(ev);
         }
+        name_modalities(&mut out, false);
         Ok(out)
     }
 

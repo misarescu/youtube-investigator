@@ -11,10 +11,12 @@ use unicode_normalization::UnicodeNormalization;
 use crate::db::Store;
 use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{
-    Evidence, JsonStyle, citation_re, format_decimal, format_json, set_id_re, source_url, validate_limit,
+    Citation, Evidence, JsonStyle, format_decimal, format_json, set_id_re, source_url, validate_limit,
     validate_offset, validate_source_id,
 };
+use crate::timeline::{FRAME, FrameRecord, frame_record};
 use crate::results::{json_size, load_set};
+use crate::search::SPEECH;
 use crate::sources;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -35,6 +37,10 @@ pub struct ExportRequest {
     pub max_bytes: usize,
     #[serde(default)]
     pub include_provenance: bool,
+    /// List the notes agents wrote on each cited frame. Left out by default:
+    /// a note is an agent's reading, not part of the source record.
+    #[serde(default)]
+    pub include_notes: bool,
 }
 
 fn default_format() -> String {
@@ -67,6 +73,12 @@ pub struct ReportCitation {
     pub context_after: Option<String>,
     #[serde(default)]
     pub accent_insensitive: Option<bool>,
+    /// The time of a cited frame, in seconds.
+    #[serde(default)]
+    pub time: Option<f64>,
+    /// The SHA-256 of a cited frame's image.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,14 +159,14 @@ fn safe_csv_cell(value: &Value) -> String {
 }
 
 fn render_csv(rows: &[Value]) -> Result<String> {
-    let keys: Vec<String> = {
-        let mut ks: Vec<String> = rows[0]
-            .as_object()
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default();
-        ks.sort();
-        ks
-    };
+    // Every record has the same keys, except that on-screen text adds its frame.
+    let keys: Vec<String> = rows
+        .iter()
+        .filter_map(Value::as_object)
+        .flat_map(|record| record.keys().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     // End every CSV record with CRLF.
     let mut wtr = csv::WriterBuilder::new()
         .quote_style(csv::QuoteStyle::Always)
@@ -204,8 +216,69 @@ fn xml_text_escape(s: &str) -> String {
     out
 }
 
+/// One exported record: a passage, or a frame named by its time and hash.
+struct Entry {
+    source_id: String,
+    heading: String,
+    timestamp_url: String,
+    /// What a report prints under the heading.
+    text: String,
+}
+
+impl Entry {
+    fn passage(row: &Evidence) -> Self {
+        // Text read off the picture is never presented as something said.
+        let kind = match row.modality.as_deref() {
+            None | Some(SPEECH) => "",
+            Some(_) => ", on-screen text",
+        };
+        Self {
+            source_id: row.source_id.clone(),
+            heading: format!(
+                "{} ({}–{} s{kind})",
+                row.evidence_id,
+                format_decimal(row.start),
+                format_decimal(row.end)
+            ),
+            timestamp_url: row.timestamp_url.clone(),
+            text: row.text.clone(),
+        }
+    }
+
+    fn frame(frame: &FrameRecord) -> Self {
+        Self {
+            source_id: frame.source_id.clone(),
+            heading: format!("{} ({} s, frame)", frame.evidence_id, format_decimal(frame.time)),
+            timestamp_url: frame.timestamp_url.clone(),
+            text: format!("Frame {}x{}, sha256 {}", frame.width, frame.height, frame.sha256),
+        }
+    }
+}
+
+/// A frame as an export lists it: its citation, time and hash. Never the
+/// image, and never where it is stored.
+fn frame_value(frame: &FrameRecord) -> Value {
+    json!({
+        "evidence_id": frame.evidence_id,
+        "modality": FRAME,
+        "source_id": frame.source_id,
+        "video_id": frame.video_id,
+        "source_url": frame.source_url,
+        "timestamp_url": frame.timestamp_url,
+        "time": frame.time,
+        "sha256": frame.sha256,
+        "bytes": frame.bytes,
+        "width": frame.width,
+        "height": frame.height,
+        "origin": frame.origin,
+        "extraction_method": frame.extraction_method,
+        "extracted_at": frame.extracted_at,
+        "verification_status": "unverified",
+    })
+}
+
 /// Source IDs are hex, so attributes need no escaping.
-fn render_graphml(rows: &[Evidence], row_vals: &[Value]) -> String {
+fn render_graphml(rows: &[Entry], row_vals: &[Value]) -> String {
     let mut out = String::from(
         "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\
          <key id=\"record\" for=\"node\" attr.name=\"record\" attr.type=\"string\" />\
@@ -241,7 +314,7 @@ fn render_graphml(rows: &[Evidence], row_vals: &[Value]) -> String {
 }
 
 fn render_report(
-    rows: &[Evidence],
+    rows: &[Entry],
     row_vals: &[Value],
     web: bool,
     include_provenance: bool,
@@ -257,12 +330,7 @@ fn render_report(
         vec![format!("# {title}\n")]
     };
     for (row, rv) in rows.iter().zip(row_vals.iter()) {
-        let heading = format!(
-            "{} ({}–{} s)",
-            row.evidence_id,
-            format_decimal(row.start),
-            format_decimal(row.end)
-        );
+        let heading = &row.heading;
         let url = &row.timestamp_url;
         if web {
             let mut details_map = rv.as_object().cloned().unwrap_or_default();
@@ -334,7 +402,8 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
         let mut seen = HashSet::new();
         let mut dedup = Vec::new();
         for cid in raw {
-            if !citation_re().is_match(&cid) {
+            // A passage or a frame. A saved set holds passages only.
+            if Citation::parse(&cid).is_none() {
                 return Err(Error::validation(EVIDENCE_ID_ERROR));
             }
             if seen.insert(cid.clone()) {
@@ -350,40 +419,117 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
     if page.is_empty() {
         return Err(Error::validation("No evidence to export at this offset"));
     }
-    let mut rows = store.resolve(page)?;
+    let passages: Vec<String> = page
+        .iter()
+        .filter(|cid| matches!(Citation::parse(cid), Some(Citation::Passage(..))))
+        .cloned()
+        .collect();
+    let mut resolved = if passages.is_empty() { Vec::new() } else { store.resolve(&passages)? };
     // A report reproduces the source record. Manual speaker labels and the
     // worker's quality flags are kept beside that record and stay out of it.
-    for row in &mut rows {
+    for row in &mut resolved {
         row.speaker_label = None;
         row.quality_flags.clear();
     }
-    let row_vals: Vec<Value> = rows
-        .iter()
-        .map(|r| serde_json::to_value(r).unwrap())
-        .collect();
+    // Frames cited on this page, directly or by the on-screen text read off
+    // them, by citation, time and hash.
+    let mut cited_frames: Vec<Value> = Vec::new();
+    let with_notes = req.include_notes;
+    let mut listed: HashSet<String> = HashSet::new();
+    let mut rows: Vec<Entry> = Vec::with_capacity(page.len());
+    let mut row_vals: Vec<Value> = Vec::with_capacity(page.len());
+    let mut cmap = Map::new();
+    {
+        let db = store.read()?;
+        db.execute_batch("BEGIN")?;
+        let stamp = sources::read_snapshot(&db, None)?;
+        let mut next_passage = resolved.iter();
+        for (index, cid) in page.iter().enumerate() {
+            let mut list = |frame: &FrameRecord| {
+                if listed.insert(frame.evidence_id.clone()) {
+                    let mut entry = json!({
+                        "evidence_id": frame.evidence_id,
+                        "time": frame.time,
+                        "sha256": frame.sha256,
+                    });
+                    if with_notes {
+                        entry["agent_notes"] = frame
+                            .notes
+                            .iter()
+                            .map(|note| {
+                                json!({
+                                    "note_id": note.note_id,
+                                    "actor": note.actor,
+                                    "created": note.created,
+                                    "note": note.note,
+                                    "origin": "agent-authored",
+                                    "verification_status": "unverified",
+                                })
+                            })
+                            .collect();
+                    }
+                    cited_frames.push(entry);
+                }
+            };
+            match Citation::parse(cid) {
+                Some(Citation::Frame(source_id, ordinal)) => {
+                    let frame = frame_record(&db, &stamp, source_id, ordinal)?
+                        .ok_or_else(|| Error::source_unavailable("Citation unavailable or expired"))?;
+                    list(&frame);
+                    cmap.insert(
+                        frame.evidence_id.clone(),
+                        json!({
+                            "index": index,
+                            "source_id": frame.source_id,
+                            "video_id": frame.video_id,
+                            "time": frame.time,
+                            "timestamp_url": frame.timestamp_url,
+                            "extracted_at": frame.extracted_at,
+                            "sha256": frame.sha256,
+                            "modality": FRAME,
+                        }),
+                    );
+                    rows.push(Entry::frame(&frame));
+                    row_vals.push(frame_value(&frame));
+                }
+                _ => {
+                    let Some(row) = next_passage.next() else {
+                        return Err(Error::runtime("Internal error"));
+                    };
+                    let mut entry = json!({
+                        "index": index,
+                        "source_id": row.source_id,
+                        "video_id": row.video_id,
+                        "start": row.start,
+                        "end": row.end,
+                        "timestamp_url": row.timestamp_url,
+                        "extracted_at": row.extracted_at,
+                        "text_sha256": sha256_hex(&row.text),
+                    });
+                    if let Some(modality) = &row.modality {
+                        entry["modality"] = json!(modality);
+                    }
+                    if let Some(cited) = &row.frame {
+                        entry["frame"] = json!(cited);
+                        if let Some(Citation::Frame(source_id, ordinal)) = Citation::parse(cited) {
+                            if let Some(frame) = frame_record(&db, &stamp, source_id, ordinal)? {
+                                list(&frame);
+                            }
+                        }
+                    }
+                    cmap.insert(row.evidence_id.clone(), entry);
+                    rows.push(Entry::passage(row));
+                    row_vals.push(serde_json::to_value(row).unwrap());
+                }
+            }
+        }
+    }
     let end_idx = offset + rows.len();
     let next_offset = if end_idx < ids.len() {
         Some(end_idx)
     } else {
         None
     };
-
-    let mut cmap = Map::new();
-    for (index, row) in rows.iter().enumerate() {
-        cmap.insert(
-            row.evidence_id.clone(),
-            json!({
-                "index": index,
-                "source_id": row.source_id,
-                "video_id": row.video_id,
-                "start": row.start,
-                "end": row.end,
-                "timestamp_url": row.timestamp_url,
-                "extracted_at": row.extracted_at,
-                "text_sha256": sha256_hex(&row.text),
-            }),
-        );
-    }
 
     let content = match req.format.as_str() {
         "json" => compact_sorted_json(&Value::Array(row_vals.clone())),
@@ -401,7 +547,8 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
                 .map(|r| format!("{}\n", compact_sorted_json(r)))
                 .collect();
             let cits_json = compact_sorted_json(&Value::Object(cmap.clone()));
-            let manifest = json!({
+            let frames_json = compact_sorted_json(&Value::Array(cited_frames.clone()));
+            let mut manifest = json!({
                 "schema": 1,
                 "format": req.format,
                 "count": rows.len(),
@@ -415,18 +562,21 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
                     "citations.json": sha256_hex(&cits_json),
                 },
             });
-            compact_sorted_json(&json!({
-                "manifest": manifest,
-                "files": {
-                    "evidence.jsonl": lines,
-                    "citations.json": cits_json,
-                }
-            }))
+            let mut files = json!({
+                "evidence.jsonl": lines,
+                "citations.json": cits_json,
+            });
+            // Listed only when the page cites a frame, so other bundles keep their bytes.
+            if !cited_frames.is_empty() {
+                manifest["sha256"]["frames.json"] = json!(sha256_hex(&frames_json));
+                files["frames.json"] = json!(frames_json);
+            }
+            compact_sorted_json(&json!({"manifest": manifest, "files": files}))
         }
         _ => unreachable!(),
     };
 
-    let result = json!({
+    let mut result = json!({
         "format": req.format,
         "count": rows.len(),
         "offset": offset,
@@ -438,6 +588,9 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
         "content": content,
         "sha256": sha256_hex(&content),
     });
+    if !cited_frames.is_empty() {
+        result["frames"] = Value::Array(cited_frames);
+    }
     if json_size(&result) > req.max_bytes {
         return Err(Error::validation(
             "Export exceeds max_bytes. Reduce limit or raise the byte budget",
@@ -463,6 +616,10 @@ fn validate_text(s: &str) -> Result<()> {
     Ok(())
 }
 
+pub const FRAME_FIELDS: &str =
+    "A frame citation is checked by time, sha256, source_id and timestamp_url. It has no quote, start, end or context";
+pub const PASSAGE_FIELDS: &str = "time and sha256 apply to a frame citation, source_id:fN";
+
 pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
     if req.claims.is_empty() || req.claims.len() > 100 {
         return Err(Error::validation("Expected 1–100 claims"));
@@ -477,8 +634,27 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
             return Err(Error::validation("At most 10 citations per claim"));
         }
         for cit in &claim.citations {
-            if !citation_re().is_match(&cit.evidence_id) {
-                return Err(Error::validation(EVIDENCE_ID_ERROR));
+            let frame = match Citation::parse(&cit.evidence_id) {
+                Some(Citation::Frame(..)) => true,
+                Some(Citation::Passage(..)) => false,
+                None => return Err(Error::validation(EVIDENCE_ID_ERROR)),
+            };
+            let of_passage = cit.quote.is_some()
+                || cit.start.is_some()
+                || cit.end.is_some()
+                || cit.context_before.is_some()
+                || cit.context_after.is_some();
+            if frame && of_passage {
+                return Err(Error::validation(FRAME_FIELDS));
+            }
+            if !frame && (cit.time.is_some() || cit.sha256.is_some()) {
+                return Err(Error::validation(PASSAGE_FIELDS));
+            }
+            if cit.time.is_some_and(|time| !time.is_finite() || !(0.0..=1e9).contains(&time)) {
+                return Err(Error::validation("Invalid time"));
+            }
+            if cit.sha256.as_deref().is_some_and(|hash| !crate::evidence::source_id_re().is_match(hash)) {
+                return Err(Error::validation("Invalid sha256: expected 64 lowercase hex characters"));
             }
             if let Some(ref sid) = cit.source_id {
                 validate_source_id(sid)?;
@@ -515,6 +691,12 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
         sources::ACTIVE
     );
     let mut stmt = db.prepare(&sql)?;
+    let frame_sql = format!(
+        "SELECT f.time,m.sha256,s.video FROM frames f JOIN sources s ON s.id=f.source_id \
+         JOIN media_objects m ON m.id=f.media_id WHERE f.source_id=? AND f.ordinal=? AND {}",
+        sources::ACTIVE
+    );
+    let mut frame_stmt = db.prepare(&frame_sql)?;
 
     let mut out_claims = Vec::with_capacity(req.claims.len());
     // Retain first-seen order using serde_json’s preserve_order feature.
@@ -524,6 +706,58 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
         let mut cit_results = Vec::with_capacity(claim.citations.len());
         let mut statuses: HashSet<&'static str> = HashSet::new();
         for cit in &claim.citations {
+            if let Some(Citation::Frame(src, frame)) = Citation::parse(&cit.evidence_id) {
+                // A frame is checked against what is stored: that it exists in
+                // an unexpired source, when it was shown and what its image hashes to.
+                let found: Option<(f64, String, String)> = frame_stmt
+                    .query_row(rusqlite::params![src, frame, &stamp], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .ok();
+                let Some((time, sha256, video)) = found else {
+                    statuses.insert("unavailable");
+                    cit_results.push(json!({
+                        "evidence_id": cit.evidence_id,
+                        "status": "unavailable",
+                        "mismatches": [],
+                    }));
+                    continue;
+                };
+                let ts_url = format!("{}&t={}s", source_url(&video)?, time.floor() as i64);
+                let mut checked: Vec<&'static str> = Vec::new();
+                let mut mismatches: Vec<Value> = Vec::new();
+                let mut check = |field: &'static str, expected: Value, supplied: Option<Value>| {
+                    if let Some(supplied) = supplied {
+                        checked.push(field);
+                        if supplied != expected {
+                            mismatches.push(json!({
+                                "field": field,
+                                "expected": expected,
+                                "supplied": supplied,
+                            }));
+                        }
+                    }
+                };
+                check("source_id", json!(src), cit.source_id.as_ref().map(|v| json!(v)));
+                check("time", json!(time), cit.time.map(|v| json!(v)));
+                check("sha256", json!(sha256), cit.sha256.as_ref().map(|v| json!(v)));
+                check("timestamp_url", json!(ts_url), cit.timestamp_url.as_ref().map(|v| json!(v)));
+                let status = if !mismatches.is_empty() {
+                    "mismatch"
+                } else if cit.sha256.is_some() {
+                    "frame_matched"
+                } else {
+                    "unverifiable"
+                };
+                statuses.insert(status);
+                cit_results.push(json!({
+                    "evidence_id": cit.evidence_id,
+                    "status": status,
+                    "checked": checked,
+                    "mismatches": mismatches,
+                }));
+                continue;
+            }
             let (src, ord_s) = cit.evidence_id.split_once(':').unwrap();
             let number: i64 = ord_s.parse().unwrap_or(0);
             let mut cues: HashMap<i64, (f64, f64, String, String, String)> = HashMap::new();
@@ -651,7 +885,7 @@ pub fn audit_citations(store: &Store, req: AuditRequest) -> Result<Value> {
             }
             cit_results.push(entry);
         }
-        let claim_status = ["unavailable", "mismatch", "unverifiable", "quote_matched"]
+        let claim_status = ["unavailable", "mismatch", "unverifiable", "quote_matched", "frame_matched"]
             .into_iter()
             .find(|s| statuses.contains(s))
             .unwrap_or("uncited");

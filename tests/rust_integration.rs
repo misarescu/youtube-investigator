@@ -60,7 +60,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
     let app = Investigator::new(s).unwrap();
 
     let tools = list_tools(None);
-    assert_eq!(tools.len(), 44);
+    assert_eq!(tools.len(), 49);
     let names: HashSet<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -106,6 +106,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
             language: None,
             speakers: None,
             version: None,
+            modality: None,
             sort: Default::default(),
             group_by: None,
             format: ResultFormat::Compact,
@@ -215,6 +216,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
                 offset: 0,
                 max_bytes: 2_097_152,
                 include_provenance: false,
+                include_notes: false,
             },
         )
         .unwrap();
@@ -235,6 +237,8 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
                     context_before: None,
                     context_after: None,
                     accent_insensitive: None,
+                    time: None,
+                    sha256: None,
                 }],
             }],
             accent_insensitive: false,
@@ -312,7 +316,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
         },
     )
     .unwrap();
-    assert_eq!(maint["backup"]["schema"], 15);
+    assert_eq!(maint["backup"]["schema"], 16);
     assert_eq!(maint["backup"]["fts"], "ok");
 
     let _ = measured(&app.store, "get_evidence", || Ok(json!({"ok": true}))).unwrap();
@@ -1441,11 +1445,11 @@ fn analyze_compact_dedup_exact_casefold_audit_findings_sources_investigations_ex
 
     // P3.20: Schema refusal names versions
     let newer_db = Connection::open_in_memory().unwrap();
-    newer_db.pragma_update(None, "user_version", 16).unwrap();
-    let msg16 = migrate(&newer_db).unwrap_err().to_string();
+    newer_db.pragma_update(None, "user_version", 17).unwrap();
+    let msg17 = migrate(&newer_db).unwrap_err().to_string();
     assert!(
-        msg16.contains("database schema 16 is newer than this binary supports (15)"),
-        "{msg16}"
+        msg17.contains("database schema 17 is newer than this binary supports (16)"),
+        "{msg17}"
     );
     let older_db = Connection::open_in_memory().unwrap();
     older_db.pragma_update(None, "user_version", 11).unwrap();
@@ -1610,12 +1614,15 @@ fn tool_annotations_mark_reads_and_only_reads_as_read_only() {
         "events",
         "export_evidence",
         "find_evidence",
+        "find_mismatches",
         "findings",
         "get_channel_videos",
         "get_comments",
         "get_context",
         "get_evidence",
+        "get_frame",
         "get_source",
+        "get_timeline",
         "get_transcript",
         "get_video_metadata",
         "investigation_status",
@@ -1642,6 +1649,7 @@ fn tool_annotations_mark_reads_and_only_reads_as_read_only() {
         "investigate",
         "label_speaker",
         "monitor",
+        "note_frame",
         "refresh_source",
         "resume_investigation",
         "retry_job",
@@ -1651,6 +1659,7 @@ fn tool_annotations_mark_reads_and_only_reads_as_read_only() {
         "submit_finding",
         "submit_job",
         "transcribe_url",
+        "watch_url",
     ]
     .into();
     let destructive: HashSet<&str> = [
@@ -1791,6 +1800,8 @@ fn speaker_labels_are_returned_filtered_and_kept_out_of_the_source_record() {
         ("get_source", &tool(&app, "get_source", json!({"source_id": sid}))),
     ] {
         let schema = &schemas.iter().find(|t| t["name"] == name).unwrap()["outputSchema"];
+        // get_evidence answers with a passage or with a frame, each closed.
+        let schema = if name == "get_evidence" { &schema["$defs"]["Passage"] } else { schema };
         assert_eq!(schema["additionalProperties"], false, "{name}");
         let body = reply["structuredContent"].as_object().unwrap();
         assert!(body.keys().any(|key| key.starts_with("speaker_label")), "{name}");

@@ -9,11 +9,13 @@ use uuid::Uuid;
 use crate::db::{Store, check_actor_limit};
 use crate::error::{Error, Result};
 use crate::evidence::{
-    Evidence, citation_re, set_id_re, validate_language, validate_source_id, video_id,
+    Evidence, citation_re, name_modalities, set_id_re, validate_language, validate_source_id,
+    video_id,
 };
 use crate::operations::record_savings;
 use crate::search::{
-    MatchMode, SearchAlternative, SearchOptions, Version, WordMode, acronym_warnings, speaker_candidates,
+    MatchMode, Modality, SPEECH, SearchAlternative, SearchOptions, Version, WordMode,
+    acronym_warnings, speaker_candidates, untagged_text_warning,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -93,6 +95,10 @@ pub struct ResultRequest {
     /// With `query`: read `asr`, `youtube` or `best` transcripts. Omitted reads all.
     #[serde(default)]
     pub version: Option<Version>,
+    /// With `query`: what to search, speech when omitted. With `set_id` or
+    /// `evidence_ids`: keep the items of this modality, every item when omitted.
+    #[serde(default)]
+    pub modality: Option<Modality>,
     #[serde(default)]
     pub sort: SortOrder,
     #[serde(default)]
@@ -350,6 +356,12 @@ pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
                     if !r.quality_flags.is_empty() {
                         item["quality_flags"] = json!(r.quality_flags);
                     }
+                    if let Some(modality) = &r.modality {
+                        item["modality"] = json!(modality);
+                    }
+                    if let Some(frame) = &r.frame {
+                        item["frame"] = json!(frame);
+                    }
                     item
                 })
                 .collect();
@@ -399,6 +411,20 @@ pub fn render(rows: &[Evidence], mode: ResultFormat) -> Map<String, Value> {
                     "quality_flags".into(),
                     rows.iter().map(|r| json!(r.quality_flags)).collect(),
                 );
+            }
+            // And for the modality: named for every item once the page holds
+            // anything other than speech, with the frame of each on-screen text.
+            if rows
+                .iter()
+                .any(|r| r.modality.as_deref().is_some_and(|m| m != SPEECH))
+            {
+                map.insert(
+                    "modality".into(),
+                    rows.iter()
+                        .map(|r| json!(r.modality.as_deref().unwrap_or(SPEECH)))
+                        .collect(),
+                );
+                map.insert("frames".into(), rows.iter().map(|r| json!(r.frame)).collect());
             }
         }
     }
@@ -586,10 +612,12 @@ pub(crate) fn research_results_with_lease(
             fuzzy: request.fuzzy,
             speakers: request.speakers.as_deref(),
             version: request.version,
+            modality: request.modality.unwrap_or_default(),
         };
         let (page_rows, window_len, total, trunc) =
             store.search_window_fast(q, &opts, request.limit, request.offset)?;
         warnings = acronym_warnings(q, request.alternatives.as_deref(), request.case_sensitive);
+        warnings.extend(untagged_text_warning(opts.language, opts.modality));
         let mut out = page_slice(
             &page_rows,
             window_len,
@@ -628,11 +656,13 @@ pub(crate) fn research_results_with_lease(
             fuzzy: request.fuzzy,
             speakers: request.speakers.as_deref(),
             version: request.version,
+            modality: request.modality.unwrap_or_default(),
         };
         let (hits, total_hits, trunc) =
             store.search_window_with_total(q, &opts, request.other_id.is_none())?;
         truncated = trunc;
         warnings = acronym_warnings(q, request.alternatives.as_deref(), request.case_sensitive);
+        warnings.extend(untagged_text_warning(opts.language, opts.modality));
         if request.other_id.is_none() {
             query_total = Some(total_hits);
             hits
@@ -686,6 +716,17 @@ pub(crate) fn research_results_with_lease(
                 effective.is_some_and(|name| names.contains(name))
             });
         }
+        // The caller named these citations, so on-screen text among them is
+        // kept unless a modality narrows them.
+        if let Some(modality) = request.modality {
+            rows.retain(|r| modality.holds(r.modality.as_deref()));
+        }
+    }
+    if request.modality == Some(Modality::Speech) {
+        // Asked for speech and nothing else: the items are what they always were.
+        rows.iter_mut().for_each(|r| r.modality = None);
+    } else {
+        name_modalities(&mut rows, request.modality.is_some());
     }
 
     match request.sort {

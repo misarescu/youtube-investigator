@@ -340,6 +340,14 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
         "url_media_proxy_configured".into(),
         json!(i64::from(store.settings.url_media_proxy.is_some())),
     );
+    // Today's URL downloads against the operator's caps, and stored media against its cap.
+    let downloads = crate::jobs::ledger::today(&db, now as i64)?;
+    values.insert("url_downloads_today".into(), json!(downloads.downloads));
+    values.insert("url_downloads_daily_limit".into(), json!(store.settings.url_media_daily_downloads));
+    values.insert("url_download_bytes_today".into(), json!(downloads.bytes));
+    values.insert("url_download_bytes_daily_limit".into(), json!(store.settings.url_media_daily_bytes));
+    values.insert("media_root_bytes".into(), json!(crate::media::stored_bytes(&db)?));
+    values.insert("media_root_max_bytes".into(), json!(store.settings.media_root_max_bytes));
     values.insert("worker_slots_used".into(), json!(slots_used));
     values.insert(
         "worker_utilization_ratio".into(),
@@ -493,7 +501,9 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
             successes and errors. Dictionary response bytes and net savings vs full items use \
             compact UTF-8 JSON, estimated at four bytes per token. Discovery counts accumulate \
             audited investigate responses including resumes. Gaps count reported coverage only. \
-            Provider units and search calls use the current Pacific day. Local usage counts retained \
+            Provider units, search calls and URL downloads use the current Pacific day. URL download \
+            counts include downloads that are queued and not yet started. Stored media is counted from \
+            its reference rows. Local usage counts retained \
             completed media jobs and live worker slots, without pricing or CPU-time estimates.",
     }))
 }

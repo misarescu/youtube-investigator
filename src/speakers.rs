@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{validate_origin, validate_source_id};
-use crate::search::validate_speaker;
-use crate::sources::{ACTIVE, iso_micros, now_utc};
+use crate::search::{Modality, validate_speaker};
+use crate::sources::read_snapshot_sources;
 
 fn label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -175,7 +175,15 @@ pub fn speaker_turns(store: &Store, req: SpeakerRequest) -> Result<Value> {
         .iter()
         .map(|t| t.end)
         .fold(f64::NEG_INFINITY, f64::max);
-    let rows = store.context(&req.source_id, req.turns[0].start, max_end, 201, 0)?;
+    // Turns are speech: a visual source is refused.
+    let rows = store.context(
+        &req.source_id,
+        req.turns[0].start,
+        max_end,
+        201,
+        0,
+        Modality::Speech,
+    )?;
     if rows.len() > 200 {
         return Err(Error::validation(
             "Time window exceeds 200 citations. Narrow the request",
@@ -324,15 +332,8 @@ pub fn label_speaker(store: &Store, req: LabelRequest, actor: &str) -> Result<Va
 
     let mut db = store.connect()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let stamp = iso_micros(now_utc());
-    let active: bool = tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM sources s WHERE s.id=? AND {ACTIVE})"),
-        rusqlite::params![&sid, &stamp],
-        |r| r.get(0),
-    )?;
-    if !active {
-        return Err(Error::source_unavailable("Source unavailable or expired"));
-    }
+    // A speaker is someone heard. On-screen text has none to label.
+    let stamp = read_snapshot_sources(&tx, Some(&sid), None, Modality::Speech)?;
     const OVERLAP: &str = "FROM passages p WHERE p.source_id=?1 AND p.end>?2 AND p.start<?3";
     let (passages, first, last): (i64, Option<i64>, Option<i64>) = tx.query_row(
         &format!("SELECT count(*),min(p.ordinal),max(p.ordinal) {OVERLAP}"),

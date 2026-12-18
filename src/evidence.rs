@@ -29,6 +29,36 @@ pub fn citation_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}:[1-9][0-9]{0,8}$").unwrap())
 }
 
+/// A frame of a visual source: `SOURCE_ID:f12`.
+pub fn frame_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}:f[1-9][0-9]{0,8}$").unwrap())
+}
+
+/// What a citation names. The text is the only thing that addresses a passage
+/// or a frame: no tool takes a path or a storage key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Citation<'a> {
+    /// `SOURCE_ID:12`, a passage of speech or of on-screen text.
+    Passage(&'a str, i64),
+    /// `SOURCE_ID:f12`, a stored frame.
+    Frame(&'a str, i64),
+}
+
+impl<'a> Citation<'a> {
+    /// A canonical citation of either kind, or nothing.
+    pub fn parse(text: &'a str) -> Option<Self> {
+        let (source, number) = text.split_once(':')?;
+        if citation_re().is_match(text) {
+            Some(Self::Passage(source, number.parse().ok()?))
+        } else if frame_re().is_match(text) {
+            Some(Self::Frame(source, number[1..].parse().ok()?))
+        } else {
+            None
+        }
+    }
+}
+
 pub fn set_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-f0-9]{32}$").unwrap())
@@ -266,7 +296,18 @@ pub struct Acquisition {
     #[serde(default = "default_acq_alignment")]
     pub alignment: String,
     pub video_duration_ms: i64,
+    /// Decoded audio samples. Left out of a record of the picture, which decodes none.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub decoded_samples_16khz: i64,
+    /// On a record of the picture: how many milliseconds later than the sound
+    /// the picture starts in the file, when that is more than 100. Frame times
+    /// already include it, so they share the zero of the speech in the same file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_offset_ms: Option<i64>,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 fn default_acq_method() -> String {
@@ -282,19 +323,36 @@ pub const URL_AUDIO_METHOD: &str = "url_audio";
 pub const URL_AUDIO_ALIGNMENT: &str = "platform_audio_stream";
 /// Speech recognition output, the `version="asr"` of a video.
 pub const ASR_METHOD: &str = "faster-whisper";
+/// The extraction method of a source made by sampling a video's picture.
+pub const VISUAL_METHOD: &str = "video-frames";
+/// The picture of a local video file, timed by the presentation timestamps of its video stream.
+pub const LOCAL_VIDEO_METHOD: &str = "local_video";
+pub const VIDEO_ALIGNMENT: &str = "video_stream";
+/// One video stream downloaded with yt-dlp for an operator who enabled `ALLOW_URL_VIDEO`.
+pub const URL_VIDEO_METHOD: &str = "url_video";
+/// Sound and picture that start further apart than this are not treated as starting together.
+pub const STREAM_OFFSET_MS: i64 = 100;
 
 impl Acquisition {
     pub fn validate(&self) -> Result<()> {
-        let known = matches!(
+        let picture = matches!(
+            (self.method.as_str(), self.alignment.as_str()),
+            (LOCAL_VIDEO_METHOD | URL_VIDEO_METHOD, VIDEO_ALIGNMENT)
+        );
+        let sound = matches!(
             (self.method.as_str(), self.alignment.as_str()),
             ("owner_archive", "owner_attested_zero_offset")
                 | (URL_AUDIO_METHOD, URL_AUDIO_ALIGNMENT)
         );
-        if !known
-            || !source_id_re().is_match(&self.sha256)
-            || self.video_duration_ms <= 0
-            || self.decoded_samples_16khz <= 0
-        {
+        let fits = if picture {
+            self.decoded_samples_16khz == 0
+                && self.stream_offset_ms.is_none_or(|offset| {
+                    offset.abs() > STREAM_OFFSET_MS && offset.abs() <= 86_400_000
+                })
+        } else {
+            sound && self.decoded_samples_16khz > 0 && self.stream_offset_ms.is_none()
+        };
+        if !fits || !source_id_re().is_match(&self.sha256) || self.video_duration_ms <= 0 {
             return Err(Error::validation("Invalid acquisition record"));
         }
         Ok(())
@@ -424,10 +482,16 @@ impl Provenance {
                 "video_duration_ms".into(),
                 Value::Number(acq.video_duration_ms.into()),
             );
-            a.insert(
-                "decoded_samples_16khz".into(),
-                Value::Number(acq.decoded_samples_16khz.into()),
-            );
+            // A record of the sound keeps exactly the fields it always had.
+            if acq.decoded_samples_16khz != 0 {
+                a.insert(
+                    "decoded_samples_16khz".into(),
+                    Value::Number(acq.decoded_samples_16khz.into()),
+                );
+            }
+            if let Some(offset) = acq.stream_offset_ms {
+                a.insert("stream_offset_ms".into(), Value::Number(offset.into()));
+            }
             map.insert("acquisition".into(), Value::Object(a));
         }
         map
@@ -486,6 +550,24 @@ pub struct Evidence {
     pub verification_status: String,
     pub related_entities: Vec<String>,
     pub related_claims: Vec<String>,
+    /// `speech`, or `ocr` for text read off the picture. Named on every item
+    /// once anything other than speech is on the page or was asked for, and
+    /// left out otherwise, so a page of speech serializes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    /// The frame an on-screen text passage first appeared on, as `SOURCE_ID:fN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+}
+
+/// Name the modality on every item once the caller asked for more than
+/// speech, or anything other than speech is among the items.
+pub fn name_modalities(rows: &mut [Evidence], asked: bool) {
+    if asked || rows.iter().any(|row| row.modality.is_some()) {
+        for row in rows {
+            row.modality.get_or_insert_with(|| "speech".to_string());
+        }
+    }
 }
 
 /// Use the shortest round-trip digits, `.0` on integral values, and

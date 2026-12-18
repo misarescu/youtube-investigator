@@ -24,6 +24,7 @@ use crate::investigations::Investigations;
 use crate::jobs::Jobs;
 use crate::parsers::{Format, detect_raw_format, is_youtube_transcript, parse_document, parse_document_with_warnings};
 use crate::providers::Provider;
+use crate::search::VISUAL_SOURCE;
 use crate::sources::Sources;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -341,6 +342,7 @@ pub fn verify_archive_pcm(
             alignment: "owner_attested_zero_offset".into(),
             video_duration_ms: entry.video_duration_ms,
             decoded_samples_16khz: samples,
+            stream_offset_ms: None,
         },
     ))
 }
@@ -846,6 +848,13 @@ impl Investigator {
 
     pub fn refresh_source(&self, source_id: &str) -> Result<Receipt> {
         let source = self.sources.inspect(source_id)?;
+        // A refresh re-reads captions or metadata into a new transcript. What a
+        // video shows is read again by a new visual job, never copied into one.
+        if source.modality.as_deref() == Some(VISUAL_SOURCE) {
+            return Err(Error::validation(
+                "Submit a new visual job to read this video's picture again",
+            ));
+        }
         let enriched = self.sources.is_enriched(source_id)?;
         if let Some(ref tid) = source.track_id {
             let is_fixture = source.extraction_method == "fixture";

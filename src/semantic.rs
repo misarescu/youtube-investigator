@@ -11,7 +11,9 @@ use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{validate_language, validate_source_id, video_id};
 use crate::imports::{metadata_stamp, open_import, read_open_import};
-use crate::search::{MatchMode, SearchAlternative, WordMode, fold_nfc, keywords, language_condition, words};
+use crate::search::{
+    MatchMode, Modality, SearchAlternative, WordMode, fold_nfc, keywords, language_condition, words,
+};
 use crate::sources;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -280,7 +282,11 @@ pub fn semantic_search(store: &Store, request: SemanticRequest) -> Result<Value>
     }
 
     // Candidate retrieval via pooled reader + fast bounded FTS5 range query (fixes 500x =M1 slowdown!)
-    let mut filters = vec![sources::ACTIVE.to_string()];
+    // Meaning is matched against what was said. On-screen text is left out.
+    let mut filters = vec![
+        sources::ACTIVE.to_string(),
+        Modality::Speech.sources().to_string(),
+    ];
     let mut params: Vec<String> = Vec::new();
     if let Some(ref sid) = request.source_id {
         validate_source_id(sid)?;
@@ -299,7 +305,12 @@ pub fn semantic_search(store: &Store, request: SemanticRequest) -> Result<Value>
 
     let (rows, lexical, partial) = {
         let conn = store.read()?;
-        let stamp = sources::read_snapshot(&conn, request.source_id.as_deref())?;
+        let stamp = sources::read_snapshot_sources(
+            &conn,
+            request.source_id.as_deref(),
+            None,
+            Modality::Speech,
+        )?;
         if conn.is_autocommit() {
             conn.execute_batch("BEGIN")?;
         }

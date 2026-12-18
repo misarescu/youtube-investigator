@@ -1,17 +1,115 @@
 //! Exercise the shipped stdio protocol with a fresh fictional workspace.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use jiff::Timestamp;
+use regex::Regex;
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+use youtube_investigator::config::{ProviderKind, Settings};
+use youtube_investigator::db::Store;
 use youtube_investigator::db::migrate::migrate;
+use youtube_investigator::evidence::{Acquisition, Provenance};
+use youtube_investigator::jobs::frames::{Kept, Reason};
+use youtube_investigator::jobs::ocr::TextPassage;
+use youtube_investigator::visual::{self, VisualRun};
+
+const VISUAL_REPLAY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/contracts/v4-visual.json");
+
+/// Put the replay's visual source into a workspace before any server opens it:
+/// frames of the fixture video with on-screen text that repeats the words the
+/// speech replay searches for. Returns its source ID.
+fn seed_visual_source(dir: &Path) -> String {
+    let replay: Value = serde_json::from_str(&fs::read_to_string(VISUAL_REPLAY).unwrap()).unwrap();
+    let spec = &replay["visual_source"];
+    let store = Store::open(
+        None,
+        Settings {
+            evidence_db: dir.join("workspace.db"),
+            media_root: Some(dir.join("media")),
+            youtube_provider: ProviderKind::Fixture,
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let stage = dir.join("stage");
+    fs::create_dir(&stage).unwrap();
+    let frames: Vec<Kept> = spec["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| {
+            let image = frame["image"].as_str().unwrap().as_bytes();
+            let sha256 = hex::encode(Sha256::digest(image));
+            fs::write(stage.join(&sha256), image).unwrap();
+            Kept {
+                time: frame["time"].as_f64().unwrap(),
+                sha256,
+                bytes: image.len() as u64,
+                width: 1280,
+                height: 720,
+                reason: Reason::Picture,
+            }
+        })
+        .collect();
+    let passages: Vec<TextPassage> = spec["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|passage| TextPassage {
+            start: passage["start"].as_f64().unwrap(),
+            end: passage["end"].as_f64().unwrap(),
+            text: passage["text"].as_str().unwrap().into(),
+            confidence: passage["confidence"].as_f64().unwrap(),
+            frame: frames[passage["frame"].as_u64().unwrap() as usize - 1].sha256.clone(),
+            boxes: vec![[[10, 10], [600, 10], [600, 60], [10, 60]]],
+        })
+        .collect();
+    let mut provenance = Provenance::new(spec["origin"].as_str().unwrap());
+    provenance.extraction_method = "video-frames".into();
+    provenance.model = Some("PP-OCRv6-small".into());
+    provenance.model_revision = Some("0".repeat(64));
+    provenance.acquisition = Some(Acquisition {
+        method: "local_video".into(),
+        sha256: "a".repeat(64),
+        alignment: "video_stream".into(),
+        video_duration_ms: 30_000,
+        decoded_samples_16khz: 0,
+        stream_offset_ms: None,
+    });
+    let stored = visual::save(
+        &store,
+        VisualRun {
+            video: spec["video"].as_str().unwrap(),
+            provenance,
+            sampling: json!({"interval_seconds": 2.0}),
+            frames: &frames,
+            passages: &passages,
+            chapters: &[],
+            enriched: false,
+            no_expiry: false,
+        },
+        |sha256: &str| fs::File::open(stage.join(sha256)),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert!(!stored.duplicate);
+    assert_eq!((stored.frames, stored.passages), (frames.len(), passages.len()));
+    assert_eq!(spec["source_id"], stored.source_id.as_str());
+    stored.source_id
+}
 
 #[test]
 fn stdio_contract() {
     let dir = tempdir().unwrap();
+    // The speech replay below is the one v1.5 shipped with. It runs beside a
+    // visual source and must not notice it.
+    let visual = seed_visual_source(dir.path());
     let mut server = Command::new(env!("CARGO_BIN_EXE_yt-investigator-mcp"))
         .env_clear()
         .env("EVIDENCE_DB", dir.path().join("workspace.db"))
@@ -50,8 +148,8 @@ fn stdio_contract() {
         // Every tool that returns a job advertises the download failure class.
         let job = match tool["name"].as_str().unwrap() {
             "list_jobs" => Some(&tool["outputSchema"]["$defs"]["Job"]),
-            "job_status" | "submit_job" | "acquire_audio" | "transcribe_url" | "cancel_job"
-            | "retry_job" => Some(&tool["outputSchema"]),
+            "job_status" | "submit_job" | "acquire_audio" | "transcribe_url" | "watch_url"
+            | "cancel_job" | "retry_job" => Some(&tool["outputSchema"]),
             _ => None,
         };
         if let Some(job) = job {
@@ -72,6 +170,47 @@ fn stdio_contract() {
             );
             assert_eq!(class["anyOf"][1]["type"], "null");
             assert!(job["required"].as_array().unwrap().contains(&json!("error_class")));
+            // Fields added in v1.6 are optional, so a speech job reads as it did.
+            assert_eq!(job["properties"]["analysis"]["enum"], json!(["visual"]));
+            assert_eq!(
+                job["properties"]["waiting"]["enum"],
+                json!(["waiting_for_cache", "waiting_for_download"])
+            );
+            assert_eq!(job["properties"]["input_kind"]["enum"][3], "url_video");
+            let methods = json!(["faster-whisper", "video-frames"]);
+            assert_eq!(job["properties"]["extraction_method"]["enum"], methods);
+            assert_eq!(job["properties"]["images_stored"]["maximum"], 600);
+            for optional in [
+                "analysis",
+                "waiting",
+                "visual_job",
+                "video_seconds",
+                "frames_sampled",
+                "images_stored",
+                "cap_reached",
+                "text_passages",
+            ] {
+                assert!(!job["required"].as_array().unwrap().contains(&json!(optional)));
+                if optional != "visual_job" {
+                    assert!(job["properties"][optional]["description"].is_string(), "{optional}");
+                }
+            }
+        }
+        // A record of the picture has no decoded audio, so that field is no longer required.
+        let acquisition = &tool["outputSchema"]["$defs"]["Acquisition"];
+        if acquisition.is_object() {
+            assert_eq!(acquisition["required"], json!(["sha256", "video_duration_ms"]));
+            assert_eq!(acquisition["properties"]["method"]["enum"][2], "local_video");
+            assert_eq!(acquisition["properties"]["stream_offset_ms"]["type"], "integer");
+            assert_eq!(acquisition["additionalProperties"], false);
+        }
+        if tool["name"] == "submit_job" {
+            let analysis = &tool["inputSchema"]["properties"]["analysis"];
+            assert_eq!(analysis["enum"], json!(["speech", "visual", "both"]));
+            assert_eq!(analysis["default"], "speech");
+            assert_eq!(tool["outputSchema"]["properties"]["visual_job"]["type"], "object");
+            let cap = &tool["inputSchema"]["properties"]["max_images"]["anyOf"][0];
+            assert_eq!((&cap["minimum"], &cap["maximum"]), (&json!(1), &json!(600)));
         }
         if tool["name"] == "find_evidence" {
             let channel = &tool["inputSchema"]["properties"]["channel"];
@@ -79,7 +218,7 @@ fn stdio_contract() {
             assert_eq!(channel["anyOf"][1]["type"], "null");
         }
     }
-    assert_eq!(names.len(), 44);
+    assert_eq!(names.len(), 49);
     for (alias, replacement) in [
         ("discover", "search_videos"),
         ("metadata", "get_video_metadata"),
@@ -167,11 +306,38 @@ fn stdio_contract() {
         hits[0]["evidence_id"],
         replay["calls"][6]["arguments"]["evidence_id"]
     );
+    // The slide says "doubled" too. The CLI finds it only when asked for
+    // on-screen text, and then says what it is and which frame showed it.
+    for hit in hits.as_array().unwrap() {
+        assert!(hit["source_id"] != visual.as_str() && hit.get("modality").is_none(), "{hit}");
+    }
+    let seen = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+        .env_clear()
+        .env("EVIDENCE_DB", dir.path().join("workspace.db"))
+        .env("YOUTUBE_PROVIDER", "fixture")
+        .args(["search", "doubled", "--modality", "ocr"])
+        .output()
+        .unwrap();
+    assert!(seen.status.success(), "{}", String::from_utf8_lossy(&seen.stderr));
+    let seen: Value = serde_json::from_slice(&seen.stdout).unwrap();
+    assert_eq!(seen.as_array().unwrap().len(), 1);
+    assert_eq!(seen[0]["evidence_id"], format!("{visual}:1"));
+    assert_eq!(seen[0]["modality"], "ocr");
+    assert_eq!(seen[0]["frame"], format!("{visual}:f1"));
+    let refused = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+        .env_clear()
+        .env("EVIDENCE_DB", dir.path().join("workspace.db"))
+        .env("YOUTUBE_PROVIDER", "fixture")
+        .args(["transcript", &visual])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("get_timeline"));
 }
 
 #[test]
 fn unsupported_databases_are_untouched() {
-    for version in [0, 1, 3, 10, 11, 12, 13, 14, 15] {
+    for version in [0, 1, 3, 10, 11, 12, 13, 14, 15, 16] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE sources(id TEXT PRIMARY KEY, video TEXT, origin TEXT, added TEXT);
@@ -192,5 +358,213 @@ fn unsupported_databases_are_untouched() {
                 .unwrap(),
             "fictional"
         );
+    }
+}
+
+/// Replace what differs from run to run and nothing else: random identifiers,
+/// the tool's own clock stamps, and the few fields that hold a time or a size
+/// on disk.
+fn settle(value: &mut Value, key: Option<&str>) {
+    thread_local! {
+        static ID: Regex = Regex::new("^[0-9a-f]{32}$").unwrap();
+        static STAMP: Regex =
+            Regex::new(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00").unwrap();
+    }
+    const CLOCK: [&str; 9] = [
+        "created",
+        "started",
+        "deadline",
+        "next_due",
+        "expires",
+        "day",
+        "storage_bytes",
+        "lease_until",
+        "finished",
+    ];
+    match value {
+        Value::Null | Value::Bool(_) => {}
+        Value::Number(_) | Value::String(_) if key.is_some_and(|k| CLOCK.contains(&k)) => {
+            *value = json!("<clock>");
+        }
+        Value::Number(_) => {}
+        // Where a frame is on this machine. The stdio test below opens it.
+        Value::String(text) if key == Some("path") => *text = "<path>".into(),
+        Value::String(text) => {
+            if ID.with(|id| id.is_match(text)) {
+                *text = "<id>".into();
+            } else {
+                *text = STAMP.with(|stamp| stamp.replace_all(text, "<time>").into_owned());
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| settle(item, key)),
+        Value::Object(fields) => {
+            for (name, field) in fields.iter_mut() {
+                settle(field, Some(name));
+            }
+        }
+    }
+}
+
+/// Fill `${name}` in an argument with a value an earlier call returned.
+fn fill(value: &mut Value, held: &HashMap<String, String>) {
+    match value {
+        Value::String(text) => {
+            for (name, kept) in held {
+                *text = text.replace(&format!("${{{name}}}"), kept);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| fill(item, held)),
+        Value::Object(fields) => fields.values_mut().for_each(|field| fill(field, held)),
+        _ => {}
+    }
+}
+
+/// `contracts/v4-visual.json` has at least one case for every tool, replayed
+/// against a workspace that holds a visual source beside the transcripts.
+///
+/// A case without `differs` was recorded from the v1.5.0 server on a workspace
+/// that had no visual source, so any difference from v1.5.0 fails here. A case
+/// with `differs` says why v1.5.0 could not have answered it: it passes an
+/// argument or a visual source ID that v1.5.0 did not have, or it reports on
+/// the whole workspace.
+///
+/// To record again, build the tag and run this test twice:
+/// `REPLAY_RECORD=v1.5.0 REPLAY_SERVER=<v1.5.0 yt-investigator-mcp>` writes
+/// the cases without `differs`, then `REPLAY_RECORD=current` writes the rest.
+#[test]
+fn every_tool_answers_as_v1_5_0_beside_a_visual_source() {
+    let mut replay: Value = serde_json::from_str(&fs::read_to_string(VISUAL_REPLAY).unwrap()).unwrap();
+    assert_eq!(replay["contract_version"], 4);
+    let record = std::env::var("REPLAY_RECORD").ok();
+    let old = record.as_deref() == Some("v1.5.0");
+    assert!(matches!(record.as_deref(), None | Some("v1.5.0" | "current")));
+    let binary = match std::env::var_os("REPLAY_SERVER") {
+        Some(path) if old => path,
+        _ => env!("CARGO_BIN_EXE_yt-investigator-mcp").into(),
+    };
+    let dir = tempdir().unwrap();
+    // v1.5.0 has no visual sources. Everything newer answers beside one.
+    if !old {
+        seed_visual_source(dir.path());
+    }
+    let mut server = Command::new(binary)
+        .env_clear()
+        .env("EVIDENCE_DB", dir.path().join("workspace.db"))
+        .env("YOUTUBE_PROVIDER", "fixture")
+        // Where the seeded frames are. v1.5.0 does not read it.
+        .env("MEDIA_ROOT", dir.path().join("media"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut id = 0;
+    let mut request = |method: &str, params: Value| {
+        id += 1;
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    };
+    request(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"offline","version":"1"}}),
+    );
+    let tools: Vec<String> = request("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect();
+
+    let mut held: HashMap<String, String> = HashMap::new();
+    // For each tool: how many cases v1.5.0 recorded, and how many it could not.
+    let mut cases: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (index, case) in replay["calls"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let name = case["name"].as_str().unwrap().to_string();
+        let differs = case.get("differs").is_some();
+        if differs {
+            assert!(case["differs"].as_str().is_some_and(|why| why.len() > 20), "{name}");
+        }
+        let count = cases.entry(name.clone()).or_default();
+        if differs {
+            count.1 += 1;
+        } else {
+            count.0 += 1;
+        }
+        if old && differs {
+            continue;
+        }
+        let mut arguments = case["arguments"].clone();
+        fill(&mut arguments, &held);
+        let reply = request("tools/call", json!({"name":name,"arguments":arguments}));
+        let failed = reply["isError"] == true;
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        let mut actual = if failed {
+            json!(text)
+        } else {
+            let structured = reply["structuredContent"].clone();
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), structured, "{name}");
+            structured
+        };
+        // Over stdio a frame comes with the path of its file, and the file
+        // is the image the record names.
+        if let Some(path) = actual.get("path").and_then(Value::as_str) {
+            let stored = fs::read(path).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(&stored)), actual["sha256"].as_str().unwrap(), "{name}");
+        }
+        if let Some(capture) = case.get("capture").and_then(Value::as_object) {
+            for (variable, pointer) in capture {
+                let kept = actual.pointer(pointer.as_str().unwrap()).and_then(Value::as_str);
+                held.insert(variable.clone(), kept.unwrap_or_else(|| panic!("{name}: {actual}")).into());
+            }
+        }
+        settle(&mut actual, None);
+        let field = if failed { "text" } else { "structuredContent" };
+        if record.is_some() && differs != old {
+            let fields = case.as_object_mut().unwrap();
+            fields.remove("text");
+            fields.remove("structuredContent");
+            fields.insert("isError".into(), json!(failed));
+            fields.insert(field.into(), actual);
+        } else {
+            assert_eq!(case["isError"], failed, "case {index} {name}: {actual}");
+            assert_eq!(case[field], actual, "case {index} {name}");
+        }
+    }
+    drop(input);
+    assert!(server.wait().unwrap().success());
+
+    // Every tool has a case, and only tools that report on the whole
+    // workspace lack one recorded from v1.5.0.
+    if !old {
+        let mut unrecorded = Vec::new();
+        for tool in &tools {
+            let (same, different) = cases.get(tool).copied().unwrap_or_default();
+            assert!(same + different > 0, "{tool} has no case");
+            if same == 0 {
+                unrecorded.push(tool.as_str());
+            }
+        }
+        unrecorded.sort_unstable();
+        let mut excused: Vec<&str> = replay["only_differs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        excused.sort_unstable();
+        assert_eq!(unrecorded, excused);
+    }
+    if record.is_some() {
+        let mut out = serde_json::to_string_pretty(&replay).unwrap();
+        out.push('\n');
+        fs::write(VISUAL_REPLAY, out).unwrap();
     }
 }

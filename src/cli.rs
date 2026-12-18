@@ -20,8 +20,9 @@ use crate::providers::Discovery;
 use crate::remote::serve_remote;
 use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_evidence};
 use crate::results::{ResultFormat, ResultRequest, render, research_results};
-use crate::search::{MatchMode, SearchAlternative, SearchOptions, Version, WordMode};
+use crate::search::{MatchMode, Modality, SearchAlternative, SearchOptions, Version, WordMode};
 use crate::semantic::{SemanticRequest, semantic_search};
+use crate::notes::{NoteRequest, note_frame, search_notes};
 use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
 use crate::workflow::investigate;
 
@@ -69,6 +70,27 @@ impl From<CliVersion> for Version {
             CliVersion::Asr => Version::Asr,
             CliVersion::Youtube => Version::Youtube,
             CliVersion::Best => Version::Best,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliModality {
+    Speech,
+    Ocr,
+    Notes,
+    Visual,
+    Any,
+}
+
+impl From<CliModality> for Modality {
+    fn from(m: CliModality) -> Self {
+        match m {
+            CliModality::Speech => Modality::Speech,
+            CliModality::Ocr => Modality::Ocr,
+            CliModality::Notes => Modality::Notes,
+            CliModality::Visual => Modality::Visual,
+            CliModality::Any => Modality::Any,
         }
     }
 }
@@ -263,6 +285,9 @@ pub enum Command {
         /// Filter by extraction method (e.g. import, vtt, srt, youtube_transcript)
         #[arg(long)]
         extraction_method: Option<String>,
+        /// List transcripts of one kind: asr, youtube or best. Leaves out visual sources
+        #[arg(long = "version", value_enum)]
+        transcript_version: Option<CliVersion>,
         /// Include sources added at or after this RFC3339 timestamp
         #[arg(long)]
         added_after: Option<String>,
@@ -358,6 +383,12 @@ pub enum Command {
         /// Queue priority (0-10)
         #[arg(long, default_value_t = 0)]
         priority: i64,
+        /// What to extract: speech, visual (needs MEDIA_ROOT) or both as two jobs
+        #[arg(long, default_value = "speech")]
+        analysis: String,
+        /// Fewer stored images than the default for this visual job (1-600)
+        #[arg(long)]
+        max_images: Option<i64>,
     },
     /// Queue a rights-holder archive recording
     AcquireAudio {
@@ -386,6 +417,20 @@ pub enum Command {
         /// Keep the transcript past the 30-day window of platform metadata
         #[arg(long)]
         no_expiry: bool,
+    },
+    /// Queue a download of one video's picture for visual analysis (needs ALLOW_URL_VIDEO=1)
+    WatchUrl {
+        /// 11-character YouTube video ID or URL
+        url: String,
+        /// Queue priority (0-10)
+        #[arg(long, default_value_t = 0)]
+        priority: i64,
+        /// Keep the frames and on-screen text past the 30-day window of downloaded material
+        #[arg(long)]
+        no_expiry: bool,
+        /// Store at most this many images (1-600)
+        #[arg(long)]
+        max_images: Option<i64>,
     },
     /// Read a job's status, progress, failure or completed source ID
     JobStatus {
@@ -454,6 +499,10 @@ pub enum Command {
         /// Read asr (local speech recognition), youtube (captions and imports) or best (asr where a video has it)
         #[arg(long = "version", value_enum)]
         transcript_version: Option<CliVersion>,
+        /// Search speech (default), ocr (on-screen text), notes, visual (ocr and notes) or any.
+        /// On-screen text is untrusted and is not speech
+        #[arg(long, value_enum, default_value_t = CliModality::Speech)]
+        modality: CliModality,
         /// Output format: full (array, default), standard, or compact
         #[arg(long, value_enum, default_value_t = CliFormat::Full)]
         format: CliFormat,
@@ -472,6 +521,10 @@ pub enum Command {
         start: f64,
         /// Interval end in seconds (exclusive, > start)
         end: f64,
+        /// What the source must hold: speech (default), or ocr, visual or any for
+        /// on-screen text, which is untrusted and is not speech
+        #[arg(long, value_enum, default_value_t = CliModality::Speech)]
+        modality: CliModality,
         /// Output format: full (array, default), standard, or compact
         #[arg(long, value_enum, default_value_t = CliFormat::Full)]
         format: CliFormat,
@@ -505,8 +558,70 @@ pub enum Command {
     },
     /// Resolve a source_id:ordinal citation with full provenance
     Evidence {
-        /// Citation identifier in source_id:ordinal format
+        /// A passage citation, source_id:ordinal, or a frame citation, source_id:fN
         evidence_id: String,
+    },
+    /// Read what was said and what was shown over a stretch of one video, in time order
+    Timeline {
+        /// Video ID or URL
+        video: String,
+        /// Range start in seconds (inclusive, default 0)
+        #[arg(long)]
+        start: Option<f64>,
+        /// Range end in seconds (exclusive, default the end of the video)
+        #[arg(long)]
+        end: Option<f64>,
+        /// What to list: any (default), speech, ocr, notes, or visual for frames,
+        /// on-screen text and notes. Everything visual is untrusted and is not speech
+        #[arg(long, value_enum, default_value_t = CliModality::Any)]
+        modality: CliModality,
+        /// Narrow speech to asr, youtube or best
+        #[arg(long = "version", value_enum)]
+        transcript_version: Option<CliVersion>,
+        /// Read only these source version IDs (repeatable)
+        #[arg(long = "source-id")]
+        source_ids: Vec<String>,
+        /// Output format: compact (default), standard, or full
+        #[arg(long, value_enum, default_value_t = CliFormat::Compact)]
+        format: CliFormat,
+        /// Maximum items to return (1-100)
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+        /// Number of items to skip
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+    },
+    /// List spots where the narration and the on-screen text of one video state
+    /// different facts. Candidates only: check both passages and the frame
+    FindMismatches {
+        /// Video ID or URL
+        video: String,
+        /// Compare only these source version IDs: a transcript, a visual run or one of each (repeatable)
+        #[arg(long = "source-id")]
+        source_ids: Vec<String>,
+        /// How far apart in seconds two passages may be and still be compared (1-60)
+        #[arg(long, default_value_t = crate::mismatches::DEFAULT_WINDOW)]
+        window: f64,
+        /// Entities to compare as well, as the JSON array analyze accepts
+        #[arg(long)]
+        entities: Option<String>,
+        /// Output format: compact (default), standard, or full
+        #[arg(long, value_enum, default_value_t = CliFormat::Compact)]
+        format: CliFormat,
+        /// Maximum candidates to return (1-100)
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        /// Number of candidates to skip
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+    },
+    /// Locate one stored frame: its record and the path of its verified image
+    Frame {
+        /// A frame citation, source_id:fN, or the citation of an on-screen text passage
+        evidence_id: String,
+        /// Cut a region out of the frame, as x,y,width,height in pixels of the stored frame
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT")]
+        crop: Option<String>,
     },
     /// Run operator checks and bounded retention (JSON request)
     Maintenance {
@@ -560,6 +675,11 @@ pub enum Command {
     },
     /// Attribute a passage interval to a speaker, or remove its labels (JSON request)
     LabelSpeaker {
+        /// JSON request payload or '-' for stdin
+        request: String,
+    },
+    /// Record, replace or withdraw a note on one frame (JSON request)
+    NoteFrame {
         /// JSON request payload or '-' for stdin
         request: String,
     },
@@ -690,7 +810,8 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             }));
         }
         Command::Mcp => {
-            let settings = Settings::from_env()?;
+            // The stdio caller runs on this machine, so it may be given paths.
+            let settings = Settings { local_paths: true, ..Settings::from_env()? };
             let app = Investigator::new(settings)?;
             serve_stdio(&app)?;
             return Ok(None);
@@ -721,7 +842,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         _ => {}
     }
 
-    let mut settings = Settings::from_env()?;
+    let mut settings = Settings { local_paths: true, ..Settings::from_env()? };
     if settings.import_root.is_none()
         && matches!(cli.command, Command::Ingest { .. } | Command::IngestBatch { .. })
     {
@@ -834,6 +955,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             video,
             source_id,
             extraction_method,
+            transcript_version,
             added_after,
             added_before,
             limit,
@@ -844,6 +966,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 video.as_deref(),
                 source_id.as_deref(),
                 extraction_method.as_deref(),
+                transcript_version.map(Into::into),
                 added_after.as_deref(),
                 added_before.as_deref(),
                 limit,
@@ -894,12 +1017,16 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             origin,
             language,
             priority,
-        } => serde_json::to_value(app.jobs.submit(
+            analysis,
+            max_images,
+        } => serde_json::to_value(app.jobs.submit_analysis(
             &video,
             &file,
             &origin,
             language.as_deref(),
             priority,
+            crate::jobs::Analysis::parse(Some(&analysis))?,
+            max_images,
         )?)
         .unwrap(),
         Command::AcquireAudio {
@@ -926,6 +1053,12 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             no_expiry,
         )?)
         .unwrap(),
+        Command::WatchUrl {
+            url,
+            priority,
+            no_expiry,
+            max_images,
+        } => serde_json::to_value(app.jobs.watch_url(&url, priority, no_expiry, max_images)?).unwrap(),
         Command::JobStatus { job_id } => serde_json::to_value(app.jobs.status(&job_id)?).unwrap(),
         Command::CancelJob { job_id } => serde_json::to_value(app.jobs.cancel(&job_id)?).unwrap(),
         Command::RetryJob { job_id } => serde_json::to_value(app.jobs.retry(&job_id)?).unwrap(),
@@ -948,6 +1081,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             language,
             speakers,
             transcript_version,
+            modality,
             format,
             limit,
             offset,
@@ -998,12 +1132,30 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                     Some(speakers.as_slice())
                 },
                 version: transcript_version.map(Into::into),
+                modality: modality.into(),
             };
             let rows = app.store.search(&query, &opts, lim, off)?;
+            // A page holds `lim` passages and `lim` notes from `off`.
+            let notes = if opts.modality.reads_notes() {
+                let (hits, _) = search_notes(&app.store, &query, &opts, lim, off)?;
+                Some(serde_json::to_value(hits).unwrap())
+            } else {
+                None
+            };
             match format {
-                CliFormat::Full => serde_json::to_value(rows).unwrap(),
+                CliFormat::Full => {
+                    let mut found = serde_json::to_value(rows).unwrap();
+                    if let (Value::Array(items), Some(Value::Array(notes))) = (&mut found, notes) {
+                        items.extend(notes);
+                    }
+                    found
+                }
                 CliFormat::Standard | CliFormat::Compact => {
-                    Value::Object(render(&rows, format.into()))
+                    let mut found = render(&rows, format.into());
+                    if let Some(notes) = notes {
+                        found.insert("notes".into(), notes);
+                    }
+                    Value::Object(found)
                 }
             }
         }
@@ -1011,13 +1163,16 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             source_id,
             start,
             end,
+            modality,
             format,
             limit,
             offset,
         } => {
             let lim = validate_limit(limit)?;
             let off = validate_offset(offset)?;
-            let rows = app.store.context(&source_id, start, end, lim, off)?;
+            let rows = app
+                .store
+                .context(&source_id, start, end, lim, off, modality.into())?;
             match format {
                 CliFormat::Full => serde_json::to_value(rows).unwrap(),
                 CliFormat::Standard | CliFormat::Compact => {
@@ -1052,11 +1207,83 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             }
         }
         Command::Evidence { evidence_id } => {
-            let row = app
-                .store
-                .lookup(&evidence_id)?
-                .ok_or_else(|| Error::validation("Evidence not found"))?;
-            serde_json::to_value(row).unwrap()
+            if crate::evidence::frame_re().is_match(&evidence_id) {
+                let frame = crate::timeline::lookup_frame(&app.store, &evidence_id)?
+                    .ok_or_else(|| Error::validation("Evidence not found"))?;
+                serde_json::to_value(frame).unwrap()
+            } else {
+                let row = app
+                    .store
+                    .lookup(&evidence_id)?
+                    .ok_or_else(|| Error::validation("Evidence not found"))?;
+                serde_json::to_value(row).unwrap()
+            }
+        }
+        Command::Timeline {
+            video,
+            start,
+            end,
+            modality,
+            transcript_version,
+            source_ids,
+            format,
+            limit,
+            offset,
+        } => crate::timeline::timeline(
+            &app.store,
+            &crate::timeline::TimelineRequest {
+                video: &video,
+                start,
+                end,
+                modality: modality.into(),
+                version: transcript_version.map(Into::into),
+                source_ids: (!source_ids.is_empty()).then_some(source_ids.as_slice()),
+                format: format.into(),
+                limit: validate_limit(limit)?,
+                offset: validate_offset(offset)?,
+            },
+        )?,
+        Command::FindMismatches {
+            video,
+            source_ids,
+            window,
+            entities,
+            format,
+            limit,
+            offset,
+        } => {
+            let entities = match entities {
+                Some(text) => parse_json(read_json_arg(&text)?, "entities")?,
+                None => Vec::new(),
+            };
+            let request = crate::mismatches::MismatchRequest {
+                video: &video,
+                source_ids: (!source_ids.is_empty()).then_some(source_ids.as_slice()),
+                window_seconds: window,
+                entities,
+                format: format.into(),
+                limit: validate_limit(limit)?,
+                offset: validate_offset(offset)?,
+            };
+            run_audited(&app, "find-mismatches", || crate::mismatches::find_mismatches(&app.store, request))?
+        }
+        Command::Frame { evidence_id, crop } => {
+            let crop = match crop {
+                None => None,
+                Some(text) => {
+                    let sides: Vec<u32> = text
+                        .split(',')
+                        .map(|side| side.trim().parse())
+                        .collect::<std::result::Result<_, _>>()
+                        .map_err(|_| Error::validation("Expected --crop x,y,width,height in pixels"))?;
+                    let [x, y, width, height] = sides[..] else {
+                        return Err(Error::validation("Expected --crop x,y,width,height in pixels"));
+                    };
+                    Some(crate::timeline::Region { x, y, width, height })
+                }
+            };
+            let request = crate::timeline::FrameRequest { evidence_id, crop, inline: false };
+            crate::timeline::get_frame(&app.store, &request, app.settings.local_paths)?.record
         }
         Command::Maintenance { request } => {
             let req: MaintenanceRequest = parse_json(read_json_arg(&request)?, "request")?;
@@ -1102,6 +1329,12 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             let req: LabelRequest = parse_json(read_json_arg(&request)?, "request")?;
             run_audited(&app, "label-speaker", || {
                 label_speaker(&app.store, req, &app.settings.agent_name)
+            })?
+        }
+        Command::NoteFrame { request } => {
+            let req: NoteRequest = parse_json(read_json_arg(&request)?, "request")?;
+            run_audited(&app, "note-frame", || {
+                note_frame(&app.store, req, &app.settings.agent_name)
             })?
         }
         Command::SubmitFinding { request } => {

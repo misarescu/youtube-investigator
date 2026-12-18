@@ -12,7 +12,7 @@ use crate::evidence::{
     Acquisition, Chapter, Provenance, validate_language, validate_languages, validate_limit,
     validate_offset, validate_source_id, video_id,
 };
-use crate::search::language_condition;
+use crate::search::{Modality, SPEECH, Version, language_condition, source_condition};
 
 pub const ACTIVE: &str = "(s.expires_at IS NULL OR s.expires_at>?)";
 
@@ -27,14 +27,21 @@ pub fn iso_micros(dt: Timestamp) -> String {
         .timestamp_with_offset_to_string(&dt, Offset::UTC)
 }
 
+/// The time a read uses to tell active sources from expired ones. A named
+/// source must be active. Its modality is not checked: use this for source
+/// management and for reads by citation, which serve every modality.
 pub fn read_snapshot(db: &Connection, source_id: Option<&str>) -> Result<String> {
-    read_snapshot_sources(db, source_id, None)
+    read_snapshot_sources(db, source_id, None, Modality::Any)
 }
 
+/// As `read_snapshot`, for a read that returns passages of one modality. A
+/// named source that holds the other kind is refused with a fixed error, so a
+/// caller never mistakes an empty page for a video with nothing in it.
 pub fn read_snapshot_sources(
     db: &Connection,
     source_id: Option<&str>,
     source_ids: Option<&[String]>,
+    modality: Modality,
 ) -> Result<String> {
     let stamp = iso_micros(now_utc());
     let mut ids: Vec<String> = Vec::new();
@@ -55,14 +62,17 @@ pub fn read_snapshot_sources(
     if db.is_autocommit() {
         db.execute_batch("BEGIN")?;
     }
-    let sql = format!("SELECT 1 FROM sources s WHERE s.id=? AND {ACTIVE}");
+    let sql = format!("SELECT s.modality FROM sources s WHERE s.id=? AND {ACTIVE}");
     let mut stmt = db.prepare(&sql)?;
     for sid in ids {
-        let exists: Option<i64> = stmt
+        let found: Option<String> = stmt
             .query_row(rusqlite::params![sid, &stamp], |r| r.get(0))
             .ok();
-        if exists.is_none() {
+        let Some(found) = found else {
             return Err(Error::source_unavailable("Source unavailable or expired"));
+        };
+        if !modality.accepts(&found) {
+            return Err(modality.refusal());
         }
     }
     Ok(stamp)
@@ -113,6 +123,11 @@ pub struct Source {
     /// Filled by `inspect` and omitted while the version has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speaker_labels: Vec<SpeakerLabelCount>,
+    /// `speech` or `visual`. Named on every source of a page that holds a
+    /// visual source and left out otherwise, so a page of transcripts
+    /// serializes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,7 +139,7 @@ pub struct SpeakerLabelCount {
 impl Source {
     /// The slim `view="summary"` row.
     pub fn summary(&self) -> Value {
-        json!({
+        let mut row = json!({
             "source_id": self.source_id,
             "video_id": self.video_id,
             "title": self.title,
@@ -134,7 +149,12 @@ impl Source {
             "segments": self.segments,
             "added_at": self.added,
             "last_end": self.last_end,
-        })
+        });
+        if let Some(modality) = &self.modality {
+            row["extraction_method"] = json!(self.extraction_method);
+            row["modality"] = json!(modality);
+        }
+        row
     }
 }
 
@@ -159,7 +179,13 @@ impl Sources {
         Self { store }
     }
 
-    pub fn indexed_videos(&self, videos: &[String], language: Option<&str>) -> Result<Vec<String>> {
+    /// The videos among these that have an active source of the modality.
+    pub fn indexed_videos(
+        &self,
+        videos: &[String],
+        language: Option<&str>,
+        modality: Modality,
+    ) -> Result<Vec<String>> {
         if videos.is_empty() {
             return Ok(Vec::new());
         }
@@ -183,7 +209,8 @@ impl Sources {
         let db = self.store.connect()?;
         let stamp = read_snapshot(&db, None)?;
         let sql = format!(
-            "SELECT DISTINCT s.video FROM sources s WHERE s.video IN ({marks}) AND {ACTIVE}{lang_filter}"
+            "SELECT DISTINCT s.video FROM sources s WHERE s.video IN ({marks}) AND {ACTIVE} AND {}{lang_filter}",
+            modality.sources()
         );
         let mut params: Vec<String> = Vec::with_capacity(ids.len() + 1 + lang_params.len());
         params.extend(ids.iter().cloned());
@@ -205,7 +232,8 @@ impl Sources {
     ) -> Result<Vec<LanguageCount>> {
         let limit = validate_limit(limit)? as i64;
         let offset = validate_offset(offset)? as i64;
-        let mut conditions = vec![ACTIVE.to_string()];
+        // Languages describe speech. On-screen text has none and is never counted.
+        let mut conditions = vec![ACTIVE.to_string(), Modality::Speech.sources().to_string()];
         let mut params: Vec<String> = Vec::new();
         if let Some(v) = video {
             conditions.push("s.video=?".into());
@@ -230,7 +258,7 @@ impl Sources {
         );
         // Counts every passage in scope, so it runs under the read time limit.
         let db = self.store.read()?;
-        let stamp = read_snapshot(&db, source_id)?;
+        let stamp = read_snapshot_sources(&db, source_id, None, Modality::Speech)?;
         let mut all_params: Vec<rusqlite::types::Value> = Vec::new();
         for _ in 0..3 {
             all_params.push(rusqlite::types::Value::Text(stamp.clone()));
@@ -267,6 +295,7 @@ impl Sources {
             video,
             source_id,
             extraction_method,
+            None,
             added_after,
             added_before,
             limit,
@@ -276,11 +305,14 @@ impl Sources {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Sources of every modality. A `version` is a kind of transcript, so that
+    /// filter lists speech sources only.
     pub fn list_sources_page(
         &self,
         video: Option<&str>,
         source_id: Option<&str>,
         extraction_method: Option<&str>,
+        version: Option<Version>,
         added_after: Option<&str>,
         added_before: Option<&str>,
         limit: i64,
@@ -304,6 +336,13 @@ impl Sources {
             }
             conditions.push("s.extraction_method=?".into());
             params.push(m.to_string());
+        }
+        if version.is_some() {
+            let (speech, stamped) = source_condition(Modality::Speech, version);
+            conditions.push(speech);
+            if stamped {
+                params.push(iso_micros(now_utc()));
+            }
         }
         let start_dt = match added_after {
             Some(s) => Some(
@@ -339,7 +378,7 @@ impl Sources {
              s.channel,s.title,s.published_at,s.extraction_method,s.track_id,s.model,\
              s.model_revision,s.refreshed_at,s.refresh_after,s.expires_at,s.acquisition,s.chapters,\
              (SELECT count(*) FROM passages p WHERE p.source_id=s.id) segments,\
-             (SELECT max(p.end) FROM passages p WHERE p.source_id=s.id) last_end \
+             (SELECT max(p.end) FROM passages p WHERE p.source_id=s.id) last_end,s.modality \
              FROM sources s WHERE {where_clause} ORDER BY s.added DESC,s.id LIMIT ? OFFSET ?"
         );
         let db = self.store.connect()?;
@@ -385,6 +424,7 @@ impl Sources {
                     raw_ch,
                     r.get::<_, i64>(18)?,
                     r.get::<_, Option<f64>>(19)?,
+                    r.get::<_, String>(20)?,
                 ))
             })?;
             for row in rows {
@@ -409,6 +449,7 @@ impl Sources {
                     raw_ch,
                     segments,
                     last_end,
+                    modality,
                 ) = row?;
                 let languages: Option<Vec<String>> = match raw_langs {
                     Some(s) => Some(serde_json::from_str(&s).unwrap_or_default()),
@@ -441,10 +482,17 @@ impl Sources {
                     expires_at,
                     last_end,
                     speaker_labels: Vec::new(),
+                    modality: (modality != SPEECH).then_some(modality),
                 });
             }
         }
         let _ = db.execute_batch("ROLLBACK");
+        // Once a visual source is on the page, every source names its modality.
+        if out.iter().any(|source| source.modality.is_some()) {
+            for source in &mut out {
+                source.modality.get_or_insert_with(|| SPEECH.to_string());
+            }
+        }
         Ok((out, total))
     }
 
@@ -478,13 +526,18 @@ impl Sources {
         let db = self.store.connect()?;
         db.execute_batch("BEGIN IMMEDIATE")?;
         let stamp = iso_micros(now_utc());
-        let sql = format!("SELECT 1 FROM sources s WHERE s.id=? AND {ACTIVE}");
-        let exists: Option<i64> = db
+        let sql = format!("SELECT s.modality FROM sources s WHERE s.id=? AND {ACTIVE}");
+        let found: Option<String> = db
             .query_row(&sql, rusqlite::params![&sid, &stamp], |r| r.get(0))
             .ok();
-        if exists.is_none() {
+        let Some(found) = found else {
             let _ = db.execute_batch("ROLLBACK");
             return Err(Error::source_unavailable("Source unavailable or expired"));
+        };
+        // Languages describe speech. On-screen text has none to set.
+        if !Modality::Speech.accepts(&found) {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(Modality::Speech.refusal());
         }
         db.execute(
             "UPDATE sources SET languages=? WHERE id=?",
@@ -551,7 +604,12 @@ impl Sources {
                 // Explicit so a connection without foreign keys leaves nothing behind.
                 db.execute("DELETE FROM speaker_labels WHERE source_id=?", [sid])?;
                 db.execute("DELETE FROM passage_flags WHERE source_id=?", [sid])?;
+                db.execute("DELETE FROM passage_frames WHERE source_id=?", [sid])?;
+                db.execute("DELETE FROM frame_notes WHERE source_id=?", [sid])?;
                 db.execute("DELETE FROM passages WHERE source_id=?", [sid])?;
+                // Each frame queues its image for deletion once nothing else refers to it.
+                db.execute("DELETE FROM frames WHERE source_id=?", [sid])?;
+                db.execute("DELETE FROM source_media WHERE source_id=?", [sid])?;
             }
             for sid in &ids {
                 db.execute("DELETE FROM sources WHERE id=?", [sid])?;
@@ -560,6 +618,10 @@ impl Sources {
             db.execute("UPDATE cache_epoch SET generation=generation+1", [])?;
         }
         db.execute_batch("COMMIT")?;
+        drop(db);
+        // The rows are gone either way. A file that cannot be removed now stays
+        // queued, and the worker's sweep tries again.
+        let _ = crate::media::purge(&self.store);
         Ok(Removal {
             dry_run,
             source_ids: ids,

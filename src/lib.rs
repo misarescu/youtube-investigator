@@ -16,8 +16,11 @@ pub mod investigations;
 pub mod jobs;
 pub mod maintenance;
 pub mod mcp;
+pub mod media;
+pub mod mismatches;
 pub mod models;
 pub mod monitor;
+pub mod notes;
 pub mod operations;
 pub mod parsers;
 pub mod providers;
@@ -28,6 +31,8 @@ pub mod search;
 pub mod semantic;
 pub mod sources;
 pub mod speakers;
+pub mod timeline;
+pub mod visual;
 pub mod workflow;
 
 /// Report a defect by its location only.

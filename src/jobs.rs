@@ -10,19 +10,27 @@ use uuid::Uuid;
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{
-    ASR_METHOD, Provenance, set_id_re, validate_language, validate_limit, validate_offset,
-    video_id,
+    ASR_METHOD, Provenance, VISUAL_METHOD, set_id_re, validate_language, validate_limit,
+    validate_offset, video_id,
 };
 use crate::imports::{file_identity, is_media_ext, model_file_stamp, open_import};
 use crate::ingestion::authorize_archive;
+use crate::media::{Cache, MEDIA_ROOT_REQUIRED};
 
 // Only the Linux and macOS worker calls these. Their tests run everywhere.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) mod chunks;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub mod download_errors;
+pub mod frames;
+pub mod ledger;
+pub mod ocr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod sampler;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod url_audio;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod url_video;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod worker;
 
@@ -45,6 +53,42 @@ pub const URL_AUDIO_DISABLED: &str = "URL audio acquisition is disabled. Only th
      by setting ALLOW_URL_AUDIO=1 after accepting responsibility for the platform's terms. \
      Otherwise import an authorized transcript or queue authorized local media with submit_job";
 
+pub const URL_VIDEO_DISABLED: &str = "URL video acquisition is disabled. Only the operator can enable it, \
+     by setting ALLOW_URL_VIDEO=1 after accepting responsibility for the platform's terms and for copyright. \
+     ALLOW_URL_AUDIO does not enable it. Otherwise queue an authorized local video with submit_job";
+/// The reason a queued download shows while another download is running.
+pub const WAITING_FOR_DOWNLOAD: &str = "waiting_for_download";
+/// The name of the lock that lets one URL download run at a time on a workspace.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) const DOWNLOAD_LOCK: &str = "url_download";
+/// The input kinds whose worker starts the downloader.
+pub(crate) const URL_KINDS: [&str; 2] = ["url_audio", "url_video"];
+
+/// Video containers a visual job reads. Audio-only files have no picture.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
+/// Stored images per video unless a caller asks for fewer.
+pub const IMAGE_CAP: i64 = 600;
+/// Working space promised per image while a visual job stages its frames.
+pub const STAGE_BYTES_PER_IMAGE: u64 = 512 * 1024;
+/// What a job extracts from its recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Analysis {
+    Speech,
+    Visual,
+    Both,
+}
+
+impl Analysis {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            None | Some("speech") => Ok(Self::Speech),
+            Some("visual") => Ok(Self::Visual),
+            Some("both") => Ok(Self::Both),
+            Some(_) => Err(Error::validation("analysis must be speech, visual or both")),
+        }
+    }
+}
+
 const COLUMNS_SQL: &str = "SELECT * FROM (\
     SELECT s.id job_id,s.work_id,s.created,s.priority,w.video video_id,w.input_kind,\
         CASE WHEN s.cancelled THEN s.requested_language ELSE w.language END language,\
@@ -58,7 +102,18 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled THEN w.started END started,\
         CASE WHEN NOT s.cancelled THEN w.updated END updated,\
         CASE WHEN NOT s.cancelled THEN w.flagged END flagged,\
-        CASE WHEN NOT s.cancelled THEN w.device END device \
+        CASE WHEN NOT s.cancelled THEN w.device END device,\
+        w.analysis,\
+        CASE WHEN NOT s.cancelled AND w.state='queued' THEN w.waiting END waiting,\
+        CASE WHEN NOT s.cancelled THEN w.frames_sampled END frames_sampled,\
+        CASE WHEN NOT s.cancelled THEN w.images_stored END images_stored,\
+        CASE WHEN NOT s.cancelled THEN w.cap_reached END cap_reached,\
+        CASE WHEN NOT s.cancelled AND w.analysis='visual' AND w.state='completed' THEN \
+            (SELECT COUNT(*) FROM passages p WHERE p.source_id=w.source_id) END text_passages,\
+        CASE WHEN NOT s.cancelled THEN w.downloaded_bytes END downloaded_bytes,\
+        CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.cpu_seconds END cpu_seconds,\
+        CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.wall_seconds END wall_seconds,\
+        CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.stored_bytes END stored_bytes \
     FROM job_subscribers s JOIN media_jobs w ON w.id=s.work_id)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +151,48 @@ pub struct Job {
     /// Which kind of URL download failure `error` reports, when it is one.
     #[serde(default)]
     pub error_class: Option<String>,
+    /// `visual` on a job that samples the picture. Left out on speech jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<String>,
+    /// Why a queued job has not started, when the worker knows a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
+    /// The second job of a submission with `analysis="both"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_job: Option<Box<Job>>,
+    /// Length of the picture in seconds, on a visual job that has read its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_seconds: Option<f64>,
+    /// Frames the decoder has selected so far, on a visual job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_sampled: Option<i64>,
+    /// Images kept so far, on a visual job. Never more than the cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_stored: Option<i64>,
+    /// True once a visual job had more changed images than its cap allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_reached: Option<bool>,
+    /// On-screen text passages in the source of a completed visual job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_passages: Option<i64>,
+    /// Bytes a URL job's download has transferred so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<i64>,
+    /// Processor seconds the completed attempt and its helpers used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_seconds: Option<f64>,
+    /// Seconds the completed attempt took from start to finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_seconds: Option<f64>,
+    /// Bytes the completed job's source refers to under `MEDIA_ROOT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_bytes: Option<i64>,
+    /// On the result of queueing a visual job: what it is likely to take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<ledger::Estimate>,
+    /// On the result of queueing a URL job: what is left of today's allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads_today: Option<ledger::DownloadsLeft>,
 }
 
 /// Progress, speed and remaining time from the values a worker records per window.
@@ -142,10 +239,16 @@ struct JobInput {
     /// Left out of the work key when false, so earlier keys stay the same.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     no_expiry: bool,
+    /// Left out of the work key for speech, so earlier keys stay the same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    visual: bool,
+    /// A caller's lower limit on stored images. Part of a visual job's work key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_cap: Option<i64>,
 }
 
-const INPUT_SQL: &str = "SELECT video,input_kind,identity,language,file,origin,work_key,no_expiry \
-     FROM media_jobs";
+const INPUT_SQL: &str = "SELECT video,input_kind,identity,language,file,origin,work_key,no_expiry,\
+     analysis='visual',image_cap FROM media_jobs";
 
 impl JobInput {
     fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Self, Option<String>)> {
@@ -158,6 +261,8 @@ impl JobInput {
                 file: r.get(4)?,
                 origin: r.get(5)?,
                 no_expiry: r.get(7)?,
+                visual: r.get(8)?,
+                image_cap: r.get(9)?,
             },
             r.get(6)?,
         ))
@@ -198,7 +303,15 @@ impl Jobs {
                 "DELETE FROM job_chunks WHERE created<=?",
                 [now - RESUME_SECONDS],
             )?;
-            f(&db)
+            // Cache space promised to an attempt goes back when the attempt ends,
+            // including when its lease lapsed just above.
+            Cache::release_ended(&db)?;
+            // A download that was counted and never started is given back the
+            // same way, before and after whatever this call changes.
+            ledger::release_ended(&db)?;
+            let value = f(&db)?;
+            ledger::release_ended(&db)?;
+            Ok(value)
         })();
         match res {
             Ok(v) => {
@@ -215,11 +328,13 @@ impl Jobs {
     fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         let state: String = r.get(8)?;
         let error: Option<String> = r.get(9)?;
-        let audio_seconds: Option<f64> = r.get(11)?;
+        let visual = r.get::<_, String>(18)? == "visual";
+        // One column holds the length of whatever the job reads.
+        let seconds: Option<f64> = r.get(11)?;
         let (progress, eta_seconds, real_time_factor) = progress(
             &state,
             now_unix(),
-            audio_seconds,
+            seconds,
             r.get(12)?,
             r.get(13)?,
             r.get(14)?,
@@ -234,20 +349,34 @@ impl Jobs {
             input_kind: r.get(5)?,
             language: r.get(6)?,
             model_revision: r.get(7)?,
-            extraction_method: ASR_METHOD.into(),
-            state,
+            extraction_method: if visual { VISUAL_METHOD } else { ASR_METHOD }.into(),
+            state: state.clone(),
             error_class: error
                 .as_deref()
                 .and_then(download_errors::DownloadFailure::from_message)
                 .map(|class| class.class().to_owned()),
             error,
             source_id: r.get(10)?,
-            audio_seconds,
+            audio_seconds: seconds.filter(|_| !visual),
+            video_seconds: seconds.filter(|_| visual),
+            frames_sampled: r.get(20)?,
+            images_stored: r.get(21)?,
+            cap_reached: r.get(22)?,
+            text_passages: r.get(23)?,
             progress,
             eta_seconds,
             real_time_factor,
             flagged_segments: r.get(16)?,
             device: r.get(17)?,
+            analysis: visual.then(|| "visual".to_owned()),
+            waiting: r.get(19)?,
+            visual_job: None,
+            downloaded_bytes: r.get(24)?,
+            cpu_seconds: r.get(25)?,
+            wall_seconds: r.get(26)?,
+            stored_bytes: r.get(27)?,
+            estimate: None,
+            downloads_today: None,
         })
     }
 
@@ -258,6 +387,16 @@ impl Jobs {
         let sql = format!("{COLUMNS_SQL} WHERE job_id=?");
         db.query_row(&sql, [job_id], Self::row_to_job)
             .map_err(|_| Error::validation("Job unavailable"))
+    }
+
+    fn estimate(&self, db: &Connection, video: &str) -> Result<ledger::Estimate> {
+        let added = crate::sources::iso_micros(crate::sources::now_utc());
+        ledger::estimate(db, &self.store.settings, video, &added)
+    }
+
+    /// Working space a visual job is promised before it starts.
+    pub(crate) fn cache_need(&self, image_cap: Option<i64>) -> u64 {
+        image_cap.unwrap_or(IMAGE_CAP).clamp(1, IMAGE_CAP) as u64 * STAGE_BYTES_PER_IMAGE
     }
 
     fn work_key(&self, req: &JobInput) -> Result<String> {
@@ -274,6 +413,21 @@ impl Jobs {
                 .as_ref()
                 .map(|p| p.display().to_string())
         };
+        if req.visual {
+            // A visual run does not depend on the speech model. It does depend
+            // on how often the picture is sampled and on what reads its text.
+            let payload = serde_json::json!([
+                req,
+                root.unwrap_or_else(|| "None".into()),
+                "visual",
+                self.store.settings.ocr_interval_ms,
+                ocr::model_revision(),
+                self.store.settings.ocr_min_confidence,
+            ]);
+            return Ok(hex::encode(Sha256::digest(
+                serde_json::to_vec(&payload).unwrap(),
+            )));
+        }
         let model = Path::new(&self.store.settings.whisper_model);
         let mut parts = BTreeMap::new();
         for &name in MODEL_FILES {
@@ -365,10 +519,16 @@ impl Jobs {
             if queued >= self.store.settings.max_queued_jobs as i64 {
                 return Err(Error::validation("Job queue full. Retry later"));
             }
+            // New work that will download takes one of today's downloads. Joining
+            // work that is already queued takes nothing: it is one download.
+            let download_day = URL_KINDS
+                .contains(&req.input_kind.as_str())
+                .then(|| ledger::reserve(db, &self.store.settings, now as i64))
+                .transpose()?;
             let wid = Uuid::new_v4().simple().to_string();
             db.execute(
-                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry) \
-                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?)",
+                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry,analysis,image_cap,download_day) \
+                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)",
                 rusqlite::params![
                     &wid,
                     &req.video,
@@ -380,6 +540,9 @@ impl Jobs {
                     now,
                     &key,
                     req.no_expiry,
+                    if req.visual { "visual" } else { "speech" },
+                    req.image_cap,
+                    download_day,
                 ],
             )?;
             wid
@@ -404,6 +567,7 @@ impl Jobs {
         Self::get_job(db, &job_id)
     }
 
+    /// Queue a local recording for speech recognition.
     pub fn submit(
         &self,
         video: &str,
@@ -412,6 +576,29 @@ impl Jobs {
         language: Option<&str>,
         priority: i64,
     ) -> Result<Job> {
+        self.submit_analysis(video, file, origin, language, priority, Analysis::Speech, None)
+    }
+
+    /// Queue a local recording for speech recognition, for visual sampling, or
+    /// for both as two jobs that run and retry on their own.
+    pub fn submit_analysis(
+        &self,
+        video: &str,
+        file: &str,
+        origin: &str,
+        language: Option<&str>,
+        priority: i64,
+        analysis: Analysis,
+        max_images: Option<i64>,
+    ) -> Result<Job> {
+        let s = &self.store.settings;
+        if max_images.is_some_and(|cap| analysis == Analysis::Speech || !(1..=IMAGE_CAP).contains(&cap)) {
+            return Err(Error::validation(format!(
+                "max_images applies to visual analysis and must be between 1 and {IMAGE_CAP}"
+            )));
+        }
+        // The default is not stored, so asking for it is the same job as not asking.
+        let max_images = max_images.filter(|cap| *cap != IMAGE_CAP);
         let v = video_id(video)?;
         let mut meta = Provenance::new(origin);
         meta.language = language.map(ToString::to_string);
@@ -426,6 +613,21 @@ impl Jobs {
         if !is_media_ext(ext) {
             return Err(Error::validation("Expected a supported local media file"));
         }
+        if analysis != Analysis::Speech {
+            if meta.language.is_some() && analysis == Analysis::Visual {
+                return Err(Error::validation(
+                    "language applies to speech. Leave it out for analysis=visual",
+                ));
+            }
+            if s.media_root.is_none() {
+                return Err(Error::validation(MEDIA_ROOT_REQUIRED));
+            }
+            if !VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+                return Err(Error::validation(
+                    "Visual analysis expects a local video file: mp4, mov, webm or mkv",
+                ));
+            }
+        }
         // A kept download would otherwise come back as a local recording of any
         // video, with a caller's origin and without its acquisition record.
         let first = file.split(['/', '\\']).find(|part| !part.is_empty() && *part != ".");
@@ -434,22 +636,48 @@ impl Jobs {
                 "Files under url-audio belong to transcribe_url and cannot be submitted",
             ));
         }
-        let media = open_import(
-            self.store.settings.import_root.as_deref(),
-            file,
-            self.store.settings.max_media_bytes,
-        )?;
-        let sig = file_identity(&media)?;
-        let input = JobInput {
-            video: v,
-            input_kind: "local".into(),
-            identity: sig,
-            language: meta.language,
-            file: Some(file.to_string()),
-            origin: Some(meta.origin),
-            no_expiry: false,
+        let input = |visual: bool| -> Result<JobInput> {
+            let limit = if visual {
+                usize::try_from(s.max_video_bytes).unwrap_or(usize::MAX)
+            } else {
+                s.max_media_bytes
+            };
+            let media = open_import(s.import_root.as_deref(), file, limit)?;
+            Ok(JobInput {
+                video: v.clone(),
+                input_kind: "local".into(),
+                identity: file_identity(&media)?,
+                language: if visual { None } else { meta.language.clone() },
+                file: Some(file.to_string()),
+                origin: Some(meta.origin.clone()),
+                no_expiry: false,
+                visual,
+                image_cap: max_images.filter(|_| visual),
+            })
         };
-        self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
+        // Both inputs are checked before either job is queued.
+        let speech = (analysis != Analysis::Visual).then(|| input(false)).transpose()?;
+        let visual = (analysis != Analysis::Speech).then(|| input(true)).transpose()?;
+        self.with_tx(|db| {
+            let visual = visual
+                .as_ref()
+                .map(|input| {
+                    ledger::check_media_root(db, s, 0)?;
+                    let mut job = self.enqueue(db, input, priority, None, None)?;
+                    job.estimate = Some(self.estimate(db, &job.video_id)?);
+                    Ok::<_, Error>(job)
+                })
+                .transpose()?;
+            match (&speech, visual) {
+                (Some(input), visual) => {
+                    let mut job = self.enqueue(db, input, priority, None, None)?;
+                    job.visual_job = visual.map(Box::new);
+                    Ok(job)
+                }
+                (None, Some(job)) => Ok(job),
+                (None, None) => Err(Error::runtime("No analysis selected")),
+            }
+        })
     }
 
     pub fn acquire_audio(
@@ -482,6 +710,8 @@ impl Jobs {
             file: None,
             origin: None,
             no_expiry: false,
+            visual: false,
+            image_cap: None,
         };
         self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
     }
@@ -515,8 +745,57 @@ impl Jobs {
             file: None,
             origin: None,
             no_expiry,
+            visual: false,
+            image_cap: None,
         };
-        self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
+        self.with_tx(|db| {
+            let mut job = self.enqueue(db, &input, priority, None, None)?;
+            job.downloads_today = Some(ledger::left(db, s, now_unix() as i64)?);
+            Ok(job)
+        })
+    }
+
+    /// Queue a download of one video stream for visual sampling. The worker
+    /// fetches it with yt-dlp, and only where the operator set `ALLOW_URL_VIDEO`.
+    pub fn watch_url(
+        &self,
+        url: &str,
+        priority: i64,
+        no_expiry: bool,
+        max_images: Option<i64>,
+    ) -> Result<Job> {
+        let s = &self.store.settings;
+        if !s.allow_url_video {
+            return Err(Error::validation(URL_VIDEO_DISABLED));
+        }
+        if s.media_root.is_none() {
+            return Err(Error::validation(MEDIA_ROOT_REQUIRED));
+        }
+        if max_images.is_some_and(|cap| !(1..=IMAGE_CAP).contains(&cap)) {
+            return Err(Error::validation(format!("max_images must be between 1 and {IMAGE_CAP}")));
+        }
+        // Only the validated ID is kept. The worker builds the address it fetches.
+        let video = video_id(url)?;
+        let input = JobInput {
+            video,
+            input_kind: "url_video".into(),
+            identity: String::new(),
+            language: None,
+            file: None,
+            origin: None,
+            no_expiry,
+            visual: true,
+            // The default is not stored, so asking for it is the same job as not asking.
+            image_cap: max_images.filter(|cap| *cap != IMAGE_CAP),
+        };
+        self.with_tx(|db| {
+            // A job that would have nowhere to put its frames takes no download.
+            ledger::check_media_root(db, s, 0)?;
+            let mut job = self.enqueue(db, &input, priority, None, None)?;
+            job.estimate = Some(self.estimate(db, &job.video_id)?);
+            job.downloads_today = Some(ledger::left(db, s, now_unix() as i64)?);
+            Ok(job)
+        })
     }
 
     pub fn status(&self, job_id: &str) -> Result<Job> {
@@ -573,6 +852,15 @@ impl Jobs {
             )?;
             if input.input_kind == "url_audio" && !self.store.settings.allow_url_audio {
                 return Err(Error::validation(URL_AUDIO_DISABLED));
+            }
+            if input.input_kind == "url_video" && !self.store.settings.allow_url_video {
+                return Err(Error::validation(URL_VIDEO_DISABLED));
+            }
+            if input.visual && self.store.settings.media_root.is_none() {
+                return Err(Error::validation(MEDIA_ROOT_REQUIRED));
+            }
+            if input.visual {
+                ledger::check_media_root(db, &self.store.settings, 0)?;
             }
             self.enqueue(db, &input, job.priority, Some(&job), prev_key.as_deref())
         })

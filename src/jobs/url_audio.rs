@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use regex::Regex;
@@ -17,6 +17,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use super::download_errors::{DownloadFailure, STDERR_LIMIT, classify, listing, tail};
+use super::ledger::DAILY_BYTES_REACHED;
 use super::{Jobs, RESUME_SECONDS, URL_AUDIO_DIR, URL_AUDIO_DISABLED, now_unix};
 use crate::config::{Secret, Settings, media_proxy_address};
 use crate::error::{Error, Result};
@@ -29,13 +30,16 @@ const TEMPLATE: &str =
     "after_move:%(.{id,ext,title,channel,uploader,upload_date,timestamp,duration,chapters})j";
 /// Printed before the length filter and before the media download, so a video
 /// the downloader skips without an error can still be told apart.
-const LISTED: &str = r#"pre_process:{"listed":%(.{id,duration,is_live})j}"#;
-const SELECTED: &str = r#"video:{"selected":%(.{id,filesize,filesize_approx})j}"#;
+pub(super) const LISTED: &str = r#"pre_process:{"listed":%(.{id,duration,is_live})j}"#;
+pub(super) const SELECTED: &str = r#"video:{"selected":%(.{id,filesize,filesize_approx})j}"#;
 const INFO_LIMIT: u64 = 1 << 20;
 /// How long one address of the operator's proxy may take to accept a connection.
 const PROXY_WAIT: Duration = Duration::from_secs(10);
 /// How long the error output may take to end once the downloader has exited.
 const STDERR_WAIT: Duration = Duration::from_secs(5);
+/// How often a running download is checked and its size on disk is measured.
+const POLL: Duration = Duration::from_millis(200);
+const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
 /// What the worker keeps from a download.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,13 +68,13 @@ struct Info {
 }
 
 #[derive(Deserialize)]
-struct InfoChapter {
+pub(super) struct InfoChapter {
     start_time: Option<f64>,
     title: Option<String>,
 }
 
 /// One line of display text, at most 256 characters, or nothing.
-fn label(value: Option<String>) -> Option<String> {
+pub(super) fn label(value: Option<String>) -> Option<String> {
     let text: String = value?
         .chars()
         .filter(|c| !c.is_control())
@@ -82,20 +86,20 @@ fn label(value: Option<String>) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn published(info: &Info) -> Option<String> {
-    if let Some(seconds) = info.timestamp.filter(|t| t.is_finite() && *t >= 0.0) {
+pub(super) fn published(timestamp: Option<f64>, upload_date: Option<&str>) -> Option<String> {
+    if let Some(seconds) = timestamp.filter(|t| t.is_finite() && *t >= 0.0) {
         if let Ok(at) = Timestamp::from_second(seconds as i64) {
             return Some(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
         }
     }
-    let day = info.upload_date.as_deref()?;
+    let day = upload_date?;
     (day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit()))
         .then(|| format!("{}-{}-{}", &day[..4], &day[4..6], &day[6..]))
 }
 
 /// Keep the chapters that form a valid list. The rest are dropped, since the
 /// download succeeded and a malformed heading is no reason to lose it.
-fn chapters(raw: Option<Vec<InfoChapter>>) -> Vec<Chapter> {
+pub(super) fn chapters(raw: Option<Vec<InfoChapter>>) -> Vec<Chapter> {
     let mut out: Vec<Chapter> = Vec::new();
     for entry in raw.unwrap_or_default() {
         let (Some(start), Some(title)) = (entry.start_time, label(entry.title)) else {
@@ -134,7 +138,7 @@ pub(crate) fn parse_info(output: &[u8], video: &str, stem: &str) -> Result<UrlMe
         file: format!("{URL_AUDIO_DIR}/{stem}.{ext}"),
         channel: label(info.channel.clone()).or_else(|| label(info.uploader.clone())),
         title: label(info.title.clone()),
-        published_at: published(&info),
+        published_at: published(info.timestamp, info.upload_date.as_deref()),
         duration: info.duration.filter(|d| d.is_finite() && *d > 0.0),
         chapters: chapters(info.chapters),
     })
@@ -187,16 +191,52 @@ fn proxy_reachable(proxy: &Secret) -> bool {
         .any(|address| TcpStream::connect_timeout(&address, PROXY_WAIT).is_ok())
 }
 
-/// Download the audio of one validated video ID, or reuse the download a failed
-/// attempt left for its retry. Nothing from a caller reaches the command line.
-pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlMedia> {
-    if !settings.allow_url_audio {
-        return Err(Error::archive(URL_AUDIO_DISABLED));
-    }
-    let dir = directory(settings)?;
-    if let Some(media) = stored(&dir, stem) {
-        return Ok(media);
-    }
+/// One request to the downloader. Every part is fixed by the worker: nothing
+/// from a caller reaches the command line but the validated video ID.
+pub(super) struct Download<'a> {
+    pub dir: &'a Path,
+    pub video: &'a str,
+    /// The output template: a name the worker chose and `%(ext)s`.
+    pub output: &'a str,
+    pub format: &'a str,
+    pub max_bytes: u64,
+    /// Printed after the download, as one JSON line.
+    pub template: &'a str,
+    /// What the name of every file of this download starts with, in `dir`.
+    pub prefix: &'a str,
+}
+
+/// Counts a download against the operator's daily caps.
+pub(super) trait Meter {
+    /// The downloader is about to start. Returns the bytes it may transfer
+    /// today, or refuses with a fixed message.
+    fn begin(&mut self) -> Result<u64>;
+    /// `total` bytes have arrived since the downloader started.
+    fn arrived(&mut self, total: u64);
+}
+
+/// The bytes on disk under the names of one download, finished or not.
+fn written(dir: &Path, prefix: &str) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with(prefix)))
+        .filter_map(|entry| fs::symlink_metadata(entry.path()).ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// Run the downloader once and hand what it printed to `parse`. A run that
+/// fails, or prints something `parse` does not accept, becomes one fixed message.
+pub(super) fn download<T>(
+    settings: &Settings,
+    request: &Download<'_>,
+    meter: &mut dyn Meter,
+    parse: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<T> {
     let failed = |class: DownloadFailure| Error::archive(class.message());
     let program = executable("yt-dlp").map_err(|_| failed(DownloadFailure::Downloader))?;
     let mut command = Command::new(program);
@@ -209,6 +249,12 @@ pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlM
         // The operator's value, already checked to be scheme://host:port.
         command.args(["--proxy", proxy.expose()]);
     }
+    // From here the download counts against the day. The tighter of the job's
+    // own limit and what is left of the day's volume applies.
+    let budget = meter.begin()?;
+    let allowed = request.max_bytes.min(budget);
+    // What an earlier attempt left under these names did not arrive now.
+    let before = written(request.dir, request.prefix);
     command
         .args([
             "--ignore-config",
@@ -226,26 +272,26 @@ pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlM
             "--retries",
             "3",
             "--format",
-            "bestaudio[ext=m4a]/bestaudio[ext=webm]",
+            request.format,
             "--match-filters",
             &format!("!is_live & duration <= {}", settings.max_media_seconds),
             "--max-filesize",
-            &settings.max_media_bytes.to_string(),
+            &allowed.to_string(),
             "--paths",
         ])
-        .arg(&dir)
+        .arg(request.dir)
         .args([
             "--output",
-            &format!("{stem}.%(ext)s"),
+            request.output,
             "--no-simulate",
             "--print",
             LISTED,
             "--print",
             SELECTED,
             "--print",
-            TEMPLATE,
+            request.template,
             "--",
-            &format!("https://www.youtube.com/watch?v={video}"),
+            &format!("https://www.youtube.com/watch?v={}", request.video),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -264,30 +310,105 @@ pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlM
             let _ = send.send(tail(pipe, STDERR_LIMIT));
         });
     }
-    let mut output = Vec::new();
-    let read = match child.stdout.take() {
-        Some(pipe) => pipe.take(INFO_LIMIT + 1).read_to_end(&mut output).is_ok(),
-        None => false,
+    let (send, printed) = mpsc::channel();
+    let pipe = child.stdout.take();
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        let read = match pipe {
+            Some(pipe) => pipe.take(INFO_LIMIT + 1).read_to_end(&mut output).is_ok(),
+            None => false,
+        };
+        let _ = send.send((read && output.len() as u64 <= INFO_LIMIT, output));
+    });
+    // The bytes are counted as they arrive, and a download whose listed size
+    // was missing or wrong is stopped once it passes what it may transfer.
+    let mut output: Option<(bool, Vec<u8>)> = None;
+    let mut over = false;
+    let mut measured = Instant::now();
+    let status = loop {
+        if output.is_none() {
+            if let Ok(got) = printed.try_recv() {
+                if !got.0 {
+                    let _ = child.kill();
+                }
+                output = Some(got);
+            }
+        }
+        if measured.elapsed() >= MEASURE_EVERY {
+            measured = Instant::now();
+            let total = written(request.dir, request.prefix).saturating_sub(before);
+            meter.arrived(total);
+            if total > allowed && !over {
+                over = true;
+                let _ = child.kill();
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => thread::sleep(POLL),
+            Err(_) => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
     };
-    if !read || output.len() as u64 > INFO_LIMIT {
-        let _ = child.kill();
-        let _ = child.wait();
+    meter.arrived(written(request.dir, request.prefix).saturating_sub(before));
+    // A process the downloader left behind may still hold a pipe open.
+    let (read, output) = output
+        .or_else(|| printed.recv_timeout(STDERR_WAIT).ok())
+        .unwrap_or((false, Vec::new()));
+    let said = errors.recv_timeout(STDERR_WAIT).unwrap_or_default();
+    if over {
+        // The job's own limit, or what was left of the day's volume.
+        return Err(match allowed < request.max_bytes {
+            true => Error::archive(DAILY_BYTES_REACHED),
+            false => failed(DownloadFailure::OverLimit),
+        });
+    }
+    if !read {
         return Err(failed(DownloadFailure::Other));
     }
-    let finished = child.wait().is_ok_and(|status| status.success());
-    // A process the downloader left behind may still hold the pipe open.
-    let said = errors.recv_timeout(STDERR_WAIT).unwrap_or_default();
-    let media = finished.then(|| parse_info(&output, video, stem).ok()).flatten();
-    let Some(media) = media else {
-        let class = classify(
-            &said,
-            &listing(&output, video),
-            settings.max_media_seconds,
-            settings.max_media_bytes as u64,
-        );
-        return Err(failed(class));
-    };
-    drop(said);
+    let finished = status.is_some_and(|status| status.success());
+    let found = if finished { parse(&output) } else { None };
+    found.ok_or_else(|| {
+        let listed = listing(&output, request.video);
+        // A stream the downloader took although its listed size is over the
+        // limit is refused too: the limit is the worker's, not the downloader's.
+        let class = classify(&said, &listed, settings.max_media_seconds, request.max_bytes);
+        // Within the job's limit and over what is left of the day: the
+        // downloader skipped it before any media was fetched.
+        match class == DownloadFailure::Other && listed.bytes.is_some_and(|bytes| bytes > allowed) {
+            true => Error::archive(DAILY_BYTES_REACHED),
+            false => failed(class),
+        }
+    })
+}
+
+/// Download the audio of one validated video ID, or reuse the download a failed
+/// attempt left for its retry. Nothing from a caller reaches the command line.
+pub(super) fn fetch(settings: &Settings, video: &str, stem: &str, meter: &mut dyn Meter) -> Result<UrlMedia> {
+    if !settings.allow_url_audio {
+        return Err(Error::archive(URL_AUDIO_DISABLED));
+    }
+    let dir = directory(settings)?;
+    if let Some(media) = stored(&dir, stem) {
+        return Ok(media);
+    }
+    let failed = |class: DownloadFailure| Error::archive(class.message());
+    let media = download(
+        settings,
+        &Download {
+            dir: &dir,
+            video,
+            output: &format!("{stem}.%(ext)s"),
+            format: "bestaudio[ext=m4a]/bestaudio[ext=webm]",
+            max_bytes: settings.max_media_bytes as u64,
+            template: TEMPLATE,
+            prefix: &format!("{stem}."),
+        },
+        meter,
+        |output| parse_info(output, video, stem).ok(),
+    )?;
     // Lets a retry reuse this download without asking the platform again.
     let note = serde_json::to_vec(&media).map_err(|_| failed(DownloadFailure::Other))?;
     fs::write(dir.join(format!("{stem}.json")), note)
