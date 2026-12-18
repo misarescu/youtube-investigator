@@ -12,7 +12,7 @@ The server embeds [src/mcp_schemas.json](../src/mcp_schemas.json). Edit that fil
 
 The `find_evidence.channel` filter now accepts at most 256 characters, matching the stored channel limit. Refresh cached tool lists. The removed names now return a `Renamed in contract 4: use ...` error hint. `find_evidence`, `get_context`, and `get_transcript` default to `format="compact"` (pass `format="full"` for complete provenance records). Read `structuredContent` directly. Lists appear under `result` or `items`, including empty lists. Successful calls have one matching JSON text block in `compact` (default) or `pretty` mode, and none in `omit` mode. Check `isError` first.
 
-The contract number is independent of the crate version and SQLite schema. Back up the database before changing binaries. A new workspace starts at schema 15. The CLI and servers upgrade v1 schema 12, 13 or 14 in one transaction and refuse earlier layouts.
+The contract number is independent of the crate version and SQLite schema. Back up the database before changing binaries. A new workspace starts at schema 16. The CLI and servers upgrade v1 schema 12 to 15 in one transaction and refuse earlier layouts.
 
 ## Added in v1.6
 
