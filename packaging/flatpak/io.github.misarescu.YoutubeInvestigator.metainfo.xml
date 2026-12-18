@@ -20,6 +20,16 @@
     <binary>yt-investigator-mcp</binary>
   </provides>
   <releases>
+    <release version="1.5.1" date="2026-12-18">
+      <description>
+        <p>A failed URL download now reports why in a new error_class field on the job, with a fixed message for each cause and nothing from the downloader's own output. The operator can send the downloader's traffic through a proxy with URL_MEDIA_PROXY, for machines whose address the platform refuses. No caller can set, change or read it, and a job fails when the proxy cannot be reached and never downloads directly. Schema 15 is unchanged.</p>
+      </description>
+    </release>
+    <release version="1.5.0" date="2026-12-17">
+      <description>
+        <p>transcribe_url downloads one video's audio for local transcription when the operator sets ALLOW_URL_AUDIO=1. Adds a model fetch command, resumable long jobs with progress, quality flags on repeated or overlapping passages, and a version filter that tells speech recognition from captions. Opening a workspace upgrades schema 12, 13 or 14 to 15 in one transaction.</p>
+      </description>
+    </release>
     <release version="1.4.1" date="2026-12-17">
       <description>
         <p>find_evidence, get_context and get_transcript report total, truncated and next_offset in every format. Every MCP tool declares read-only, destructive, idempotent and open-world hints, so clients stop asking for approval on reads such as get_transcript. The new label_speaker tool attributes a passage interval to a named speaker without changing the source record, results carry the label, and find_evidence and research_results filter by speakers. Opening a workspace upgrades schema 13 to 14 in one transaction.</p>
