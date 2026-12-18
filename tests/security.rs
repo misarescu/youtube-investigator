@@ -950,6 +950,39 @@ mod workspace_upgrade {
     }
 
     #[test]
+    fn schema17_upgrade_adds_job_times_and_worker_heartbeats_and_rolls_back_on_conflict() {
+        let db = schema15();
+        db.execute_batch(include_str!("../src/db/schema16.sql")).unwrap();
+        db.execute_batch(include_str!("../src/db/schema17.sql")).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version=17;
+             INSERT INTO media_jobs(id,video,state,created,started,updated)
+                 VALUES('done','abcdefghijk','completed',1,2,5),('lost','abcdefghijk','failed',1,2,3),
+                       ('next','abcdefghijk','queued',1,NULL,NULL);
+             CREATE TABLE workers(unrelated);",
+        ).unwrap();
+        let columns = "id,video,state,created,started,updated,waiting,transfer_done,transfer_total,input_hash";
+        let before = rows(&db, "media_jobs", columns);
+        assert!(migrate(&db).is_err());
+        assert!(db.is_autocommit());
+        assert_eq!(version(&db), 17);
+        assert!(db.prepare("SELECT claimed,finished FROM media_jobs").is_err());
+        db.execute("DROP TABLE workers", []).unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        assert_eq!(version(&db), 18);
+        assert_eq!(before, rows(&db, "media_jobs", columns));
+        // A completed job ended at its last update. When an earlier failure
+        // happened was never recorded, and it is not guessed.
+        assert_eq!(
+            rows(&db, "media_jobs", "id,claimed,finished"),
+            ["'done'|NULL|5.0", "'lost'|NULL|NULL", "'next'|NULL|NULL", "'work'|NULL|NULL"]
+        );
+        let workers: i64 = db.query_row("SELECT count(*) FROM workers", [], |r| r.get(0)).unwrap();
+        assert_eq!(workers, 0);
+    }
+
+    #[test]
     fn schema16_upgrade_preserves_media_and_rolls_back_on_conflict() {
         let db = schema15();
         db.execute_batch(include_str!("../src/db/schema16.sql")).unwrap();
@@ -965,7 +998,7 @@ mod workspace_upgrade {
         let before = rows(&db, "media_objects", "id,root,key,sha256,bytes,kind,state,created");
         db.execute("DROP TABLE media_transfers", []).unwrap();
         migrate(&db).unwrap();
-        assert_eq!(version(&db), 17);
+        assert_eq!(version(&db), 18);
         assert_eq!(before, rows(&db, "media_objects", "id,root,key,sha256,bytes,kind,state,created"));
         assert!(db.prepare("SELECT transfer_done,transfer_total,input_hash FROM media_jobs").is_ok());
     }
@@ -990,7 +1023,7 @@ mod workspace_upgrade {
         assert_eq!(before[1].len(), 2);
         migrate(&db).unwrap();
         migrate(&db).unwrap();
-        assert_eq!(version(&db), 17);
+        assert_eq!(version(&db), 18);
         let after: Vec<_> = kept.iter().map(|(table, columns)| rows(&db, table, columns)).collect();
         assert_eq!(before, after);
         // The index still finds each passage under its unchanged citation ordinal.
@@ -1139,7 +1172,7 @@ mod workspace_upgrade {
             assert_eq!(triggers, 0);
             db.execute("DROP TABLE worker_locks", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 17);
+            assert_eq!(version(&db), 18);
         }
     }
 
@@ -1159,10 +1192,10 @@ mod workspace_upgrade {
         // refuse a schema 16 database in these words.
         let db = schema15();
         migrate(&db).unwrap();
-        db.execute_batch("PRAGMA user_version=18;").unwrap();
+        db.execute_batch("PRAGMA user_version=19;").unwrap();
         let error = migrate(&db).unwrap_err().to_string();
-        assert_eq!(error, "database schema 18 is newer than this binary supports (17)");
-        assert_eq!(version(&db), 18);
+        assert_eq!(error, "database schema 19 is newer than this binary supports (18)");
+        assert_eq!(version(&db), 19);
     }
 
     #[test]
@@ -1172,7 +1205,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=17
+                "SELECT (SELECT user_version FROM pragma_user_version)=18
              AND NOT EXISTS (SELECT 1 FROM passage_flags)
              AND NOT EXISTS (SELECT 1 FROM job_chunks)
              AND EXISTS (SELECT 1 FROM speaker_labels WHERE source_id='original' AND speaker='Fictional')
@@ -1231,7 +1264,7 @@ mod workspace_upgrade {
             assert_eq!(passages, 1);
             db.execute("DROP TABLE passage_flags", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 17);
+            assert_eq!(version(&db), 18);
         }
     }
 
@@ -1257,7 +1290,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=17
+                "SELECT (SELECT user_version FROM pragma_user_version)=18
              AND NOT EXISTS (SELECT 1 FROM speaker_labels)
              AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
                  spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7)
@@ -1310,7 +1343,7 @@ mod workspace_upgrade {
             assert_eq!(passages, 1);
             db.execute("DROP TABLE speaker_labels", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 17);
+            assert_eq!(version(&db), 18);
         }
     }
 
@@ -1330,7 +1363,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=17
+                "SELECT (SELECT user_version FROM pragma_user_version)=18
              AND NOT EXISTS (SELECT 1 FROM speaker_labels)
              AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
                  spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7 AND unit_budget IS NULL)
@@ -1378,7 +1411,7 @@ mod workspace_upgrade {
             "DROP TRIGGER IF EXISTS unindex_note;
              CREATE TRIGGER remove_frame_findings_too BEFORE DELETE ON sources BEGIN SELECT 1; END",
         ] {
-            for version in [12, 13, 14, 15, 16, 17] {
+            for version in [12, 13, 14, 15, 16, 17, 18] {
                 let db = match version {
                     12 => schema12(),
                     13 => schema13(),
@@ -1389,6 +1422,10 @@ mod workspace_upgrade {
                     db.execute_batch(include_str!("../src/db/schema16.sql")).unwrap();
                     db.pragma_update(None, "user_version", 16).unwrap();
                 } else if version == 17 {
+                    db.execute_batch(include_str!("../src/db/schema16.sql")).unwrap();
+                    db.execute_batch(include_str!("../src/db/schema17.sql")).unwrap();
+                    db.pragma_update(None, "user_version", 17).unwrap();
+                } else if version == 18 {
                     migrate(&db).unwrap();
                 }
                 db.execute_batch(ddl).unwrap();

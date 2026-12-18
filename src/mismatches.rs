@@ -5,6 +5,16 @@
 //! from the lexical rules in `analysis`: nothing here finds a fact of its own.
 //! This module only decides when two extracted values are the same value, and
 //! which passages are near enough to compare. Nothing is stored.
+//!
+//! Some values can show that two passages agree and can never be a candidate
+//! themselves. A number written out in words is one. So is a bare number on
+//! screen that belongs to the layout: a line of nothing but digits, as in a
+//! matrix, an axis or an editor's margin, and the numbers of a numbered list.
+//! The digits of a name such as `GPT-6` are not a value at all.
+//!
+//! Two bare numbers have no unit to show that they count the same thing, so
+//! they are compared only when one could be a misstatement of the other: see
+//! `Norm::comparable`.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -85,7 +95,9 @@ enum Norm {
     Date { year: String, day: Option<String> },
     /// Every way the digits can be read: `1.500` is 1500 in Romanian and one
     /// and a half in English. Each reading is digits times ten to a power.
-    Quantity(Vec<(String, i32)>),
+    /// `rounded` is filled for percentages only: each reading as a value and
+    /// the size of its last written digit.
+    Quantity { readings: Vec<(String, i32)>, rounded: Vec<(f64, f64)> },
     /// The supplied entities a mention may stand for.
     Entity(Vec<usize>),
 }
@@ -93,17 +105,52 @@ enum Norm {
 impl Norm {
     /// Whether two values can be the same value. A year agrees with any date
     /// in it, and two numbers agree when any reading of one is a reading of
-    /// the other, so an ambiguous separator never makes a candidate.
+    /// the other, so an ambiguous separator never makes a candidate. Two
+    /// percentages also agree when one is the other rounded: `8%` said over
+    /// `7.9%` shown. The coarser one must be written to whole percent or finer.
     fn agrees(&self, other: &Norm) -> bool {
         match (self, other) {
             (Norm::Date { year: a, day: x }, Norm::Date { year: b, day: y }) => match (x, y) {
                 (Some(x), Some(y)) => x == y,
                 _ => a == b,
             },
-            (Norm::Quantity(a), Norm::Quantity(b)) => a.iter().any(|reading| b.contains(reading)),
+            (
+                Norm::Quantity { readings: a, rounded: x },
+                Norm::Quantity { readings: b, rounded: y },
+            ) => {
+                a.iter().any(|reading| b.contains(reading))
+                    || x.iter().any(|&(one, fine)| {
+                        y.iter().any(|&(other, coarse)| {
+                            let step = fine.max(coarse);
+                            step <= 1.0 && (one - other).abs() <= step / 2.0 + step * 1e-9
+                        })
+                    })
+            }
             (Norm::Entity(a), Norm::Entity(b)) => a.iter().any(|index| b.contains(index)),
             _ => false,
         }
+    }
+}
+
+impl Norm {
+    /// Whether two bare numbers could be one quantity stated two ways: they
+    /// lie within a factor of ten of each other, or they have the same digits
+    /// at another scale, as 5 million and 5 billion do. 6.5 million said over
+    /// a `1` on screen is not a candidate.
+    fn comparable(&self, other: &Norm) -> bool {
+        let (Norm::Quantity { readings: a, .. }, Norm::Quantity { readings: b, .. }) = (self, other) else {
+            return true;
+        };
+        let value = |(digits, power): &(String, i32)| {
+            let value = digits.parse::<f64>().ok()? * 10f64.powi(*power);
+            (value.is_finite() && value > 0.0).then_some(value)
+        };
+        a.iter().any(|one| {
+            b.iter().any(|two| {
+                (one.0 == two.0 && one.0 != "0")
+                    || value(one).zip(value(two)).is_some_and(|(x, y)| x.max(y) < x.min(y) * 10.0)
+            })
+        })
     }
 }
 
@@ -122,6 +169,20 @@ struct Stated {
     start: f64,
     end: f64,
     values: BTreeMap<Kind, Vec<Span>>,
+    /// Values that can show agreement and never make a candidate.
+    quiet: BTreeMap<Kind, Vec<Norm>>,
+}
+
+impl Stated {
+    /// Everything of one kind the passage can agree on.
+    fn norms<'a>(&'a self, kind: &Kind) -> impl Iterator<Item = &'a Norm> {
+        let loud = self.values.get(kind).into_iter().flatten().map(|span| &span.norm);
+        loud.chain(self.quiet.get(kind).into_iter().flatten())
+    }
+
+    fn shares(&self, kind: &Kind, other: &Stated) -> bool {
+        self.norms(kind).any(|a| other.norms(kind).any(|b| a.agrees(b)))
+    }
 }
 
 fn digits_re() -> &'static Regex {
@@ -144,10 +205,27 @@ fn reading(digits: &str, mut power: i32) -> (String, i32) {
 
 /// Every reading of a run of digits with `.` and `,` in it.
 fn readings(number: &str, scale: i32) -> Vec<(String, i32)> {
+    let mut out = Vec::new();
+    for (digits, power) in written(number, scale) {
+        let value = reading(&digits, power);
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    if out.is_empty() {
+        // Neither a grouped number nor a decimal: it equals only itself.
+        out.push((number.to_string(), i32::MAX));
+    }
+    out
+}
+
+/// Every reading with its digits as written, so the power of ten is the size
+/// of the last written digit.
+fn written(number: &str, scale: i32) -> Vec<(String, i32)> {
     let groups: Vec<&str> = number.split(['.', ',']).collect();
     let marks: Vec<char> = number.chars().filter(|c| matches!(c, '.' | ',')).collect();
     if marks.is_empty() {
-        return vec![reading(number, scale)];
+        return vec![(number.to_string(), scale)];
     }
     let thousands = |list: &[&str]| list.iter().all(|group| group.len() == 3);
     let same = |list: &[char]| list.windows(2).all(|pair| pair[0] == pair[1]);
@@ -155,7 +233,7 @@ fn readings(number: &str, scale: i32) -> Vec<(String, i32)> {
     let mut out = Vec::new();
     // Every mark groups thousands.
     if groups[0].len() <= 3 && thousands(&groups[1..]) && same(&marks) {
-        out.push(reading(&groups.concat(), scale));
+        out.push((groups.concat(), scale));
     }
     // The last mark is the decimal point and the marks before it group thousands.
     let leading = &marks[..last - 1];
@@ -166,16 +244,26 @@ fn readings(number: &str, scale: i32) -> Vec<(String, i32)> {
             && leading[0] != marks[last - 1])
     {
         let power = scale - i32::try_from(groups[last].len()).unwrap_or(i32::MAX);
-        let value = reading(&groups.concat(), power);
-        if !out.contains(&value) {
-            out.push(value);
-        }
-    }
-    if out.is_empty() {
-        // Neither a grouped number nor a decimal: it equals only itself.
-        out.push((number.to_string(), i32::MAX));
+        out.push((groups.concat(), power));
     }
     out
+}
+
+/// A number with its readings, and for a percentage what each rounds to.
+fn quantity_norm(number: &str, scale: i32, unit: Option<&str>) -> Norm {
+    let rounded = if unit == Some("percent") {
+        written(number, scale)
+            .into_iter()
+            .filter_map(|(digits, power)| {
+                let step = 10f64.powi(power);
+                let value = digits.parse::<f64>().ok()? * step;
+                value.is_finite().then_some((value, step))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Norm::Quantity { readings: readings(number, scale), rounded }
 }
 
 fn unit_of(word: &str) -> Option<&'static str> {
@@ -216,7 +304,152 @@ fn quantity(text: &str) -> Option<(Option<&'static str>, Norm)> {
             }
         }
     }
-    Some((unit, Norm::Quantity(readings(digits.as_str(), scale))))
+    Some((unit, quantity_norm(digits.as_str(), scale, unit)))
+}
+
+/// What a word adds to a number written out in words.
+enum Word {
+    Unit(u64),
+    Tens(u64),
+    Hundred,
+    Scale(u32),
+}
+
+fn number_word(word: &str) -> Option<Word> {
+    const UNITS: [&str; 20] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 8] = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+    if let Some(value) = UNITS.iter().position(|unit| *unit == word) {
+        return Some(Word::Unit(value as u64));
+    }
+    if let Some(index) = TENS.iter().position(|tens| *tens == word) {
+        return Some(Word::Tens((index as u64 + 2) * 10));
+    }
+    Some(match word {
+        "hundred" | "sută" | "suta" | "sute" => Word::Hundred,
+        "thousand" | "mii" => Word::Scale(3),
+        "million" | "milioane" => Word::Scale(6),
+        "billion" | "miliarde" => Word::Scale(9),
+        // Romanian. `unu` and `nouă` are left out: they are also other words.
+        "doi" | "două" | "doua" => Word::Unit(2),
+        "trei" => Word::Unit(3),
+        "patru" => Word::Unit(4),
+        "cinci" => Word::Unit(5),
+        "șase" | "sase" => Word::Unit(6),
+        "șapte" | "sapte" => Word::Unit(7),
+        "opt" => Word::Unit(8),
+        "zece" => Word::Unit(10),
+        _ => return None,
+    })
+}
+
+/// Numbers written out in words, each with its unit if one follows: `four`,
+/// `twenty-five percent`, `three hundred million`. A lone `one` is left out,
+/// because it is rarely a count.
+fn spelled(text: &str) -> Vec<(Option<&'static str>, Norm)> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '%'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < words.len() && out.len() < FACTS {
+        if !matches!(number_word(words[at]), Some(Word::Unit(_) | Word::Tens(_))) {
+            at += 1;
+            continue;
+        }
+        let from = at;
+        let (mut total, mut current, mut scale) = (0_u64, 0_u64, u32::MAX);
+        // What the last word allows next: 2 after a ten, 1 after a unit.
+        let mut filled = 0;
+        while let Some(word) = words.get(at).and_then(|word| number_word(word)) {
+            match word {
+                Word::Unit(value) if filled == 0 || (filled == 2 && (1..10).contains(&value)) => {
+                    current += value;
+                    filled = 1;
+                }
+                Word::Tens(value) if filled == 0 => {
+                    current += value;
+                    filled = 2;
+                }
+                Word::Hundred if (1..10).contains(&current) => {
+                    current *= 100;
+                    filled = 0;
+                }
+                // Scales come largest first: two million three hundred thousand.
+                Word::Scale(power) if (1..1000).contains(&current) && power < scale => {
+                    total += current * 10_u64.pow(power);
+                    current = 0;
+                    scale = power;
+                    filled = 0;
+                }
+                _ => break,
+            }
+            at += 1;
+        }
+        total += current;
+        let unit = words.get(at).and_then(|word| unit_of(word));
+        if at - from == 1 && total == 1 && unit.is_none() {
+            continue;
+        }
+        out.push((unit, quantity_norm(&total.to_string(), 0, unit)));
+    }
+    out
+}
+
+/// Which bare numbers of an on-screen passage belong to its layout: each
+/// byte range is a line without a letter, or the number that starts a line
+/// in a run of three or more lines numbered one after another.
+fn layout(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    // The number that starts each line, with where its digits end.
+    let mut leading: Vec<Option<(u64, std::ops::Range<usize>)>> = Vec::new();
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let range = offset..offset + line.len();
+        offset = range.end + 1;
+        if !line.chars().any(char::is_alphabetic) {
+            out.push(range);
+            leading.push(None);
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let digits = line[indent..].bytes().take_while(u8::is_ascii_digit).count();
+        let number = line[indent..indent + digits].parse::<u64>().ok();
+        leading.push(number.map(|number| (number, range.start..range.start + indent + digits)));
+    }
+    let mut run: Vec<&std::ops::Range<usize>> = Vec::new();
+    let mut last = None;
+    for line in leading.iter().chain([&None]) {
+        match line {
+            Some((number, range)) if run.is_empty() || last.and_then(|n: u64| n.checked_add(1)) == Some(*number) => {
+                run.push(range);
+                last = Some(*number);
+            }
+            other => {
+                if run.len() >= 3 {
+                    out.extend(run.iter().map(|range| (*range).clone()));
+                }
+                run.clear();
+                last = None;
+                if let Some((number, range)) = other {
+                    run.push(range);
+                    last = Some(*number);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the digits at `start` end a name, as in `GPT-6` or `COVID-19`.
+fn in_name(text: &str, start: usize) -> bool {
+    let mut before = text[..start].chars().rev();
+    matches!(before.next(), Some('-' | '\u{2011}')) && before.next().is_some_and(char::is_alphabetic)
 }
 
 /// What one passage states, or nothing when it states no comparable value.
@@ -225,11 +458,14 @@ fn quantity(text: &str) -> Option<(Option<&'static str>, Norm)> {
 fn stated(
     (ordinal, start, end): (i64, f64, f64),
     text: &str,
+    screen: bool,
     entities: &[Entity],
     dictionary: &[EntityPattern],
     incomplete: &mut usize,
 ) -> Option<Stated> {
     let mut values: BTreeMap<Kind, Vec<Span>> = BTreeMap::new();
+    let mut quiet: BTreeMap<Kind, Vec<Norm>> = BTreeMap::new();
+    let layout = if screen { layout(text) } else { Vec::new() };
     let mut cut = false;
     for (count, fact) in fact_spans(text).enumerate() {
         if count == FACTS {
@@ -243,9 +479,16 @@ fn stated(
                 let day = (fact.text.len() > 4).then(|| fact.text.to_string());
                 (DATE, String::new(), Norm::Date { year, day })
             }
+            FactGroup::Amount | FactGroup::Number if in_name(text, fact.start) => continue,
             FactGroup::Amount | FactGroup::Number => match quantity(fact.text) {
                 Some((Some(unit), norm)) => (AMOUNT, unit.to_string(), norm),
-                Some((None, norm)) => (NUMBER, String::new(), norm),
+                Some((None, norm)) => {
+                    if layout.iter().any(|range| range.start <= fact.start && fact.end <= range.end) {
+                        quiet.entry(Kind { rank: NUMBER, qualifier: String::new() }).or_default().push(norm);
+                        continue;
+                    }
+                    (NUMBER, String::new(), norm)
+                }
                 None => continue,
             },
         };
@@ -277,14 +520,22 @@ fn stated(
             Err(_) => cut = true,
         }
     }
+    for (unit, norm) in spelled(text) {
+        let kind = match unit {
+            Some(unit) => Kind { rank: AMOUNT, qualifier: unit.to_string() },
+            None => Kind { rank: NUMBER, qualifier: String::new() },
+        };
+        quiet.entry(kind).or_default().push(norm);
+    }
     *incomplete += usize::from(cut);
-    (!values.is_empty()).then_some(Stated { ordinal, start, end, values })
+    (!values.is_empty() || !quiet.is_empty()).then_some(Stated { ordinal, start, end, values, quiet })
 }
 
 /// Every passage of one source that states a comparable value, in time order.
 fn load(
     db: &Connection,
     source_id: &str,
+    screen: bool,
     entities: &[Entity],
     dictionary: &[EntityPattern],
     stop: Instant,
@@ -302,7 +553,7 @@ fn load(
         }
         let text: String = row.get(3)?;
         let times = (row.get(0)?, row.get(1)?, row.get(2)?);
-        out.extend(stated(times, &text, entities, dictionary, incomplete));
+        out.extend(stated(times, &text, screen, entities, dictionary, incomplete));
     }
     out.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.ordinal.cmp(&b.ordinal)));
     Ok(out)
@@ -336,9 +587,7 @@ fn near(one: &Stated, others: &[Stated], reach: &[f64], window: f64) -> Vec<usiz
 /// other side.
 fn echoed(spans: &[Span], kind: &Kind, others: &[Stated], nearby: &[usize]) -> bool {
     spans.iter().all(|span| {
-        nearby.iter().any(|&index| {
-            others[index].values.get(kind).is_some_and(|theirs| theirs.iter().any(|other| span.norm.agrees(&other.norm)))
-        })
+        nearby.iter().any(|&index| others[index].norms(kind).any(|other| span.norm.agrees(other)))
     })
 }
 
@@ -460,8 +709,8 @@ pub fn find_mismatches(store: &Store, request: MismatchRequest<'_>) -> Result<Va
         .ok_or_else(|| Error::source_unavailable(NO_TEXT))?;
 
     let mut incomplete = 0_usize;
-    let said = load(&db, &speech_id, &entities, &dictionary, stop, &mut incomplete)?;
-    let shown = load(&db, &visual_id, &entities, &dictionary, stop, &mut incomplete)?;
+    let said = load(&db, &speech_id, false, &entities, &dictionary, stop, &mut incomplete)?;
+    let shown = load(&db, &visual_id, true, &entities, &dictionary, stop, &mut incomplete)?;
     let (said_reach, shown_reach) = (reach(&said), reach(&shown));
 
     // Whether a kind of value in an on-screen passage is echoed by the speech
@@ -480,7 +729,10 @@ pub fn find_mismatches(store: &Store, request: MismatchRequest<'_>) -> Result<Va
                 let Some(theirs) = screen.values.get(kind) else {
                     continue;
                 };
-                if ours.iter().any(|a| theirs.iter().any(|b| a.norm.agrees(&b.norm))) {
+                if speech.shares(kind, screen) {
+                    continue;
+                }
+                if kind.rank == NUMBER && !ours.iter().any(|a| theirs.iter().any(|b| a.norm.comparable(&b.norm))) {
                     continue;
                 }
                 if echoed(ours, kind, &shown, &nearby) {
@@ -549,7 +801,7 @@ pub fn find_mismatches(store: &Store, request: MismatchRequest<'_>) -> Result<Va
     let end = request.offset + page.len();
     let truncated = end < total;
     let mut out = Map::new();
-    out.insert("method".into(), json!("lexical-v1"));
+    out.insert("method".into(), json!("lexical-v2"));
     out.insert("format".into(), serde_json::to_value(request.format).unwrap_or_default());
     out.insert("total".into(), json!(total));
     out.insert("truncated".into(), json!(truncated));
@@ -621,6 +873,87 @@ mod tests {
     }
 
     #[test]
+    fn a_percentage_agrees_with_what_it_rounds_to() {
+        for (a, b) in [
+            ("8%", "7.9%"),
+            ("48 percent", "48.1%"),
+            ("7.9%", "7.94%"),
+            ("48,1%", "48%"),
+            ("8%", "8.5%"),
+        ] {
+            assert!(number(a).agrees(&number(b)), "{a} and {b}");
+            assert!(number(b).agrees(&number(a)), "{b} and {a}");
+        }
+        // Not a rounding of the other, or not a percentage, or rounded to tens.
+        for (a, b) in [("8%", "7.4%"), ("8%", "9%"), ("50%", "48.1%"), ("8", "7.9"), ("8 million", "7.9 million")] {
+            assert!(!number(a).agrees(&number(b)), "{a} and {b}");
+        }
+    }
+
+    #[test]
+    fn bare_numbers_are_comparable_within_a_factor_of_ten_or_at_another_scale() {
+        for (a, b) in [("12", "21"), ("300", "350"), ("5 million", "5 billion"), ("1.5", "15"), ("99", "10"), ("1,5", "9")] {
+            assert!(number(a).comparable(&number(b)), "{a} and {b}");
+            assert!(number(b).comparable(&number(a)), "{b} and {a}");
+        }
+        for (a, b) in [("6.5 million", "1"), ("6.5 million", "44"), ("300", "12"), ("0", "7"), ("0", "0.0"), ("1.2.3", "5")] {
+            assert!(!number(a).comparable(&number(b)), "{a} and {b}");
+        }
+    }
+
+    #[test]
+    fn numbers_in_words_are_read_with_their_unit() {
+        let read = |text: &str| -> Vec<(Option<&str>, Norm)> { spelled(text) };
+        for (text, unit, digits) in [
+            ("these four models", None, "4"),
+            ("Twenty-five percent of them", Some("percent"), "25"),
+            ("three hundred million dollars", Some("usd"), "300000000"),
+            ("two million three hundred thousand", None, "2300000"),
+            ("nineteen", None, "19"),
+            ("one hundred", None, "100"),
+            ("patru milioane lei", Some("ron"), "4000000"),
+        ] {
+            let found = read(text);
+            assert_eq!(found.len(), 1, "{text}");
+            assert_eq!(found[0].0, unit, "{text}");
+            assert!(found[0].1.agrees(&number(digits)), "{text}");
+        }
+        // Two numbers side by side stay two numbers.
+        assert_eq!(read("two three").len(), 2);
+        // A lone `one` is rarely a count, and a scale word alone is none.
+        assert!(read("one of the best, a million times").is_empty());
+        assert!(read("eight percent")[0].1.agrees(&number("7.9%")));
+    }
+
+    #[test]
+    fn layout_numbers_and_names_make_no_candidate() {
+        let mut incomplete = 0;
+        let mut read = |text: &str, screen: bool| stated((1, 0.0, 1.0), text, screen, &[], &[], &mut incomplete);
+        let bare = Kind { rank: NUMBER, qualifier: String::new() };
+        // A matrix, an axis and a margin of line numbers are lines without a letter.
+        let code = read("12\ntheorem sum : 2 + 2 = 4\n13\n0.1 0.5 0.3\n[1, 2]", true).unwrap();
+        let loud: Vec<&str> = code.values[&bare].iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(loud, ["2", "2", "4"]);
+        assert_eq!(code.quiet[&bare].len(), 7);
+        // The same text said aloud has no layout.
+        assert_eq!(read("12\n13", false).unwrap().values[&bare].len(), 2);
+        // Three lines numbered one after another are a list or a listing.
+        let list = read("7 import Mathlib\n8 open Nat\n9 def f := 30\nSeen 5 times", true).unwrap();
+        let loud: Vec<&str> = list.values[&bare].iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(loud, ["30", "5"]);
+        // Two such lines are not, and neither are lines out of order.
+        assert_eq!(read("7 apples\n8 pears", true).unwrap().values[&bare].len(), 2);
+        assert_eq!(read("7 apples\n9 pears\n8 plums", true).unwrap().values[&bare].len(), 3);
+        // A unit or a year on a line of its own is still a value.
+        let slide = read("48.1%\n1976", true).unwrap();
+        assert!(slide.quiet.is_empty());
+        assert_eq!(slide.values.len(), 2);
+        // The digits of a name are not a number.
+        assert!(read("GPT-6 and COVID-19", false).is_none());
+        assert_eq!(read("from -6 to 3-4", false).unwrap().values[&bare].len(), 3);
+    }
+
+    #[test]
     fn a_unit_is_named_the_same_however_it_is_written() {
         for (text, named) in [
             ("$5", Some("usd")),
@@ -651,7 +984,13 @@ mod tests {
 
     #[test]
     fn passages_are_near_when_the_gap_between_them_is_within_the_window() {
-        let at = |ordinal: i64, start: f64, end: f64| Stated { ordinal, start, end, values: BTreeMap::new() };
+        let at = |ordinal: i64, start: f64, end: f64| Stated {
+            ordinal,
+            start,
+            end,
+            values: BTreeMap::new(),
+            quiet: BTreeMap::new(),
+        };
         // A caption that stays up for a minute reaches a line said at its end.
         let shown = vec![at(1, 0.0, 60.0), at(2, 10.0, 12.0), at(3, 30.0, 31.0), at(4, 70.0, 71.0)];
         let lasting = reach(&shown);

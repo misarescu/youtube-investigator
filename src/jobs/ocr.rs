@@ -13,8 +13,9 @@ pub const ENGINE_VERSION: &str = "3.10.1";
 pub const MODEL: &str = "PP-OCRv6-small";
 pub const MODEL_SOURCE: &str = "RapidAI/RapidOCR v3.10.0, inside the rapidocr 3.10.1 wheel";
 pub const MODEL_LICENSE: &str = "Apache-2.0";
-/// Changes whenever the binding would read the same frame differently.
-pub const BINDING_REVISION: u32 = 1;
+/// Changes whenever the binding, or the rules here that drop lines, would
+/// read the same frame differently.
+pub const BINDING_REVISION: u32 = 2;
 
 /// A model file as the engine's package ships it.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -133,13 +134,95 @@ fn extent(corners: &Corners) -> (i64, i64, i64) {
     (top, bottom, left)
 }
 
+/// A stray line is at most this many characters long.
+pub const STRAY_CHARS: usize = 2;
+/// A line the engine is at least this sure of is never a stray.
+pub const STRAY_CONFIDENCE: f64 = 0.9;
+
+/// The writing systems the engine tells apart badly on stylized graphics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Latin,
+    Cyrillic,
+    Greek,
+    /// Han, kana and hangul.
+    Cjk,
+    Arabic,
+    Hebrew,
+}
+
+const SCRIPTS: [Script; 6] =
+    [Script::Latin, Script::Cyrillic, Script::Greek, Script::Cjk, Script::Arabic, Script::Hebrew];
+
+fn script(c: char) -> Option<Script> {
+    Some(match c as u32 {
+        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F | 0x1E00..=0x1EFF if c.is_alphabetic() => Script::Latin,
+        0x370..=0x3FF | 0x1F00..=0x1FFF if c.is_alphabetic() => Script::Greek,
+        0x400..=0x52F => Script::Cyrillic,
+        0x590..=0x5FF => Script::Hebrew,
+        0x600..=0x6FF | 0x750..=0x77F => Script::Arabic,
+        0x1100..=0x11FF | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => Script::Cjk,
+        _ => return None,
+    })
+}
+
+/// Letters of each script in a text, in the order of `SCRIPTS`.
+fn letters(text: &str) -> [usize; 6] {
+    let mut counts = [0; 6];
+    for found in text.chars().filter_map(script) {
+        counts[SCRIPTS.iter().position(|one| *one == found).unwrap_or(0)] += 1;
+    }
+    counts
+}
+
+/// Which lines are stray glyphs: a line of one or two characters, all of them
+/// letters of a script that is not the one most of the frame's letters are
+/// in, which the engine is less than `STRAY_CONFIDENCE` sure of. A stylized
+/// title in English is often read with a few such Han characters beside it.
+/// A frame whose scripts tie has no main script, and nothing in it is stray.
+fn strays(lines: &[Line]) -> Vec<bool> {
+    let mut total = [0; 6];
+    for line in lines {
+        for (sum, count) in total.iter_mut().zip(letters(&line.text)) {
+            *sum += count;
+        }
+    }
+    let most = total.iter().copied().max().unwrap_or(0);
+    let main = (most > 0 && total.iter().filter(|count| **count == most).count() == 1)
+        .then(|| total.iter().position(|count| *count == most))
+        .flatten();
+    lines
+        .iter()
+        .map(|line| {
+            let text = line.text.trim();
+            let chars = text.chars().count();
+            let own = letters(text);
+            main.is_some_and(|main| {
+                chars <= STRAY_CHARS
+                    && line.confidence < STRAY_CONFIDENCE
+                    && own[main] == 0
+                    && own.iter().sum::<usize>() == chars
+            })
+        })
+        .collect()
+}
+
 /// Put the lines of a frame in reading order: rows from the top, and within a
 /// row from the left. Lines below `min_confidence` and lines without text are
-/// left out. `None` means the frame shows no text.
-pub fn read(lines: Vec<Line>, min_confidence: f64) -> Option<Reading> {
-    let mut lines: Vec<(i64, i64, i64, Line)> = lines
+/// left out, and with `drop_strays` so are stray glyphs of another script.
+/// `None` means the frame shows no text.
+pub fn read(lines: Vec<Line>, min_confidence: f64, drop_strays: bool) -> Option<Reading> {
+    let lines: Vec<Line> = lines
         .into_iter()
         .filter(|line| line.confidence >= min_confidence && !line.text.trim().is_empty())
+        .collect();
+    let stray = if drop_strays { strays(&lines) } else { vec![false; lines.len()] };
+    let mut lines: Vec<(i64, i64, i64, Line)> = lines
+        .into_iter()
+        .zip(stray)
+        .filter(|(_, stray)| !stray)
+        .map(|(line, _)| line)
         .map(|line| {
             let (top, bottom, left) = extent(&line.corners);
             (top, bottom, left, line)
@@ -357,20 +440,52 @@ mod tests {
                 line("   ", 0, 100, 0.1),
             ],
             0.0,
+            true,
         )
         .unwrap();
         assert_eq!(reading.lines, ["left", "right", "below"]);
         assert_eq!(reading.confidence, 0.7);
         assert_eq!(reading.boxes[2][0], [40, 200]);
-        assert_eq!(read(vec![line(" ", 0, 0, 0.9)], 0.0), None);
+        assert_eq!(read(vec![line(" ", 0, 0, 0.9)], 0.0, true), None);
         // The threshold drops lines, and its default of zero drops none.
-        let kept = read(vec![line("sure", 0, 0, 0.9), line("unsure", 0, 50, 0.2)], 0.5).unwrap();
+        let kept = read(vec![line("sure", 0, 0, 0.9), line("unsure", 0, 50, 0.2)], 0.5, true).unwrap();
         assert_eq!(kept.lines, ["sure"]);
-        assert_eq!(read(vec![line("unsure", 0, 50, 0.0)], 0.0).unwrap().confidence, 0.0);
+        assert_eq!(read(vec![line("unsure", 0, 50, 0.0)], 0.0, true).unwrap().confidence, 0.0);
+    }
+
+    #[test]
+    fn stray_glyphs_of_another_script_are_left_out() {
+        let texts = |lines: Vec<Line>| read(lines, 0.0, true).map(|reading| reading.lines).unwrap_or_default();
+        // A stylized English title read with four Han characters beside it.
+        let title = |confidence: f64| {
+            vec![
+                line("Two Minute Papers", 0, 0, 0.95),
+                line("中", 0, 40, confidence),
+                line("高", 150, 40, confidence),
+                line("小", 0, 80, confidence),
+                line("国", 0, 120, confidence),
+            ]
+        };
+        assert_eq!(texts(title(0.5)), ["Two Minute Papers"]);
+        // With the rule switched off, every line the engine read is kept.
+        assert_eq!(read(title(0.5), 0.0, false).unwrap().lines.len(), 5);
+        // The engine was sure of them, so they stay.
+        assert_eq!(texts(title(STRAY_CONFIDENCE)).len(), 5);
+        // Longer text in another script is content, however unsure.
+        assert_eq!(texts(vec![line("Learn Chinese today", 0, 0, 0.9), line("中文课", 0, 40, 0.3)]).len(), 2);
+        // In a frame mostly in that script nothing is stray, and the lone Latin letters are.
+        let page = vec![line("人工智能的未来", 0, 0, 0.9), line("中", 0, 40, 0.4), line("AI", 0, 80, 0.4)];
+        assert_eq!(texts(page), ["人工智能的未来", "中"]);
+        // Digits and signs belong to no script and are never stray.
+        assert_eq!(texts(vec![line("Score", 0, 0, 0.9), line("42", 0, 40, 0.2), line("→", 0, 80, 0.2)]).len(), 3);
+        // Romanian and Cyrillic letters are told apart, and accents are Latin.
+        assert_eq!(texts(vec![line("Știință și artă", 0, 0, 0.9), line("ță", 0, 40, 0.2), line("Ж", 0, 80, 0.2)]), ["Știință și artă", "ță"]);
+        // Scripts that tie leave no main script.
+        assert_eq!(texts(vec![line("ab", 0, 0, 0.2), line("中国", 0, 40, 0.2)]).len(), 2);
     }
 
     fn shown(text: &str) -> Option<Reading> {
-        read(vec![line(text, 0, 0, 0.9)], 0.0)
+        read(vec![line(text, 0, 0, 0.9)], 0.0, true)
     }
 
     #[test]
@@ -413,7 +528,7 @@ mod tests {
         // A frame with more text than one passage holds becomes several.
         let lines = (0..3).map(|row| line(&"x".repeat(MAX_LINE_CHARS - 1), 0, row * 30, 0.9)).collect();
         let mut texts = Texts::default();
-        texts.sample(0.0, "a", read(lines, 0.0), 9, usize::MAX).unwrap();
+        texts.sample(0.0, "a", read(lines, 0.0, true), 9, usize::MAX).unwrap();
         let passages = texts.finish(5.0, 9, usize::MAX).unwrap();
         assert_eq!(passages.len(), 3);
         assert!(passages.iter().all(|p| p.boxes.len() == 1 && p.start == 0.0 && p.end == 5.0));

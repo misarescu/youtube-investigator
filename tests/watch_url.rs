@@ -502,6 +502,9 @@ fn a_refused_download_reports_a_fixed_message_and_stores_nothing() {
         assert_eq!(failed.state, "failed", "{reply}");
         assert_eq!(failed.error.as_deref(), Some(class.message()), "{reply}");
         assert_eq!(failed.error_class.as_deref(), Some(class.class()));
+        // A download that fails before any picture is read still has its times.
+        let (started, finished) = (failed.started_at.clone().unwrap(), failed.finished_at.clone().unwrap());
+        assert!(failed.created_at.clone().unwrap() <= started && started <= finished, "{failed:?}");
         f.no_download_left();
         f.nothing_stored();
     }

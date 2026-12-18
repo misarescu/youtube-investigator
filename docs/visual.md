@@ -39,6 +39,7 @@ yt-investigator models list
 
 - Consecutive samples with identical text merge into one timed passage in `passages`, linked to the frame where the text first appeared (`SOURCE_ID:fN`).
 - `OCR_MIN_CONFIDENCE` (default `0`, range `0` to `1`) filters out low-confidence OCR lines; setting `0.5` drops stray noise lines at the cost of possibly hiding faint text.
+- `OCR_DROP_STRAY_GLYPHS` (default `1`) leaves out lone characters of another script that the engine is unsure of, such as a Han character read off a stylized English title; `0` keeps them.
 - `OCR_THREADS` (default `2`, range `1` to `32`) controls CPU threads without changing output.
 - **Known limitation:** Capital letters with Romanian diacritics are misread far more often than mixed case (~41% intact vs. ~92% in mixed case in synthetic tests; `Ș` often becomes `Ş`, which search folds, while `Ț` and `Ă` can lose or alter diacritics). See [on-screen text](ingestion.md#on-screen-text).
 

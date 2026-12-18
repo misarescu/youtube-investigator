@@ -20,7 +20,7 @@ use super::chunks::{
 };
 use super::{
     DOWNLOAD_LOCK, INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, RESUME_SECONDS,
-    WAITING_FOR_DOWNLOAD, ledger, now_unix, sampler, url_audio,
+    WAITING_FOR_DOWNLOAD, WORKER_SECONDS, ledger, now_unix, sampler, url_audio,
 };
 use crate::config::{Settings, WhisperDevice};
 use crate::db::Store;
@@ -34,6 +34,27 @@ use crate::ingestion::{authorize_archive, decode_ffmpeg_fd, executable, verify_a
 use crate::media::{CACHE_TOO_SMALL, Cache, Reservation, waiting_reason};
 
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
+const BEAT_EVERY: Duration = Duration::from_secs(5);
+
+/// Ends a worker's row when the process leaves its loop for any reason, so
+/// the queue shows no worker at once and not after the heartbeat lapses. A
+/// killed process cannot do this, and its row lapses on its own.
+struct Presence<'a> {
+    jobs: &'a Jobs,
+    id: String,
+}
+
+impl Drop for Presence<'_> {
+    fn drop(&mut self) {
+        let _ = self.jobs.with_tx(|db| {
+            db.execute(
+                "UPDATE workers SET seen=?1,until=?1 WHERE id=?2",
+                params![now_unix(), self.id],
+            )?;
+            Ok(())
+        });
+    }
+}
 const INTERRUPTED: &str = "Worker interrupted or resource limit reached";
 const FAILED: &str =
     "Transcription failed. Check FFmpeg, Faster-Whisper, input, language, model and limits";
@@ -300,8 +321,8 @@ impl Jobs {
                                 _ => CACHE_TOO_SMALL,
                             };
                             db.execute(
-                                "UPDATE media_jobs SET state='failed',error=?,waiting=NULL WHERE id=?",
-                                params![message, id],
+                                "UPDATE media_jobs SET state='failed',error=?,waiting=NULL,finished=? WHERE id=?",
+                                params![message, now, id],
                             )?;
                             continue;
                         }
@@ -312,10 +333,10 @@ impl Jobs {
                 let updated = db.execute(
                     "UPDATE media_jobs SET state='running',lease=?,lease_until=?,deadline=?,
                         audio_seconds=NULL,done_seconds=NULL,resumed_seconds=NULL,started=NULL,
-                        updated=NULL,flagged=NULL,device=NULL,waiting=NULL,transfer_done=?
+                        updated=NULL,flagged=NULL,device=NULL,waiting=NULL,claimed=?,transfer_done=?
                      WHERE id=? AND state='queued'",
                     params![
-                        lease, now + LEASE_SECONDS, now + timeout as f64,
+                        lease, now + LEASE_SECONDS, now + timeout as f64, now,
                         input_bytes.map(|size| if cached { size as i64 } else { 0 }), id,
                     ],
                 )?;
@@ -440,6 +461,24 @@ impl Jobs {
         })
     }
 
+    /// Record that this worker process is watching the queue. Rows of workers
+    /// that stopped long ago are removed, so the table stays small.
+    fn beat(&self, worker: &str) -> Result<()> {
+        self.with_tx(|db| {
+            let now = now_unix();
+            db.execute(
+                "INSERT INTO workers(id,started,seen,until) VALUES(?1,?2,?2,?3)
+                 ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,until=excluded.until",
+                params![worker, now, now + WORKER_SECONDS],
+            )?;
+            db.execute(
+                "DELETE FROM workers WHERE id<>? AND until<=?",
+                params![worker, now - RESUME_SECONDS],
+            )?;
+            Ok(())
+        })
+    }
+
     fn heartbeat(&self, lease: &str) -> Result<bool> {
         self.with_tx(|db| {
             Ok(db.execute(
@@ -451,8 +490,10 @@ impl Jobs {
 
     fn fail(&self, lease: &str, message: &str) -> Result<()> {
         self.with_tx(|db| {
-            db.execute("UPDATE media_jobs SET state='failed',error=?,lease=NULL WHERE lease=? AND state='running'",
-                params![message,lease])?;
+            db.execute(
+                "UPDATE media_jobs SET state='failed',error=?,lease=NULL,finished=? WHERE lease=? AND state='running'",
+                params![message, now_unix(), lease],
+            )?;
             Ok(())
         })
     }
@@ -803,7 +844,7 @@ impl Jobs {
                 let changed = db.execute(
                     "UPDATE media_jobs SET state='completed',lease=NULL,source_id=?,language=?,
                        file=NULL,identity=NULL,origin=NULL,work_key=NULL,
-                       done_seconds=audio_seconds,updated=?,flagged=?,cpu_seconds=?,wall_seconds=?
+                       done_seconds=audio_seconds,updated=?,finished=unixepoch('subsec'),flagged=?,cpu_seconds=?,wall_seconds=?
                      WHERE lease=? AND state='running' AND lease_until>? AND deadline>?",
                     params![
                         source_id,
@@ -926,6 +967,7 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "MEDIA_ROOT_MAX_BYTES",
         "OCR_INTERVAL_SECONDS",
         "OCR_MIN_CONFIDENCE",
+        "OCR_DROP_STRAY_GLYPHS",
         "OCR_THREADS",
         // Read by the attempt and passed to the downloader's command line alone.
         "URL_MEDIA_PROXY",
@@ -986,6 +1028,10 @@ pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
             thread::sleep(Duration::from_secs(2));
         }).map_err(|_| Error::runtime("Cannot start media delivery"))?;
     }
+    // Declared before the attempts, so they are stopped before the row ends.
+    let presence = Presence { jobs: &jobs, id: Uuid::new_v4().simple().to_string() };
+    jobs.beat(&presence.id)?;
+    let mut beaten = Instant::now();
     let mut active = Vec::new();
     let mut started = 0;
     // Downloads of jobs that will not resume are removed at start, after each
@@ -998,6 +1044,10 @@ pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
             swept = Instant::now();
             let _ = url_audio::sweep(&jobs, None);
             let _ = jobs.sweep_media();
+        }
+        if beaten.elapsed() >= BEAT_EVERY {
+            beaten = Instant::now();
+            jobs.beat(&presence.id)?;
         }
         while active.len() < jobs.store.settings.worker_concurrency && !(once && started > 0) {
             let Some(lease) = jobs.claim()? else {

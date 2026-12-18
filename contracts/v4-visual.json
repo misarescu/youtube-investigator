@@ -2524,6 +2524,11 @@
           "oldest_upload_seconds": null,
           "oldest_deletion_seconds": null
         },
+        "workers": {
+          "running": 0,
+          "last_seen_seconds": null,
+          "queued_without_worker": 0
+        },
         "operations": [],
         "measurement": "Retained audited calls. Rate uses starts over 60 seconds. Latency includes completed successes and errors. Dictionary response bytes and net savings vs full items use compact UTF-8 JSON, estimated at four bytes per token. Discovery counts accumulate audited investigate responses including resumes. Gaps count reported coverage only. Provider units, search calls and URL downloads use the current Pacific day. URL download counts include downloads that are queued and not yet started. Stored media is counted from its reference rows. Local usage counts retained completed media jobs and live worker slots, without pricing or CPU-time estimates."
       }
@@ -5494,7 +5499,7 @@
       "differs": "find_mismatches is new in v1.6: it compares what was said with the text on screen and lists candidates.",
       "isError": false,
       "structuredContent": {
-        "method": "lexical-v1",
+        "method": "lexical-v2",
         "format": "compact",
         "total": 0,
         "truncated": false,
@@ -5547,7 +5552,7 @@
       "differs": "find_mismatches is new in v1.6: it compares what was said with the text on screen and lists candidates.",
       "isError": false,
       "structuredContent": {
-        "method": "lexical-v1",
+        "method": "lexical-v2",
         "format": "standard",
         "total": 3,
         "truncated": false,
@@ -5860,6 +5865,9 @@
         "state": "queued",
         "error": null,
         "created": "<clock>",
+        "created_at": "<time>",
+        "started_at": null,
+        "finished_at": null,
         "source_id": null,
         "audio_seconds": null,
         "progress": null,
@@ -5892,6 +5900,9 @@
         "state": "running",
         "error": null,
         "created": "<clock>",
+        "created_at": "<time>",
+        "started_at": "<time>",
+        "finished_at": null,
         "source_id": null,
         "audio_seconds": null,
         "progress": null,
@@ -5927,6 +5938,9 @@
             "state": "running",
             "error": null,
             "created": "<clock>",
+            "created_at": "<time>",
+            "started_at": "<time>",
+            "finished_at": null,
             "source_id": null,
             "audio_seconds": null,
             "progress": null,
@@ -5954,6 +5968,9 @@
             "state": "queued",
             "error": null,
             "created": "<clock>",
+            "created_at": "<time>",
+            "started_at": null,
+            "finished_at": null,
             "source_id": null,
             "audio_seconds": null,
             "progress": null,

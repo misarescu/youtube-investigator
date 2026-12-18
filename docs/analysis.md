@@ -108,6 +108,17 @@ rules above, with no model, and stores nothing.
   one being described has no text to compare. Use
   [`get_timeline`](ingestion.md#looking-at-what-was-shown) to list the frames
   beside a claim and look at them.
+- Values that only look different are not candidates. Two percentages agree
+  when one is the other rounded (`8%` said, `7.9%` shown). A number written in
+  words counts as stated (`four` beside `4`) and is never listed itself.
+- Bare numbers have no unit to tie them together, so two of them are compared
+  only when they lie within a factor of ten of each other or have the same
+  digits at another scale (5 million and 5 billion). 6.5 million said over a
+  `1 goal` counter on screen is not a candidate, and neither is 300 over 12.
+- Numbers that belong to the layout of the screen are not candidates: a line
+  without a letter (a matrix, an axis, a margin of line numbers) and the number
+  that starts a line in three or more lines numbered one after another. The
+  digits that end a name such as `GPT-6` are not a number.
 - Every candidate is **unverified** and none is a verdict. A speech-recognition
   error, a misread character on screen, or two values that both belong there
   (a founding year on a slide during a sentence about a later year) all produce
@@ -144,7 +155,7 @@ In MCP the arguments are `video`, `source_ids`, `window_seconds`, `entities`,
 
 ```json
 {
-  "method": "lexical-v1",
+  "method": "lexical-v2",
   "format": "compact",
   "total": 3,
   "truncated": false,

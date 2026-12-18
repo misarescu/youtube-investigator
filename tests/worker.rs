@@ -349,6 +349,12 @@ fn long_audio_is_cut_into_windows_and_a_retry_resumes_after_the_last_finished_on
         .job_id;
     let queued = jobs.status(&id).unwrap();
     assert_eq!((queued.progress, queued.eta_seconds, queued.audio_seconds), (None, None, None));
+    // No worker has started, and the job has neither started nor finished.
+    assert_eq!(queued.waiting.as_deref(), Some("waiting_for_worker"));
+    assert_eq!((&queued.started_at, &queued.finished_at), (&None, &None));
+    let stamp = regex::Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00$").unwrap();
+    let created = queued.created_at.clone().unwrap();
+    assert!(stamp.is_match(&created), "{created}");
 
     // The second window fails. The first is kept and reported.
     worker();
@@ -358,15 +364,33 @@ fn long_audio_is_cut_into_windows_and_a_retry_resumes_after_the_last_finished_on
     assert_eq!(failed.progress, Some(40.0));
     assert_eq!(failed.eta_seconds, None);
     assert_eq!(failed.device.as_deref(), Some("cpu"));
+    // A failure records when the attempt was claimed and when it ended.
+    let (started, finished) = (failed.started_at.clone().unwrap(), failed.finished_at.clone().unwrap());
+    assert!(stamp.is_match(&started) && stamp.is_match(&finished), "{failed:?}");
+    assert!(created <= started && started <= finished, "{failed:?}");
+    // The worker ended its own row on the way out, so none is running.
+    let (rows, running): (i64, i64) = f
+        .app
+        .store
+        .connect()
+        .unwrap()
+        .query_row("SELECT count(*),count(*) FILTER (WHERE until>unixepoch('subsec')) FROM workers", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((rows, running), (1, 0));
     assert_eq!(chunk_rows(&f), 1);
     f.no_evidence();
 
-    // The retry runs windows two and three only.
-    assert_eq!(jobs.retry(&id).unwrap().job_id, id);
+    // The retry runs windows two and three only. It is a new attempt with new times.
+    let retried = jobs.retry(&id).unwrap();
+    assert_eq!(retried.job_id, id);
+    assert_eq!((&retried.started_at, &retried.finished_at), (&None, &None));
     assert_eq!(chunk_rows(&f), 1);
     worker();
     let done = jobs.status(&id).unwrap();
     assert_eq!(done.state, "completed", "{done:?}");
+    assert!(done.started_at.clone().unwrap() >= finished && done.finished_at.clone().unwrap() >= done.started_at.clone().unwrap());
     assert_eq!(done.progress, Some(100.0));
     assert_eq!(done.eta_seconds, None);
     assert_eq!(done.flagged_segments, Some(0));
@@ -978,7 +1002,8 @@ fn a_visual_job_waits_for_cache_space_and_both_queues_two_independent_jobs() {
     assert_ne!(speech.work_id, visual.work_id);
     assert_ne!(speech.job_id, visual.job_id);
     let shown = serde_json::to_value(&speech).unwrap();
-    assert!(shown.get("analysis").is_none() && shown["waiting"].is_null());
+    // No worker runs in this test, and a queued job says so.
+    assert!(shown.get("analysis").is_none() && shown["waiting"] == "waiting_for_worker");
     assert_eq!(shown["visual_job"]["analysis"], "visual");
     assert_eq!(shown["visual_job"]["language"], Value::Null);
     assert_eq!(shown["extraction_method"], "faster-whisper");
@@ -1016,6 +1041,10 @@ fn a_visual_job_waits_for_cache_space_and_both_queues_two_independent_jobs() {
     assert_eq!(jobs.status(&speech.job_id).unwrap().state, "completed");
     let waiting = jobs.status(&visual.job_id).unwrap();
     assert_eq!(waiting.state, "queued");
+    // The worker has stopped, which comes before the reason it left.
+    assert_eq!(waiting.waiting.as_deref(), Some("waiting_for_worker"));
+    db.execute_batch("INSERT INTO workers(id,started,seen,until) VALUES('w',0,0,unixepoch()+3600)").unwrap();
+    let waiting = jobs.status(&visual.job_id).unwrap();
     assert_eq!(waiting.waiting.as_deref(), Some("waiting_for_cache"));
     let listed = serde_json::to_value(jobs.list_jobs(Some("queued"), 10, 0).unwrap()).unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 2);
@@ -1025,6 +1054,7 @@ fn a_visual_job_waits_for_cache_space_and_both_queues_two_independent_jobs() {
         .unwrap();
     assert_eq!(reserved, 0);
 
+    db.execute_batch("DELETE FROM workers WHERE id='w'").unwrap();
     // The speech job is done, so nothing needs the file any more. It is evicted
     // and the visual job starts. The stand-in file is no video, so the job
     // ends with a fixed message about the file.

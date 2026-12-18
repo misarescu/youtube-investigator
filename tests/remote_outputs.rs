@@ -536,9 +536,14 @@ fn repeated_outage_keeps_the_only_copy_pinned_and_reports_waiting_for_upload() {
         worker.finish();
         r.backlog(1, 0);
         r.state(&r.key, "pending", "pending");
+        // The worker that left this reason has stopped, which comes first.
         let waiting = jobs.status(&job.job_id).unwrap();
         assert_eq!(waiting.state, "queued");
-        assert_eq!(waiting.waiting.as_deref(), Some("waiting_for_upload"));
+        assert_eq!(waiting.waiting.as_deref(), Some("waiting_for_worker"));
+        // While any worker watches the queue, the job shows why it still waits.
+        db.execute_batch("INSERT INTO workers(id,started,seen,until) VALUES('w',0,0,unixepoch()+3600)").unwrap();
+        assert_eq!(jobs.status(&job.job_id).unwrap().waiting.as_deref(), Some("waiting_for_upload"));
+        db.execute_batch("DELETE FROM workers WHERE id='w'").unwrap();
         assert_eq!(Cache::used(&db).unwrap(), r.image.len() as u64);
         assert_eq!(r.read(&id).unwrap(), r.image);
         // An immediate pass must make no requests, even from a new process.

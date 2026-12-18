@@ -363,6 +363,7 @@ fn cuts_a_still_slide_and_text_with_no_cut_become_cited_frames_by_reference() {
     assert_eq!(sampling["ocr"]["engine"], "rapidocr");
     assert_eq!(sampling["ocr"]["version"], "3.10.1");
     assert_eq!(sampling["ocr"]["min_confidence"], 0.0);
+    assert_eq!(sampling["ocr"]["drop_stray_glyphs"], true);
     assert_eq!(sampling["ocr"]["models"].as_array().unwrap().len(), 2);
     // Existing source tools still read the database.
     let inspected = f.app.sources.inspect(&source_id).unwrap();
@@ -720,6 +721,56 @@ fn text_that_stays_on_screen_is_one_passage_and_points_at_the_frame_where_it_app
     assert_ne!(other.source_id, job.source_id);
     assert_eq!(f.texts(other.source_id.as_deref().unwrap())[0].text, "Altceva");
     assert_eq!(f.texts(&source_id).len(), 3);
+}
+
+#[test]
+fn stray_glyphs_are_left_out_unless_the_operator_keeps_them() {
+    let ffmpeg = need_ffmpeg!();
+    let f = Fixture::new(&ffmpeg);
+    grainy_card(&f, "card.mp4");
+    // A title in English read with a lone Han character the engine is unsure of.
+    let frame = format!("{},{}", line("Two Minute Papers", 40, 20, 0.9), line("中", 40, 300, 0.5));
+    let all: Vec<&str> = vec![&frame; 8];
+    f.shows(&all);
+    let clean = f.run("card.mp4", None);
+    assert_eq!(clean.state, "completed", "{:?}", clean.error);
+    let found = f.texts(clean.source_id.as_deref().unwrap());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].text, "Two Minute Papers");
+
+    // A worker told to keep them does not run work queued under the default.
+    f.shows(&all);
+    let stale = f.submit("card.mp4", None);
+    let keeping = |f: &Fixture| {
+        let output = f.worker().env("OCR_DROP_STRAY_GLYPHS", "0").output().unwrap();
+        assert!(output.status.success());
+    };
+    keeping(&f);
+    assert_eq!(
+        f.app.jobs.status(&stale.job_id).unwrap().error.as_deref(),
+        Some("Sampling settings or input configuration changed. Submit a new job")
+    );
+
+    // Queued with the rule off, every line is kept and the source is another one.
+    let app = Investigator::new(Settings { ocr_drop_stray_glyphs: false, ..f.app.settings.clone() }).unwrap();
+    let job = app
+        .jobs
+        .submit_analysis(VIDEO, "card.mp4", "Synthetic", None, 0, Analysis::Visual, None)
+        .unwrap();
+    f.shows(&all);
+    keeping(&f);
+    let done = app.jobs.status(&job.job_id).unwrap();
+    assert_eq!(done.state, "completed", "{:?}", done.error);
+    assert_eq!(f.texts(done.source_id.as_deref().unwrap())[0].text, "Two Minute Papers\n中");
+    assert_ne!(done.source_id, clean.source_id);
+    let sampling: String = f
+        .app
+        .store
+        .connect()
+        .unwrap()
+        .query_row("SELECT sampling FROM sources WHERE id=?", [done.source_id.as_deref().unwrap()], |row| row.get(0))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&sampling).unwrap()["ocr"]["drop_stray_glyphs"], false);
 }
 
 #[test]

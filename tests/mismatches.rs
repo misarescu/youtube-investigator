@@ -221,7 +221,7 @@ fn planted_conflicts_are_candidates_and_agreeing_or_distant_pairs_are_not() {
     // fifteen seconds apart. Without entities, brand names are not compared.
     assert_eq!((&page["total"], &page["truncated"], &page["next_offset"]), (&json!(3), &json!(false), &Value::Null));
     assert_eq!(page["format"], "compact");
-    assert_eq!(page["method"], "lexical-v1");
+    assert_eq!(page["method"], "lexical-v2");
     assert_eq!(page["verification_status"], "unverified");
     assert_eq!(page["video_id"], VIDEO);
     assert_eq!(page["speech_source_id"], rig.speech.as_str());
@@ -346,6 +346,43 @@ fn captions_on_screen_that_repeat_the_narration_are_not_reported() {
     save_screen(&app, dir.path(), VIDEO, "Synthetic recording", &captions);
     let page = ok(&app, json!({"video": VIDEO}));
     assert_eq!(rows(&page), vec![row("date", Value::Null, "4", json!(["1990"]), "4", json!(["1991"]))], "{page}");
+}
+
+#[test]
+fn layout_numbers_names_rounding_and_numbers_in_words_are_not_reported() {
+    let dir = TempDir::new().unwrap();
+    let app = Investigator::new(settings(dir.path())).unwrap();
+    save_speech(&app, VIDEO, "Synthetic narration", None, &[
+        // Beside a code listing with a margin of line numbers and a counter.
+        (0.0, 4.0, "It was trained on 6.5 million proofs"),
+        // Rounded percentages, as a narrator reads them.
+        (20.0, 24.0, "Accuracy rose from 8% to 48 percent"),
+        // A model name beside a matrix.
+        (40.0, 44.0, "GPT-6 solves it"),
+        // A number in words beside the digit, with another number near it.
+        (60.0, 64.0, "It found four of the 30 proofs"),
+        // Still a candidate: the percentage on screen is not a rounding.
+        (80.0, 84.0, "It solved 60% of them"),
+        // Still a candidate: a bare number on a line with words.
+        (100.0, 104.0, "It ran for 12 hours"),
+    ]);
+    save_screen(&app, dir.path(), VIDEO, "Synthetic recording", &[
+        (0.0, 4.0, "41\n42 theorem add_zero (n : Nat) : n + 0 = n := by\n43   simp\n44 end\n1 goal"),
+        (20.0, 24.0, "7.9%\nbefore\n48.1%\nafter"),
+        (40.0, 44.0, "0.2 0.6 0.1\n0.7 0.3 0.9\n3"),
+        (60.0, 64.0, "4 / 31 proofs found"),
+        (80.0, 84.0, "Solved: 52.4%"),
+        (100.0, 104.0, "Runtime: 21 hours"),
+    ]);
+    let page = ok(&app, json!({"video": VIDEO}));
+    assert_eq!(
+        rows(&page),
+        vec![
+            row("amount", json!("percent"), "5", json!(["60%"]), "5", json!(["52.4%"])),
+            row("number", Value::Null, "6", json!(["12"]), "6", json!(["21"])),
+        ],
+        "{page}"
+    );
 }
 
 #[test]

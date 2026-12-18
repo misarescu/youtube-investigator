@@ -273,7 +273,7 @@ pub fn maintenance(app: &Investigator, req: MaintenanceRequest) -> Result<Value>
                     "media_jobs",
                     "state='running' AND (lease_until<=? OR deadline<=?)",
                     vec![now, now],
-                    "state='failed',lease=NULL,error=CASE WHEN deadline<=? THEN 'Runtime limit exceeded' ELSE 'Worker interrupted' END",
+                    "state='failed',lease=NULL,finished=unixepoch('subsec'),error=CASE WHEN deadline<=? THEN 'Runtime limit exceeded' ELSE 'Worker interrupted' END",
                 ),
             ] {
                 let keys = select_rowids(&db, table, where_sql, &args, limit)?;

@@ -730,6 +730,7 @@ impl Jobs {
                 JPEG_QSCALE,
                 revision,
                 s.ocr_min_confidence,
+                s.ocr_drop_stray_glyphs,
             ])
             .to_string(),
         ));
@@ -841,7 +842,7 @@ impl Jobs {
             for ((image, sha256, seconds, position, scene_score), lines) in samples.into_iter().zip(pages) {
                 // A picture that starts before the sound has no earlier time to go to.
                 let time = (seconds - zero).max(0.0);
-                let reading: Option<Reading> = ocr::read(lines, s.ocr_min_confidence);
+                let reading: Option<Reading> = ocr::read(lines, s.ocr_min_confidence, s.ocr_drop_stray_glyphs);
                 let new_text = progress
                     .texts
                     .sample(time, &sha256, reading, s.max_segments, s.max_transcript_bytes)
@@ -980,6 +981,7 @@ impl Jobs {
                 "binding": ocr::BINDING_REVISION,
                 "models": ocr::MODELS,
                 "min_confidence": s.ocr_min_confidence,
+                "drop_stray_glyphs": s.ocr_drop_stray_glyphs,
             },
         });
         if let (Some(listed), Some(record)) = (&download, sampling.as_object_mut()) {
@@ -1072,7 +1074,7 @@ impl Jobs {
                 let changed = db.execute(
                     "UPDATE media_jobs SET state='completed',lease=NULL,source_id=?,
                        file=NULL,identity=NULL,origin=NULL,work_key=NULL,
-                       done_seconds=audio_seconds,updated=?,frames_sampled=?,images_stored=?,
+                       done_seconds=audio_seconds,updated=?,finished=unixepoch('subsec'),frames_sampled=?,images_stored=?,
                        cap_reached=?,cpu_seconds=?,wall_seconds=?,stored_bytes=?
                      WHERE lease=? AND state='running' AND lease_until>? AND deadline>?",
                     params![

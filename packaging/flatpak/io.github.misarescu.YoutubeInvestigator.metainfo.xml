@@ -20,6 +20,11 @@
     <binary>yt-investigator-mcp</binary>
   </provides>
   <releases>
+    <release version="1.7.1" date="2026-12-18">
+      <description>
+        <p>Diagnostics report whether a worker is watching the job queue, and a queued job shows waiting_for_worker while none is. Jobs carry created_at, started_at and finished_at, also when they fail. find_mismatches lists fewer false candidates: rounded percentages and numbers written in words agree, bare numbers are compared only when close in size, and line numbers, matrices and the digits of names are left out. Visual jobs leave out stray characters of another script unless OCR_DROP_STRAY_GLYPHS=0. Workspaces upgrade to schema 18.</p>
+      </description>
+    </release>
     <release version="1.7.0" date="2026-12-18">
       <description>
         <p>Keep authorized recordings and generated media on remote storage. Workers resume interrupted downloads, verify cached recordings and deliver pending uploads and deletions. The storage check command tests configured roots. Job status reports transfer progress and diagnostics show the delivery backlog. Workspaces upgrade to schema 17.</p>

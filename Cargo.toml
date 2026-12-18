@@ -1,6 +1,6 @@
 [package]
 name = "youtube-investigator"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2024"
 # object_store 0.14.3 requires Rust 1.95. CI builds on exactly this version.
 rust-version = "1.95"

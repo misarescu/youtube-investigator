@@ -174,7 +174,7 @@ fn stdio_contract() {
             assert_eq!(job["properties"]["analysis"]["enum"], json!(["visual"]));
             assert_eq!(
                 job["properties"]["waiting"]["anyOf"][0]["enum"],
-                json!(["waiting_for_cache", "waiting_for_download", "waiting_for_upload"])
+                json!(["waiting_for_cache", "waiting_for_download", "waiting_for_upload", "waiting_for_worker"])
             );
             assert_eq!(job["properties"]["waiting"]["anyOf"][1]["type"], "null");
             let transfer = &job["properties"]["transfer"]["anyOf"];
@@ -408,15 +408,44 @@ fn schema16_jobs_and_storage_queues_survive_upgrade() {
     let store = Store::open(None, settings).unwrap();
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(),
-        17
+        18
     );
-    let job = youtube_investigator::jobs::Jobs::new(store.clone())
-        .status("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        .unwrap();
-    assert_eq!(job.waiting.as_deref(), Some("waiting_for_cache"));
-    assert!(job.transfer.is_none());
-
     let read = |format: &str| diagnostics(&store, DiagnosticsRequest { format: format.into() }).unwrap();
+    let jobs = youtube_investigator::jobs::Jobs::new(store.clone());
+    let status = || jobs.status("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    // No worker has ever watched this queue, and the job says so before any
+    // reason an earlier worker left on it.
+    let job = status();
+    assert_eq!(job.waiting.as_deref(), Some("waiting_for_worker"));
+    assert!(job.transfer.is_none());
+    assert_eq!(job.created_at.as_deref(), Some("1970-01-01T00:00:01.000000+00:00"));
+    assert_eq!((job.started_at, job.finished_at), (None, None));
+    assert_eq!(
+        read("json")["workers"],
+        json!({"running": 0, "last_seen_seconds": null, "queued_without_worker": 1})
+    );
+    let text = read("prometheus")["content"].as_str().unwrap().to_owned();
+    assert!(text.contains("youtube_investigator_workers_running 0\n"));
+    assert!(text.contains("youtube_investigator_workers_last_seen_seconds 0\n"));
+    assert!(text.contains("youtube_investigator_workers_queued_without_worker 1\n"));
+    // A worker whose heartbeat is three seconds old is running.
+    db.execute_batch(
+        "INSERT INTO workers(id,started,seen,until)
+             VALUES('w',unixepoch()-60,unixepoch('subsec')-3,unixepoch('subsec')+27)",
+    )
+    .unwrap();
+    assert_eq!(status().waiting.as_deref(), Some("waiting_for_cache"));
+    let workers = read("json")["workers"].clone();
+    assert_eq!((&workers["running"], &workers["queued_without_worker"]), (&json!(1), &json!(0)));
+    assert!((3..=5).contains(&workers["last_seen_seconds"].as_i64().unwrap()), "{workers}");
+    // Once its heartbeat lapses it is no longer counted, and its last one is still told.
+    db.execute_batch("UPDATE workers SET seen=unixepoch('subsec')-90,until=unixepoch('subsec')-60").unwrap();
+    assert_eq!(status().waiting.as_deref(), Some("waiting_for_worker"));
+    let workers = read("json")["workers"].clone();
+    assert_eq!((&workers["running"], &workers["queued_without_worker"]), (&json!(0), &json!(1)));
+    assert!((90..=92).contains(&workers["last_seen_seconds"].as_i64().unwrap()), "{workers}");
+    assert!(read("prometheus")["content"].as_str().unwrap().contains("youtube_investigator_workers_last_seen_seconds 9"));
+
     let before = Timestamp::now().as_second();
     let report = read("json");
     let storage = &report["storage"];
@@ -441,7 +470,7 @@ fn schema16_jobs_and_storage_queues_survive_upgrade() {
 
 #[test]
 fn unsupported_databases_are_untouched() {
-    for version in [0, 1, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
+    for version in [0, 1, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE sources(id TEXT PRIMARY KEY, video TEXT, origin TEXT, added TEXT);
@@ -616,7 +645,9 @@ fn every_tool_answers_as_v1_5_0_beside_a_visual_source() {
                      VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','abcdefghijk','queued',1,'visual','waiting_for_upload',NULL,NULL,NULL,NULL),
                             ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','abcdefghijk','running',2,'speech',NULL,4096,16384,unixepoch()+3600,unixepoch()+3600);
                      INSERT INTO job_subscribers(id,work_id,created,priority)
-                         SELECT id,id,created,0 FROM media_jobs;",
+                         SELECT id,id,created,0 FROM media_jobs;
+                     UPDATE media_jobs SET claimed=3 WHERE state='running';
+                     INSERT INTO workers(id,started,seen,until) VALUES('w',2,unixepoch(),unixepoch()+3600);",
                 )
                 .unwrap();
         }
