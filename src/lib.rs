@@ -29,6 +29,7 @@ pub mod search;
 pub mod semantic;
 pub mod sources;
 pub mod speakers;
+pub mod visual;
 pub mod workflow;
 
 /// Report a defect by its location only.

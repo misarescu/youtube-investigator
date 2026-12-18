@@ -159,6 +159,25 @@ See [job sharing](job-sharing.md) for multi-agent deduplication and priorities.
 
 `submit-job` takes `--analysis speech` (the default), `visual` or `both`. A visual job samples the picture of a video file and needs the operator's [`MEDIA_ROOT`](deployment.md#stored-media-and-the-working-cache). Without it the request is refused with a message that names the setting. `both` queues two jobs with separate work keys: the speech job runs exactly as before, and each can be cancelled or retried without the other. A queued visual job that cannot have its working space yet shows `waiting: "waiting_for_cache"` and starts once other jobs release it.
 
+### Frames from the picture
+
+```sh
+MEDIA_ROOT=/srv/yi/media IMPORT_ROOT=/srv/yi/imports \
+  yt-investigator submit-job abcdefghijk talk.mp4 --origin "Synthetic example" --analysis visual
+MEDIA_ROOT=/srv/yi/media IMPORT_ROOT=/srv/yi/imports yt-investigator worker --once
+```
+
+A visual job reads `mp4`, `mov`, `webm` and `mkv` files of at most `MAX_VIDEO_BYTES` whose first video stream is H.264, HEVC, VP9 or AV1. Any other codec fails the job with a fixed message. It needs FFmpeg 6.1 or later on the worker's `PATH` and no model.
+
+- **What is sampled.** FFmpeg selects a frame at every detected cut and whenever `OCR_INTERVAL_SECONDS` (default 2, range 0.5 to 30) have passed since the last selected one. Two cuts closer than a quarter of a second are sampled once.
+- **What is stored.** The first frame, every cut, and every sample whose picture differs from the last stored image. A sample that is pixel for pixel the one before it is dropped. A still slide therefore costs one image however long it stays. Stored frames are JPEGs with the longer side at most 1280 pixels and colour at half resolution (4:2:0), which keeps a grainy frame well under the 2 MiB limit for one image. They are kept under `MEDIA_ROOT` by their SHA-256 and referenced from the database, which holds no image bytes.
+- **The cap.** A video stores at most 600 images. `--max-images` (`max_images` over MCP) lowers that for one job and cannot raise it. Past the cap the first frame and the cuts are kept ahead of other changes, and what remains is spread over the whole video. The job then reports `cap_reached: true`.
+- **Times.** A frame's time is the presentation timestamp of the decoded frame, counted from the start of the picture. When the file's picture and sound start more than 100 ms apart, frame times are counted from the first sound instead, so they share the zero of a transcript made from the same file, and the source records the difference as `acquisition.stream_offset_ms`. A frame whose timestamp lies outside the video or runs backwards fails the job.
+- **The source.** The run is stored as its own source version (`extraction_method: "video-frames"`) beside any caption or speech version of the video. Nothing merges with or replaces those. Its acquisition record holds the file's SHA-256, and its sampling record the interval, the fixed thresholds, the cap and the codec. Frames are cited as `SOURCE_ID:f1`, `SOURCE_ID:f2` and so on in time order. The same file sampled with the same settings is the same source.
+- **Progress and retry.** `job-status` reports `video_seconds`, `progress`, `eta_seconds`, `frames_sampled`, `images_stored` and `cap_reached`. The video is decoded a minute at a time. A failed job that is retried continues after its last finished minute while the file and settings are unchanged and its staged frames are still in the working cache, and otherwise starts again.
+- **Limits.** Each FFmpeg run is stopped at `DECODE_TIMEOUT`, and the job at `JOB_TIMEOUT`, on cancellation and on a lost lease. A long or high-resolution video may need a higher `DECODE_TIMEOUT`, `JOB_TIMEOUT` or `FFMPEG_THREADS`. `MAX_MEDIA_SECONDS`, `JOB_MEMORY_MB` and `WORKER_NICE` apply as they do to speech jobs.
+- **Not yet.** This version stores frames without reading on-screen text, and a finished job says so in `notice`. A file that is damaged or cut short fails the job and stores nothing, not even the frames before the break.
+
 ## Rights-holder owner audio archive
 
 For authorized captionless videos, a publisher can mount a read-only local archive via `AUDIO_ARCHIVE_ROOT` (separate from `IMPORT_ROOT`) with one UTF-8 JSON catalog file per video at `catalog/VIDEO_ID.json` (≤16 KiB):

@@ -361,6 +361,9 @@ pub enum Command {
         /// What to extract: speech, visual (needs MEDIA_ROOT) or both as two jobs
         #[arg(long, default_value = "speech")]
         analysis: String,
+        /// Fewer stored images than the default for this visual job (1-600)
+        #[arg(long)]
+        max_images: Option<i64>,
     },
     /// Queue a rights-holder archive recording
     AcquireAudio {
@@ -898,6 +901,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             language,
             priority,
             analysis,
+            max_images,
         } => serde_json::to_value(app.jobs.submit_analysis(
             &video,
             &file,
@@ -905,6 +909,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             language.as_deref(),
             priority,
             crate::jobs::Analysis::parse(Some(&analysis))?,
+            max_images,
         )?)
         .unwrap(),
         Command::AcquireAudio {

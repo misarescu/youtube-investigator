@@ -22,6 +22,9 @@ use crate::media::{Cache, MEDIA_ROOT_REQUIRED};
 pub(crate) mod chunks;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub mod download_errors;
+pub mod frames;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod sampler;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod url_audio;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -52,8 +55,9 @@ pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
 pub const IMAGE_CAP: i64 = 600;
 /// Working space promised per image while a visual job stages its frames.
 pub const STAGE_BYTES_PER_IMAGE: u64 = 512 * 1024;
-pub const VISUAL_UNAVAILABLE: &str =
-    "Visual analysis is not available yet in this version. The job was not run";
+/// Until on-screen text is read. Shown on a finished visual job.
+pub const NO_TEXT_NOTICE: &str =
+    "Frames were stored without reading on-screen text. This version has no text recognition";
 
 /// What a job extracts from its recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +93,10 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled THEN w.flagged END flagged,\
         CASE WHEN NOT s.cancelled THEN w.device END device,\
         w.analysis,\
-        CASE WHEN NOT s.cancelled AND w.state='queued' THEN w.waiting END waiting \
+        CASE WHEN NOT s.cancelled AND w.state='queued' THEN w.waiting END waiting,\
+        CASE WHEN NOT s.cancelled THEN w.frames_sampled END frames_sampled,\
+        CASE WHEN NOT s.cancelled THEN w.images_stored END images_stored,\
+        CASE WHEN NOT s.cancelled THEN w.cap_reached END cap_reached \
     FROM job_subscribers s JOIN media_jobs w ON w.id=s.work_id)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +143,21 @@ pub struct Job {
     /// The second job of a submission with `analysis="both"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_job: Option<Box<Job>>,
+    /// Length of the picture in seconds, on a visual job that has read its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_seconds: Option<f64>,
+    /// Frames the decoder has selected so far, on a visual job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_sampled: Option<i64>,
+    /// Images kept so far, on a visual job. Never more than the cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_stored: Option<i64>,
+    /// True once a visual job had more changed images than its cap allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_reached: Option<bool>,
+    /// What a finished visual job did not do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Progress, speed and remaining time from the values a worker records per window.
@@ -185,10 +207,13 @@ struct JobInput {
     /// Left out of the work key for speech, so earlier keys stay the same.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     visual: bool,
+    /// A caller's lower limit on stored images. Part of a visual job's work key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_cap: Option<i64>,
 }
 
 const INPUT_SQL: &str = "SELECT video,input_kind,identity,language,file,origin,work_key,no_expiry,\
-     analysis='visual' FROM media_jobs";
+     analysis='visual',image_cap FROM media_jobs";
 
 impl JobInput {
     fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Self, Option<String>)> {
@@ -202,6 +227,7 @@ impl JobInput {
                 origin: r.get(5)?,
                 no_expiry: r.get(7)?,
                 visual: r.get(8)?,
+                image_cap: r.get(9)?,
             },
             r.get(6)?,
         ))
@@ -263,11 +289,12 @@ impl Jobs {
         let state: String = r.get(8)?;
         let error: Option<String> = r.get(9)?;
         let visual = r.get::<_, String>(18)? == "visual";
-        let audio_seconds: Option<f64> = r.get(11)?;
+        // One column holds the length of whatever the job reads.
+        let seconds: Option<f64> = r.get(11)?;
         let (progress, eta_seconds, real_time_factor) = progress(
             &state,
             now_unix(),
-            audio_seconds,
+            seconds,
             r.get(12)?,
             r.get(13)?,
             r.get(14)?,
@@ -283,14 +310,19 @@ impl Jobs {
             language: r.get(6)?,
             model_revision: r.get(7)?,
             extraction_method: if visual { VISUAL_METHOD } else { ASR_METHOD }.into(),
-            state,
+            state: state.clone(),
             error_class: error
                 .as_deref()
                 .and_then(download_errors::DownloadFailure::from_message)
                 .map(|class| class.class().to_owned()),
             error,
             source_id: r.get(10)?,
-            audio_seconds,
+            audio_seconds: seconds.filter(|_| !visual),
+            video_seconds: seconds.filter(|_| visual),
+            frames_sampled: r.get(20)?,
+            images_stored: r.get(21)?,
+            cap_reached: r.get(22)?,
+            notice: (visual && state == "completed").then(|| NO_TEXT_NOTICE.to_owned()),
             progress,
             eta_seconds,
             real_time_factor,
@@ -331,8 +363,14 @@ impl Jobs {
                 .map(|p| p.display().to_string())
         };
         if req.visual {
-            // A visual run does not depend on the speech model.
-            let payload = serde_json::json!([req, root.unwrap_or_else(|| "None".into()), "visual"]);
+            // A visual run does not depend on the speech model. It does depend
+            // on how often the picture is sampled.
+            let payload = serde_json::json!([
+                req,
+                root.unwrap_or_else(|| "None".into()),
+                "visual",
+                self.store.settings.ocr_interval_ms,
+            ]);
             return Ok(hex::encode(Sha256::digest(
                 serde_json::to_vec(&payload).unwrap(),
             )));
@@ -430,8 +468,8 @@ impl Jobs {
             }
             let wid = Uuid::new_v4().simple().to_string();
             db.execute(
-                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry,analysis) \
-                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?)",
+                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry,analysis,image_cap) \
+                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
                 rusqlite::params![
                     &wid,
                     &req.video,
@@ -444,6 +482,7 @@ impl Jobs {
                     &key,
                     req.no_expiry,
                     if req.visual { "visual" } else { "speech" },
+                    req.image_cap,
                 ],
             )?;
             wid
@@ -477,7 +516,7 @@ impl Jobs {
         language: Option<&str>,
         priority: i64,
     ) -> Result<Job> {
-        self.submit_analysis(video, file, origin, language, priority, Analysis::Speech)
+        self.submit_analysis(video, file, origin, language, priority, Analysis::Speech, None)
     }
 
     /// Queue a local recording for speech recognition, for visual sampling, or
@@ -490,8 +529,16 @@ impl Jobs {
         language: Option<&str>,
         priority: i64,
         analysis: Analysis,
+        max_images: Option<i64>,
     ) -> Result<Job> {
         let s = &self.store.settings;
+        if max_images.is_some_and(|cap| analysis == Analysis::Speech || !(1..=IMAGE_CAP).contains(&cap)) {
+            return Err(Error::validation(format!(
+                "max_images applies to visual analysis and must be between 1 and {IMAGE_CAP}"
+            )));
+        }
+        // The default is not stored, so asking for it is the same job as not asking.
+        let max_images = max_images.filter(|cap| *cap != IMAGE_CAP);
         let v = video_id(video)?;
         let mut meta = Provenance::new(origin);
         meta.language = language.map(ToString::to_string);
@@ -545,6 +592,7 @@ impl Jobs {
                 origin: Some(meta.origin.clone()),
                 no_expiry: false,
                 visual,
+                image_cap: max_images.filter(|_| visual),
             })
         };
         // Both inputs are checked before either job is queued.
@@ -598,6 +646,7 @@ impl Jobs {
             origin: None,
             no_expiry: false,
             visual: false,
+            image_cap: None,
         };
         self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
     }
@@ -632,6 +681,7 @@ impl Jobs {
             origin: None,
             no_expiry,
             visual: false,
+            image_cap: None,
         };
         self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
     }

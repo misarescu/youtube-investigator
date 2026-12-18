@@ -3033,3 +3033,298 @@ mod media_storage {
         assert_eq!(storage.check(&keys[0]).unwrap(), Some(5));
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod visual_sampling {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use youtube_investigator::evidence::{Acquisition, Provenance};
+    use youtube_investigator::jobs::frames::{Kept, Reason};
+    use youtube_investigator::jobs::{Analysis, Job};
+    use youtube_investigator::visual::{self, STAGED_CHANGED, VisualRun};
+
+    const DECODE_FAILED: &str = "Cannot decode the video. The file may be damaged or cut short";
+    const NOT_FRAMES: &str = "The decoder output is not a bounded stream of JPEG frames";
+    const BAD_TIME: &str = "The video has a frame outside its own duration or out of order";
+    /// The smallest image the stream reader accepts: a 16 by 16 frame header and nothing else.
+    const TINY_JPEG: &str = r"\377\330\377\300\000\013\010\000\020\000\020\001\001\021\000\377\331";
+
+    struct Rig {
+        dir: TempDir,
+        app: Investigator,
+    }
+
+    /// An import root with one stand-in recording, a media root and a cache.
+    fn rig() -> Rig {
+        let dir = TempDir::new().unwrap();
+        for name in ["imports", "tools"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        fs::write(dir.path().join("imports/talk.mp4"), b"synthetic").unwrap();
+        let mut settings = fixture_settings(dir.path().join("evidence.db"));
+        settings.import_root = Some(dir.path().join("imports"));
+        settings.media_root = Some(dir.path().join("media"));
+        settings.media_cache_dir = Some(dir.path().join("cache"));
+        let app = Investigator::new(settings).unwrap();
+        Rig { dir, app }
+    }
+
+    impl Rig {
+        /// A stand-in decoder. Its listing run describes two seconds of H.264.
+        /// `decode` is its decoding run, with `$out` naming the thumbnail pipe.
+        /// It has no PATH of its own, so it uses builtins and absolute paths.
+        fn decoder(&self, decode: &str) {
+            let path = self.dir.path().join("tools/ffmpeg");
+            let script = format!(
+                r#"#!/bin/sh
+n=0; while [ -e "$0.args.$n" ]; do n=$((n+1)); done
+printf '%s\n' "$@" > "$0.args.$n"
+/usr/bin/env > "$0.env.$n"
+case "$*" in *framecrc*)
+    test "$(/bin/cat)" = synthetic || exit 9
+    printf '%s\n' '#tb 0: 1/1000' '#media_type 0: video' '#codec_id 0: h264' \
+        '0, 0, 0, 1000, 10, 0x0' '0, 1000, 1000, 1000, 10, 0x0'
+    exit 0;;
+esac
+for last; do :; done
+out="/dev/fd/${{last#pipe:}}"
+jpeg() {{ printf '{TINY_JPEG}'; }}
+thumb() {{ /bin/dd if=/dev/zero bs=256 count=1 2>/dev/null >> "$out"; }}
+stamp() {{ printf 'frame:%s pts:%s pts_time:0\nlavfi.scene_score=0.0\n' "$1" "$2" >&2; }}
+{decode}
+"#
+            );
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        fn run(&self, threads: &str) -> Job {
+            let job = self
+                .app
+                .jobs
+                .submit_analysis("abcdefghijk", "talk.mp4", "Synthetic", None, 0, Analysis::Visual, None)
+                .unwrap();
+            let root = self.dir.path();
+            let result = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+                .env_clear()
+                .env("YOUTUBE_API_KEY", "synthetic-sentinel")
+                .env("URL_MEDIA_PROXY", "socks5h://127.0.0.1:9")
+                .env("PATH", root.join("tools"))
+                .env("IMPORT_ROOT", root.join("imports"))
+                .env("MEDIA_ROOT", root.join("media"))
+                .env("MEDIA_CACHE_DIR", root.join("cache"))
+                .env("EVIDENCE_DB", &self.app.settings.evidence_db)
+                .env("FFMPEG_THREADS", threads)
+                .args(["worker", "--once"])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            self.app.jobs.status(&job.job_id).unwrap()
+        }
+
+        fn count(&self, table: &str) -> i64 {
+            self.app
+                .store
+                .connect()
+                .unwrap()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap()
+        }
+
+        fn stored_files(&self) -> usize {
+            fn walk(dir: &std::path::Path) -> usize {
+                fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| if entry.path().is_dir() { walk(&entry.path()) } else { 1 })
+                    .sum()
+            }
+            walk(&self.dir.path().join("media"))
+        }
+
+        fn nothing_stored(&self) {
+            for table in ["sources", "frames", "media_objects", "passages"] {
+                assert_eq!(self.count(table), 0, "{table}");
+            }
+            assert_eq!(self.stored_files(), 0);
+        }
+    }
+
+    #[test]
+    fn the_video_decoder_gets_allowlists_the_pinned_descriptor_and_no_environment() {
+        let rig = rig();
+        // One good frame, so both the listing run and a decoding run are recorded.
+        rig.decoder("jpeg; thumb; stamp 0 0");
+        let job = rig.run("3");
+        assert_eq!(job.state, "completed", "{:?}", job.error);
+        let tools = rig.dir.path().join("tools");
+        let root = rig.dir.path().to_str().unwrap();
+        for (run, marker) in [(0, "framecrc"), (1, "image2pipe")] {
+            let args = fs::read_to_string(tools.join(format!("ffmpeg.args.{run}"))).unwrap();
+            assert!(args.contains(marker), "{args}");
+            let (before_input, after_input) = args.split_once("\n-i\nfd:\n").unwrap();
+            let input: Vec<_> = before_input.lines().collect();
+            let option = |flag: &str| {
+                let mut matching = input.windows(2).filter(|pair| pair[0] == flag);
+                let value = matching.next().unwrap()[1];
+                assert!(matching.next().is_none());
+                value
+            };
+            // Set before the input is opened, so they hold while the file is probed.
+            assert_eq!(option("-protocol_whitelist"), "fd");
+            assert_eq!(option("-format_whitelist"), "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm");
+            let decoders: Vec<_> = option("-codec_whitelist").split(',').collect();
+            assert_eq!(decoders, ["h264", "hevc", "vp9", "av1", "libdav1d", "libaom-av1"]);
+            assert_eq!(option("-threads"), "3");
+            assert_eq!(option("-filter_complex_threads"), "3");
+            assert!(input.contains(&"-nostdin") && input.contains(&"-xerror"));
+            // The file reaches the decoder as a descriptor. No path, name or other input does.
+            assert!(!args.contains(root) && !args.contains("talk"), "{args}");
+            assert!(!after_input.lines().any(|line| line == "-i"), "{args}");
+            let named = |line: &&str| line.contains(':') && !line.contains('[') && !line.starts_with('-');
+            for line in args.lines().filter(named) {
+                assert!(
+                    ["fd:", "pipe:1", "0:V:0", "0:a:0?"].contains(&line)
+                        || line.strip_prefix("pipe:").is_some_and(|fd| fd.parse::<u32>().is_ok()),
+                    "{line}"
+                );
+            }
+            // No credential, lease, root or proxy reaches the process that parses the file.
+            let env = fs::read_to_string(tools.join(format!("ffmpeg.env.{run}"))).unwrap();
+            for line in env.lines() {
+                let name = line.split('=').next().unwrap();
+                assert!(["PATH", "PWD", "SHLVL", "OLDPWD", "_"].contains(&name), "{line}");
+            }
+            assert!(!env.contains("synthetic-sentinel") && !env.contains("socks5h"));
+        }
+        // The decoding run names no file to write either: images, thumbnails and times go to pipes.
+        let decode = fs::read_to_string(tools.join("ffmpeg.args.1")).unwrap();
+        assert!(decode.contains("\nmjpeg\n") && decode.contains("\nimage2pipe\npipe:1\n"));
+        assert!(decode.contains("metadata=mode=print:file='pipe\\:2'"));
+    }
+
+    #[test]
+    fn a_decoder_that_sends_anything_but_bounded_timed_frames_stores_nothing() {
+        // A two-second recording allows a few hundred frames at the very most.
+        let flood = "i=0; while [ $i -lt 2000 ]; do jpeg; i=$((i+1)); done";
+        let endless = r"printf '\377\330\377\300\000\013\010\000\020\000\020\001\001\021\000\377\332\000\002'; \
+             /bin/dd if=/dev/zero bs=1048576 count=4 2>/dev/null";
+        for (decode, message) in [
+            // Not images at all, an image that never ends, and far too many of them.
+            ("printf 'GIF89a not a frame'", NOT_FRAMES),
+            (endless, NOT_FRAMES),
+            (flood, NOT_FRAMES),
+            // More thumbnails than a stretch can have frames.
+            ("/bin/dd if=/dev/zero bs=1048576 count=1 2>/dev/null >> \"$out\"", NOT_FRAMES),
+            // A frame after the end of the recording, one before its start, and two in the wrong order.
+            ("jpeg; thumb; stamp 0 99000000", BAD_TIME),
+            ("jpeg; thumb; stamp 0 -5000000", BAD_TIME),
+            ("jpeg; thumb; stamp 0 1000000; jpeg; thumb; stamp 1 500000", BAD_TIME),
+            // A time that is not a number, and a frame with no time or no thumbnail.
+            ("jpeg; thumb; printf 'frame:0 pts:soon pts_time:0\\n' >&2", BAD_TIME),
+            ("jpeg; jpeg; thumb; thumb; stamp 0 0", DECODE_FAILED),
+            ("jpeg; stamp 0 0", DECODE_FAILED),
+            // A good frame from a decoder that then reports a failure.
+            ("jpeg; thumb; stamp 0 0; exit 1", DECODE_FAILED),
+            ("exit 1", DECODE_FAILED),
+        ] {
+            let rig = rig();
+            rig.decoder(decode);
+            let job = rig.run("1");
+            assert_eq!(job.state, "failed", "{decode}");
+            assert_eq!(job.error.as_deref(), Some(message), "{decode}");
+            rig.nothing_stored();
+        }
+    }
+
+    fn kept(time: f64, bytes: &[u8]) -> Kept {
+        Kept {
+            time,
+            sha256: hex::encode(Sha256::digest(bytes)),
+            bytes: bytes.len() as u64,
+            width: 16,
+            height: 16,
+            reason: Reason::Picture,
+        }
+    }
+
+    fn run<'a>(frames: &'a [Kept], origin: &str) -> VisualRun<'a> {
+        let mut provenance = Provenance::new(origin);
+        provenance.extraction_method = "video-frames".into();
+        provenance.acquisition = Some(Acquisition {
+            method: "local_video".into(),
+            sha256: "a".repeat(64),
+            alignment: "video_stream".into(),
+            video_duration_ms: 2000,
+            decoded_samples_16khz: 0,
+            stream_offset_ms: None,
+        });
+        VisualRun {
+            video: "abcdefghijk",
+            provenance,
+            sampling: json!({"interval_seconds": 2.0}),
+            frames,
+            enriched: false,
+            no_expiry: false,
+        }
+    }
+
+    #[test]
+    fn a_failed_save_takes_back_its_files_and_a_changed_staged_image_is_never_stored() {
+        let rig = rig();
+        let store = &rig.app.store;
+        let stage = rig.dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let images: [&[u8]; 3] = [b"first synthetic image", b"second synthetic image", b"third synthetic image"];
+        let frames: Vec<Kept> = images.iter().enumerate().map(|(i, bytes)| kept(i as f64, bytes)).collect();
+        for (frame, bytes) in frames.iter().zip(images) {
+            fs::write(stage.join(&frame.sha256), bytes).unwrap();
+        }
+        let staged = |sha256: &str| fs::File::open(stage.join(sha256));
+
+        // The transaction fails after every file was written. All of it goes back.
+        let failed = visual::save(store, run(&frames, "Synthetic"), staged, |db, stored| {
+            let rows: i64 = db
+                .query_row("SELECT count(*) FROM frames WHERE source_id=?", [&stored.source_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 3);
+            Err(Error::runtime("Job no longer active"))
+        });
+        assert!(failed.is_err());
+        rig.nothing_stored();
+
+        // An image that no longer matches its name is refused before anything refers to it.
+        fs::write(stage.join(&frames[2].sha256), b"third synthetic imagf").unwrap();
+        let changed = visual::save(store, run(&frames, "Synthetic"), staged, |_, _| Ok(()));
+        assert!(matches!(changed, Err(Error::Archive(message)) if message == STAGED_CHANGED));
+        rig.nothing_stored();
+
+        // A source that does store, sharing none of its files yet.
+        fs::write(stage.join(&frames[2].sha256), images[2]).unwrap();
+        let first = visual::save(store, run(&frames[..2], "Synthetic"), staged, |_, _| Ok(())).unwrap();
+        assert_eq!((first.frames, first.duplicate, rig.stored_files()), (2, false, 2));
+        // A second source fails after writing one new file. Only that file goes:
+        // the two the first source refers to stay.
+        let failed = visual::save(store, run(&frames, "Another"), staged, |_, _| Err(Error::runtime("stop")));
+        assert!(failed.is_err());
+        assert_eq!((rig.count("sources"), rig.count("frames"), rig.stored_files()), (1, 2, 2));
+        for row in visual::frames(&store.connect().unwrap(), &first.source_id).unwrap() {
+            let path = rig.dir.path().join("media").join(&row.key);
+            assert_eq!(hex::encode(Sha256::digest(fs::read(&path).unwrap())), row.sha256);
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Only a content hash can name a stored file, and a source is a bounded, ordered list.
+        let mut hostile = frames.clone();
+        hostile[0].sha256 = "../../../outside".into();
+        assert!(visual::save(store, run(&hostile, "Synthetic"), staged, |_, _| Ok(())).is_err());
+        let backwards = [frames[1].clone(), frames[0].clone()];
+        assert!(visual::save(store, run(&backwards, "Synthetic"), staged, |_, _| Ok(())).is_err());
+        let many = vec![frames[0].clone(); 601];
+        assert!(visual::save(store, run(&many, "Synthetic"), staged, |_, _| Ok(())).is_err());
+        assert!(visual::save(store, run(&[], "Synthetic"), staged, |_, _| Ok(())).is_err());
+        assert_eq!((rig.count("sources"), rig.stored_files()), (1, 2));
+    }
+}

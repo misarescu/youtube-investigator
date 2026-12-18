@@ -1,0 +1,815 @@
+//! Samples the picture of a local video inside a worker attempt.
+//!
+//! FFmpeg reads the pinned descriptor twice. The first run lists packets
+//! without opening a decoder. The second decodes one stretch of the recording
+//! at a time, selects frames, scales them and sends them here over pipes. This
+//! process never holds the video in memory.
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use super::frames::{
+    BadStream, Jpeg, JpegSplitter, Kept, MAX_SIDE, MIN_GAP_SECONDS, Probe,
+    ProbeFault, ProbeReader, Reason, SCENE_THRESHOLD, SIGNATURE_BYTES, STRETCH_SECONDS, Selector,
+    Stamp, StampReader, TICKS_PER_SECOND, picture_changed, plan_stretches,
+};
+use super::{IMAGE_CAP, INPUT_SQL, JobInput, Jobs, now_unix};
+use crate::config::Settings;
+use crate::error::{Error, Result};
+use crate::evidence::{
+    Acquisition, LOCAL_VIDEO_METHOD, Provenance, STREAM_OFFSET_MS, VIDEO_ALIGNMENT, VISUAL_METHOD,
+};
+use crate::imports::{file_identity, open_import};
+use crate::ingestion::executable;
+use crate::media::{Cache, private_dir};
+use crate::visual::{self, VisualRun};
+
+/// Containers and decoders FFmpeg may use on a video. Nothing else is opened.
+const FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm";
+const DECODERS: &str = "h264,hevc,vp9,av1,libdav1d,libaom-av1";
+/// FFmpeg's quantizer scale for the stored JPEGs, about quality 80.
+const JPEG_QSCALE: u32 = 5;
+/// All images of one stretch are held until the stretch is finished.
+const MAX_STRETCH_BYTES: usize = 192 * 1024 * 1024;
+/// A frame may be this far outside the span of the packets, for rounding.
+const TIME_SLACK: f64 = 0.002;
+/// How often a running decoder is checked against the lease and the deadline.
+const ACTIVE_CHECK: Duration = Duration::from_secs(2);
+/// Changes whenever a change to this file would select or encode frames differently.
+const SAMPLER_REVISION: u32 = 1;
+
+pub(super) const VISUAL_FAILED: &str =
+    "Visual analysis failed. Check FFmpeg, the video file, MEDIA_ROOT, the cache and the limits";
+const NO_FFMPEG: &str = "Install FFmpeg 6.1 or later on PATH for visual analysis";
+const UNREADABLE: &str = "Cannot read the video. Expected a complete MP4, MOV, WebM or Matroska \
+     file with a video stream";
+const UNSUPPORTED: &str = "Unsupported video codec. Visual analysis reads H.264, HEVC, VP9 and AV1";
+const TOO_LONG: &str = "Video is empty or longer than MAX_MEDIA_SECONDS";
+const DECODE_FAILED: &str = "Cannot decode the video. The file may be damaged or cut short";
+const TIMEOUT: &str = "Video decode timeout. Raise DECODE_TIMEOUT or FFMPEG_THREADS";
+const BAD_TIME: &str = "The video has a frame outside its own duration or out of order";
+const TOO_MUCH: &str = "The decoder output is not a bounded stream of JPEG frames";
+const CHANGED: &str = "The video file changed while it was read";
+const UNAVAILABLE: &str = "Video file unavailable. Check the file, IMPORT_ROOT and MAX_VIDEO_BYTES";
+const INACTIVE: &str = "Job no longer active";
+
+/// What a retry needs to continue after the last finished stretch.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    /// Stretches finished so far.
+    done: usize,
+    selector: Selector,
+    /// Frames the decoder has delivered.
+    sampled: u64,
+    /// Timestamp of the last delivered frame, in decoder ticks.
+    last_pts: Option<i64>,
+    /// Hash of the last delivered image, to drop an identical next one.
+    last_sha256: Option<String>,
+    /// Thumbnail of the last image that was offered for storing, in hex.
+    last_signature: Option<String>,
+}
+
+impl Progress {
+    fn new(cap: usize) -> Self {
+        Self {
+            done: 0,
+            selector: Selector::new(cap),
+            sampled: 0,
+            last_pts: None,
+            last_sha256: None,
+            last_signature: None,
+        }
+    }
+}
+
+/// Everything one stretch sent back.
+struct Stretch {
+    images: Vec<Jpeg>,
+    signatures: Vec<u8>,
+    stamps: Vec<Stamp>,
+    status: ExitStatus,
+}
+
+/// Where the frames of one attempt wait until the source is saved.
+struct Stage {
+    name: String,
+    dir: PathBuf,
+}
+
+impl Stage {
+    fn path(&self, sha256: &str) -> PathBuf {
+        self.dir.join(format!("{sha256}.jpg"))
+    }
+
+    fn holds(&self, kept: &Kept) -> bool {
+        fs::symlink_metadata(self.path(&kept.sha256))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == kept.bytes)
+    }
+
+    fn write(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = self.path(sha256);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64) {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&path);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        file.write_all(bytes)
+    }
+
+    fn open(&self, sha256: &str) -> io::Result<File> {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.path(sha256))
+    }
+
+    /// Start over with an empty directory that only this user can enter.
+    fn reset(&self) -> io::Result<()> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&self.dir)?,
+            Ok(_) => fs::remove_file(&self.dir)?,
+            Err(_) => {}
+        }
+        if let Some(parent) = self.dir.parent() {
+            private_dir(parent)?;
+        }
+        fs::DirBuilder::new().mode(0o700).create(&self.dir)
+    }
+}
+
+fn ffmpeg(settings: &Settings) -> Result<Command> {
+    let mut command = Command::new(executable("ffmpeg").map_err(|_| Error::archive(NO_FFMPEG))?);
+    command
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "fd",
+            "-format_whitelist",
+            FORMATS,
+            // Restricts decoders while the file is probed as well as when the picture is decoded.
+            "-codec_whitelist",
+            DECODERS,
+            "-threads",
+            &settings.ffmpeg_threads.to_string(),
+            "-filter_complex_threads",
+            &settings.ffmpeg_threads.to_string(),
+            "-copyts",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // The decoder parses untrusted media. It gets no credential, lease or setting.
+        .env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    Ok(command)
+}
+
+/// Lines FFmpeg prints about streams it is not allowed to decode. They say
+/// nothing about the picture.
+fn allowlist_noise(line: &str) -> bool {
+    let line = line.trim();
+    line.is_empty() || line.contains("not on whitelist") || line.starts_with("Last message repeated")
+}
+
+/// Read a stream to its end and keep at most `limit` bytes, so a talkative
+/// child never blocks on a full pipe.
+fn read_capped(mut from: impl Read, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    while let Ok(count @ 1..) = from.read(&mut buffer) {
+        let room = limit.saturating_sub(kept.len()).min(count);
+        kept.extend_from_slice(&buffer[..room]);
+    }
+    kept
+}
+
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Jobs {
+    /// True while this attempt may go on: the lease is live and the deadline has not passed.
+    fn still_active(&self, lease: &str) -> Result<bool> {
+        self.with_tx(|db| {
+            let now = now_unix();
+            Ok(db
+                .query_row(
+                    "SELECT 1 FROM media_jobs WHERE lease=? AND state='running' AND lease_until>? AND deadline>?",
+                    params![lease, now, now],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+        })
+    }
+
+    /// Wait for a decoder whose pipes are being read by `readers`. It is
+    /// stopped at `DECODE_TIMEOUT`, when a reader gives up, and when the job is
+    /// cancelled or loses its lease or deadline.
+    fn attend(
+        &self,
+        lease: &str,
+        child: &mut Child,
+        readers: &[&dyn Fn() -> bool],
+        abort: &AtomicBool,
+    ) -> Result<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(self.store.settings.decode_timeout);
+        let mut checked = Instant::now();
+        loop {
+            if abort.load(Ordering::Relaxed) {
+                stop(child);
+                return Err(Error::archive(TOO_MUCH));
+            }
+            if readers.iter().all(|finished| finished()) {
+                match child.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => {}
+                    Err(_) => {
+                        stop(child);
+                        return Err(Error::archive(DECODE_FAILED));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                stop(child);
+                return Err(Error::archive(TIMEOUT));
+            }
+            if checked.elapsed() >= ACTIVE_CHECK {
+                checked = Instant::now();
+                if !self.still_active(lease).unwrap_or(false) {
+                    stop(child);
+                    return Err(Error::runtime(INACTIVE));
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// List the packets of the first video and audio stream. No decoder runs.
+    fn probe(&self, lease: &str, media: &mut File) -> Result<Probe> {
+        let unreadable = |_| Error::archive(UNREADABLE);
+        media.seek(SeekFrom::Start(0)).map_err(unreadable)?;
+        let mut command = ffmpeg(&self.store.settings)?;
+        command
+            .args([
+                "-i", "fd:", "-map", "0:V:0", "-map", "0:a:0?", "-c", "copy", "-sn", "-dn", "-f",
+                "framecrc", "pipe:1",
+            ])
+            .stdin(Stdio::from(media.try_clone().map_err(unreadable)?));
+        let mut child = command.spawn().map_err(|_| Error::archive(NO_FFMPEG))?;
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            stop(&mut child);
+            return Err(Error::archive(UNREADABLE));
+        };
+        let flag = AtomicBool::new(false);
+        let abort = &flag;
+        let (status, listing, errors) = thread::scope(|scope| {
+            let listing = scope.spawn(move || {
+                let mut reader = ProbeReader::default();
+                let mut lines = BufReader::new(stdout.take(1 << 30));
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    match (&mut lines).take(4096).read_until(b'\n', &mut line) {
+                        Ok(0) => break,
+                        // A line longer than any packet line is not a listing.
+                        Ok(4096) if !line.ends_with(b"\n") => {
+                            abort.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Ok(_) => reader.line(&String::from_utf8_lossy(&line)),
+                        Err(_) => break,
+                    }
+                }
+                reader.finish()
+            });
+            let errors = scope.spawn(move || read_capped(stderr, 64 * 1024));
+            let status = self.attend(
+                lease,
+                &mut child,
+                &[&|| listing.is_finished(), &|| errors.is_finished()],
+                abort,
+            );
+            (status, listing.join(), errors.join())
+        });
+        let status = status.map_err(|error| match error {
+            Error::Archive(message) if message == TOO_MUCH => Error::archive(UNREADABLE),
+            other => other,
+        })?;
+        let errors = String::from_utf8_lossy(&errors.unwrap_or_default()).into_owned();
+        // Anything FFmpeg reports about the container means the listing may stop
+        // short of the real end, so the file is refused and not sampled in part.
+        if !status.success() || !errors.lines().all(allowlist_noise) {
+            // A listing that got as far as naming another codec is the clearer answer.
+            if let Ok(Err(ProbeFault::Codec)) = listing {
+                return Err(Error::archive(UNSUPPORTED));
+            }
+            return Err(Error::archive(UNREADABLE));
+        }
+        match listing {
+            Ok(Ok(found)) => Ok(found),
+            Ok(Err(ProbeFault::Codec)) => Err(Error::archive(UNSUPPORTED)),
+            _ => Err(Error::archive(UNREADABLE)),
+        }
+    }
+
+    /// Decode one stretch and collect the frames FFmpeg selects in it.
+    fn sample_stretch(
+        &self,
+        lease: &str,
+        media: &mut File,
+        start: f64,
+        length: Option<f64>,
+        max_frames: usize,
+    ) -> Result<Stretch> {
+        let failed = |_| Error::archive(DECODE_FAILED);
+        let s = &self.store.settings;
+        media.seek(SeekFrom::Start(0)).map_err(failed)?;
+        // The thumbnails travel on a pipe of their own, beside the images on
+        // stdout and the timestamps on stderr.
+        let mut ends = [0 as libc::c_int; 2];
+        // SAFETY: `ends` receives two new descriptors, each owned at once below.
+        if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
+            return Err(Error::archive(DECODE_FAILED));
+        }
+        // SAFETY: both descriptors were just created and belong to nothing else.
+        let (reading, writing) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        for end in [&reading, &writing] {
+            // SAFETY: sets a flag on a descriptor this function owns.
+            if unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                return Err(Error::archive(DECODE_FAILED));
+            }
+        }
+        let target = writing.as_raw_fd();
+        let interval = s.ocr_interval_ms as f64 / 1000.0;
+        let graph = format!(
+            "[0:V:0]settb=1/{TICKS_PER_SECOND},\
+             select='isnan(prev_selected_t)+gte(t-prev_selected_t,{interval:.3})\
+             +gt(scene,{SCENE_THRESHOLD})*gte(t-prev_selected_t,{MIN_GAP_SECONDS})',\
+             metadata=mode=print:file='pipe\\:2',split[image][thumb];\
+             [image]scale='min({MAX_SIDE},iw)':'min({MAX_SIDE},ih)':\
+             force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p[out];\
+             [thumb]scale=16:16:flags=area,format=gray[sig]"
+        );
+        let mut command = ffmpeg(s)?;
+        command.args(["-ss", &format!("{start:.3}")]);
+        if let Some(length) = length {
+            command.args(["-t", &format!("{length:.3}")]);
+        }
+        command
+            .args(["-i", "fd:", "-an", "-sn", "-dn", "-filter_complex", &graph])
+            .args(["-map", "[out]", "-fps_mode", "passthrough", "-c:v", "mjpeg"])
+            .args(["-q:v", &JPEG_QSCALE.to_string(), "-f", "image2pipe", "pipe:1"])
+            .args(["-map", "[sig]", "-fps_mode", "passthrough", "-f", "rawvideo"])
+            .arg(format!("pipe:{target}"))
+            .stdin(Stdio::from(media.try_clone().map_err(failed)?));
+        // SAFETY: only `fcntl`, which is async-signal-safe, runs between fork
+        // and exec. It lets the child keep the writing end of the pipe.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(target, libc::F_SETFD, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().map_err(|_| Error::archive(NO_FFMPEG))?;
+        // The child holds its own copy. This one would keep the pipe open forever.
+        drop(writing);
+        drop(command);
+        let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            stop(&mut child);
+            return Err(Error::archive(DECODE_FAILED));
+        };
+        let flag = AtomicBool::new(false);
+        let abort = &flag;
+        let (status, images, signatures, stamps) = thread::scope(|scope| {
+            let images = scope.spawn(move || {
+                let mut splitter = JpegSplitter::default();
+                let mut images: Vec<Jpeg> = Vec::new();
+                let mut total = 0;
+                let mut buffer = vec![0u8; 64 * 1024];
+                let outcome = loop {
+                    match stdout.read(&mut buffer) {
+                        Ok(0) => break splitter.finish(),
+                        Ok(count) => match splitter.push(&buffer[..count]) {
+                            Ok(found) => {
+                                total += found.iter().map(|image| image.bytes.len()).sum::<usize>();
+                                images.extend(found);
+                                if images.len() > max_frames || total > MAX_STRETCH_BYTES {
+                                    break Err(BadStream);
+                                }
+                            }
+                            Err(bad) => break Err(bad),
+                        },
+                        Err(_) => break Err(BadStream),
+                    }
+                };
+                if outcome.is_err() {
+                    abort.store(true, Ordering::Relaxed);
+                }
+                outcome.map(|()| images)
+            });
+            let signatures = scope.spawn(move || {
+                let limit = max_frames * SIGNATURE_BYTES;
+                let found = read_capped(File::from(reading), limit + 1);
+                if found.len() > limit {
+                    abort.store(true, Ordering::Relaxed);
+                }
+                found
+            });
+            let stamps = scope.spawn(move || {
+                let text = read_capped(stderr, 1024 * 1024);
+                let mut reader = StampReader::default();
+                for line in String::from_utf8_lossy(&text).lines() {
+                    reader.line(line);
+                }
+                reader.finish()
+            });
+            let status = self.attend(
+                lease,
+                &mut child,
+                &[&|| images.is_finished(), &|| signatures.is_finished(), &|| stamps.is_finished()],
+                abort,
+            );
+            (status, images.join(), signatures.join(), stamps.join())
+        });
+        let status = status?;
+        let (Ok(Ok(images)), Ok(signatures), Ok(stamps)) = (images, signatures, stamps) else {
+            return Err(Error::archive(TOO_MUCH));
+        };
+        Ok(Stretch { images, signatures, stamps, status })
+    }
+
+    /// Sample a queued visual job and store what it found.
+    pub(super) fn execute_visual(&self, lease: &str) -> Result<()> {
+        let started = Instant::now();
+        let s = &self.store.settings;
+        let (job, key) = self.with_tx(|db| {
+            Ok(db.query_row(
+                &format!("{INPUT_SQL} WHERE lease=? AND state='running'"),
+                [lease],
+                JobInput::from_row,
+            )?)
+        })?;
+        let image_cap = job.image_cap;
+        let key = key.ok_or_else(|| Error::runtime(INACTIVE))?;
+        let check_config = || {
+            if key != self.work_key(&job)? {
+                return Err(Error::archive(
+                    "Sampling settings or input configuration changed. Submit a new job",
+                ));
+            }
+            Ok(())
+        };
+        check_config()?;
+        super::worker::limit_memory(s)?;
+        let limit = usize::try_from(s.max_video_bytes).unwrap_or(usize::MAX);
+        let mut media = open_import(
+            s.import_root.as_deref(),
+            job.file.as_deref().unwrap_or_default(),
+            limit,
+        )
+        .map_err(|_| Error::archive(UNAVAILABLE))?;
+        let identity = file_identity(&media)?;
+        if identity != job.identity {
+            return Err(Error::archive(CHANGED));
+        }
+        let unchanged = |media: &File| -> Result<()> {
+            if file_identity(media)? != identity {
+                return Err(Error::archive(CHANGED));
+            }
+            Ok(())
+        };
+        let mut digest = Sha256::new();
+        io::copy(&mut media, &mut digest).map_err(|_| Error::archive(UNREADABLE))?;
+        let file_sha256 = hex::encode(digest.finalize());
+
+        let found = self.probe(lease, &mut media)?;
+        unchanged(&media)?;
+        let duration = found.video_end - found.video_start;
+        if !(duration > 0.0 && duration <= s.max_media_seconds as f64) {
+            return Err(Error::archive(TOO_LONG));
+        }
+        // Speech from the same file counts from its first audio sample. When
+        // the picture starts noticeably earlier or later than that, frames are
+        // timed from the sound, so both sources share one zero.
+        let audio_zero = found.audio_start.map(|start| if start < 0.0 { 0.0 } else { start });
+        let offset_ms = audio_zero
+            .map(|zero| ((found.video_start - zero) * 1000.0).round() as i64)
+            .filter(|offset| offset.abs() > STREAM_OFFSET_MS);
+        let zero = match (offset_ms, audio_zero) {
+            (Some(_), Some(zero)) => zero,
+            _ => found.video_start,
+        };
+
+        let cap = image_cap.unwrap_or(IMAGE_CAP).clamp(1, IMAGE_CAP) as usize;
+        let interval = s.ocr_interval_ms as f64 / 1000.0;
+        let stretches = plan_stretches(duration);
+        // What decides which frames are kept. A retry continues only under the same plan.
+        let plan = hex::encode(Sha256::digest(
+            json!([
+                "visual",
+                SAMPLER_REVISION,
+                file_sha256,
+                s.ocr_interval_ms,
+                cap,
+                SCENE_THRESHOLD,
+                MIN_GAP_SECONDS,
+                STRETCH_SECONDS,
+                MAX_SIDE,
+                JPEG_QSCALE,
+            ])
+            .to_string(),
+        ));
+        let cache = Cache::new(s);
+        let stage_name = format!("stage/{}", &key[..16]);
+        let stage = Stage {
+            dir: cache.path(&stage_name)?,
+            name: stage_name,
+        };
+        let reserved = self.cache_need(image_cap);
+        let mut progress = self.with_tx(|db| {
+            db.execute(
+                "DELETE FROM job_chunks WHERE work_key=? AND plan<>?",
+                params![key, plan],
+            )?;
+            let saved: Option<String> = db
+                .query_row(
+                    "SELECT segments FROM job_chunks WHERE work_key=? AND idx=0",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let progress = saved
+                .and_then(|text| serde_json::from_str::<Progress>(&text).ok())
+                .filter(|progress| {
+                    progress.done <= stretches.len()
+                        && progress.selector.cap() == cap
+                        && progress.selector.kept.iter().all(|kept| stage.holds(kept))
+                });
+            // The directory is in the books before anything is written to it.
+            cache.record(db, &stage.name, "stage", reserved, Some(&key), now_unix())?;
+            Ok(progress)
+        })?;
+        if progress.is_none() {
+            stage.reset().map_err(|_| Error::archive(VISUAL_FAILED))?;
+        }
+        let resumed = progress.as_ref().map_or(0.0, |progress| {
+            (progress.done as f64 * STRETCH_SECONDS).min(duration)
+        });
+        let mut progress = progress.take().unwrap_or_else(|| Progress::new(cap));
+        self.with_tx(|db| {
+            let now = now_unix();
+            let changed = db.execute(
+                "UPDATE media_jobs SET audio_seconds=?,done_seconds=?,resumed_seconds=?,started=?,updated=?,
+                    frames_sampled=?,images_stored=?,cap_reached=?
+                 WHERE lease=? AND state='running'",
+                params![
+                    duration,
+                    resumed,
+                    resumed,
+                    now,
+                    now,
+                    progress.sampled as i64,
+                    progress.selector.kept.len() as i64,
+                    progress.selector.cap_reached,
+                    lease
+                ],
+            )?;
+            if changed == 0 {
+                return Err(Error::runtime(INACTIVE));
+            }
+            Ok(())
+        })?;
+
+        let ticks = TICKS_PER_SECOND as f64;
+        for (index, (start, length)) in stretches.iter().enumerate().skip(progress.done) {
+            let span = length.unwrap_or(duration - start + 2.0 * STRETCH_SECONDS);
+            let max_frames = (span / MIN_GAP_SECONDS).ceil() as usize + 2;
+            let stretch = self.sample_stretch(lease, &mut media, *start, *length, max_frames)?;
+            unchanged(&media)?;
+            if stretch.images.is_empty() {
+                // Nothing left to decode here. Whether that is the real end is checked below.
+                break;
+            }
+            if !stretch.status.success()
+                || stretch.stamps.len() != stretch.images.len()
+                || stretch.signatures.len() != stretch.images.len() * SIGNATURE_BYTES
+            {
+                return Err(Error::archive(DECODE_FAILED));
+            }
+            // Files of images that leave the selection go only once the new
+            // state is saved, so a retry never resumes from a state without its files.
+            let mut dropped: BTreeSet<String> = BTreeSet::new();
+            for (position, (image, stamp)) in stretch.images.into_iter().zip(&stretch.stamps).enumerate() {
+                let pts = stamp.pts.ok_or_else(|| Error::archive(BAD_TIME))?;
+                let seconds = pts as f64 / ticks;
+                let inside = seconds >= found.video_start - TIME_SLACK && seconds <= found.video_end + TIME_SLACK;
+                if !inside || progress.last_pts.is_some_and(|last| pts <= last) {
+                    return Err(Error::archive(BAD_TIME));
+                }
+                progress.last_pts = Some(pts);
+                progress.sampled += 1;
+                let sha256 = hex::encode(Sha256::digest(&image.bytes));
+                if progress.last_sha256.as_deref() == Some(&sha256) {
+                    // Pixel for pixel the frame before it.
+                    continue;
+                }
+                progress.last_sha256 = Some(sha256.clone());
+                let signature = &stretch.signatures[position * SIGNATURE_BYTES..][..SIGNATURE_BYTES];
+                let before = progress.last_signature.as_deref().and_then(|text| hex::decode(text).ok());
+                let reason = if progress.selector.untouched() {
+                    Reason::First
+                } else if stamp.scene_score > SCENE_THRESHOLD {
+                    Reason::Cut
+                } else if before.is_none_or(|before| picture_changed(&before, signature)) {
+                    Reason::Picture
+                } else {
+                    continue;
+                };
+                progress.last_signature = Some(hex::encode(signature));
+                if progress.selector.takes(reason) {
+                    stage
+                        .write(&sha256, &image.bytes)
+                        .map_err(|_| Error::archive(VISUAL_FAILED))?;
+                }
+                let kept = Kept {
+                    // A picture that starts before the sound has no earlier time to go to.
+                    time: (seconds - zero).max(0.0),
+                    sha256,
+                    bytes: image.bytes.len() as u64,
+                    width: image.width,
+                    height: image.height,
+                    reason,
+                };
+                dropped.extend(progress.selector.offer(kept).into_iter().map(|kept| kept.sha256));
+            }
+            progress.done = index + 1;
+            let snapshot = serde_json::to_string(&progress).map_err(|_| Error::archive(VISUAL_FAILED))?;
+            let covered = (progress.done as f64 * STRETCH_SECONDS).min(duration);
+            let staged: u64 = progress.selector.kept.iter().map(|kept| kept.bytes).sum();
+            self.with_tx(|db| {
+                let now = now_unix();
+                let changed = db.execute(
+                    "UPDATE media_jobs SET done_seconds=?,updated=?,frames_sampled=?,images_stored=?,cap_reached=?
+                     WHERE lease=? AND state='running' AND lease_until>? AND deadline>?",
+                    params![
+                        covered,
+                        now,
+                        progress.sampled as i64,
+                        progress.selector.kept.len() as i64,
+                        progress.selector.cap_reached,
+                        lease,
+                        now,
+                        now
+                    ],
+                )?;
+                if changed == 0 {
+                    return Err(Error::runtime(INACTIVE));
+                }
+                db.execute(
+                    "INSERT OR REPLACE INTO job_chunks(work_key,idx,plan,language,segments,created)
+                     VALUES(?,0,?,'',?,?)",
+                    params![key, plan, snapshot, now],
+                )?;
+                cache.record(db, &stage.name, "stage", staged.max(1), Some(&key), now)?;
+                Ok(())
+            })?;
+            let needed: BTreeSet<&str> = progress.selector.kept.iter().map(|kept| kept.sha256.as_str()).collect();
+            for sha256 in dropped.iter().filter(|sha256| !needed.contains(sha256.as_str())) {
+                let _ = fs::remove_file(stage.path(sha256));
+            }
+        }
+
+        // Decoding that stops well before the last listed frame means the file
+        // was cut short or is damaged. A partial result would pass for the whole video.
+        let reached = progress.last_pts.map_or(f64::NEG_INFINITY, |pts| pts as f64 / ticks);
+        let frames = progress.selector.kept.clone();
+        if frames.is_empty() || reached < found.video_last - (interval + 1.0) {
+            // The finished stretches stay, so a retry after a passing fault continues from them.
+            return Err(Error::archive(DECODE_FAILED));
+        }
+        unchanged(&media)?;
+        check_config()?;
+
+        let mut meta = Provenance::new(job.origin.as_deref().unwrap_or_default());
+        meta.extraction_method = VISUAL_METHOD.into();
+        meta.acquisition = Some(Acquisition {
+            method: LOCAL_VIDEO_METHOD.into(),
+            sha256: file_sha256,
+            alignment: VIDEO_ALIGNMENT.into(),
+            video_duration_ms: ((duration * 1000.0).round() as i64).max(1),
+            decoded_samples_16khz: 0,
+            stream_offset_ms: offset_ms,
+        });
+        let sampling = json!({
+            "sampler": SAMPLER_REVISION,
+            "interval_seconds": interval,
+            "scene_threshold": SCENE_THRESHOLD,
+            "min_gap_seconds": MIN_GAP_SECONDS,
+            "max_side": MAX_SIDE,
+            "jpeg_qscale": JPEG_QSCALE,
+            "image_cap": cap,
+            "cap_reached": progress.selector.cap_reached,
+            "frames_sampled": progress.sampled,
+            "codec": found.codec,
+        });
+        let sampled = progress.sampled as i64;
+        let cap_reached = progress.selector.cap_reached;
+        let saved = visual::save(
+            &self.store,
+            VisualRun {
+                video: &job.video,
+                provenance: meta,
+                sampling,
+                frames: &frames,
+                enriched: false,
+                no_expiry: job.no_expiry,
+            },
+            |sha256| stage.open(sha256),
+            |db, stored| {
+                db.execute("DELETE FROM job_chunks WHERE work_key=?", [&key])?;
+                let now = now_unix();
+                let changed = db.execute(
+                    "UPDATE media_jobs SET state='completed',lease=NULL,source_id=?,
+                       file=NULL,identity=NULL,origin=NULL,work_key=NULL,
+                       done_seconds=audio_seconds,updated=?,frames_sampled=?,images_stored=?,
+                       cap_reached=?,cpu_seconds=?,wall_seconds=?,stored_bytes=?
+                     WHERE lease=? AND state='running' AND lease_until>? AND deadline>?",
+                    params![
+                        stored.source_id,
+                        now,
+                        sampled,
+                        stored.frames as i64,
+                        cap_reached,
+                        cpu_seconds(),
+                        started.elapsed().as_secs_f64(),
+                        stored.bytes as i64,
+                        lease,
+                        now,
+                        now
+                    ],
+                )?;
+                if changed == 0 {
+                    return Err(Error::runtime(INACTIVE));
+                }
+                Ok(())
+            },
+        );
+        if let Err(Error::Archive(message)) = &saved {
+            if message == visual::STAGED_CHANGED {
+                // The staged images cannot be trusted. The next attempt samples again.
+                let _ = self.with_tx(|db| {
+                    db.execute("DELETE FROM job_chunks WHERE work_key=?", [&key])?;
+                    cache.forget(db, &stage.name)
+                });
+            }
+        }
+        saved?;
+        // The images are under MEDIA_ROOT now. A failure here leaves the folder to the sweep.
+        let _ = self.with_tx(|db| cache.forget(db, &stage.name));
+        Ok(())
+    }
+}
+
+/// Processor seconds this attempt and the decoders it has finished have used.
+fn cpu_seconds() -> f64 {
+    let mut total = 0.0;
+    for who in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN] {
+        // SAFETY: `usage` is written by a successful call only.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(who, &mut usage) == 0 {
+                for time in [usage.ru_utime, usage.ru_stime] {
+                    total += time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+                }
+            }
+        }
+    }
+    total
+}
