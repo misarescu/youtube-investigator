@@ -38,7 +38,7 @@ Each release publishes `SHA256SUMS` and a signed build provenance attestation fo
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify youtube-investigator-1.5.0-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
+gh attestation verify youtube-investigator-1.5.1-x86_64-unknown-linux-gnu.tar.gz --repo misarescu/youtube-investigator
 ```
 
 The second command confirms the file was built by this repository's release workflow from the tagged commit.

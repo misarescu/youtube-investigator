@@ -2,22 +2,22 @@
 
 ## Platform packages
 
-Download [v1.5.0 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.5.0). Use the full `v1.5.0` tag for source builds too.
+Download [v1.5.1 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.5.1). Use the full `v1.5.1` tag for source builds too.
 
 Verify downloads against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows). To check signed build provenance, run `gh attestation verify <file> --repo misarescu/youtube-investigator`.
 
-- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.5.0-1_amd64.deb` (or `youtube-investigator_1.5.0-1_arm64.deb`)
-- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.5.0-1.x86_64.rpm` (or `youtube-investigator-1.5.0-1.aarch64.rpm`)
+- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.5.1-1_amd64.deb` (or `youtube-investigator_1.5.1-1_arm64.deb`)
+- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.5.1-1.x86_64.rpm` (or `youtube-investigator-1.5.1-1.aarch64.rpm`)
 - **Flatpak (Linux `x86_64` or `aarch64`)**:
   ```sh
-  flatpak install --user ./youtube-investigator-1.5.0-x86_64.flatpak   # or -aarch64.flatpak
+  flatpak install --user ./youtube-investigator-1.5.1-x86_64.flatpak   # or -aarch64.flatpak
   flatpak run io.github.misarescu.YoutubeInvestigator --help
   flatpak run --command=yt-investigator-mcp io.github.misarescu.YoutubeInvestigator
   ```
   Pass `--filesystem=/path/to/imports:ro` to grant read-only access to a dedicated `IMPORT_ROOT` directory.
-- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.5.0-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.5.0-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
-- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.5.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.5.0-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
-- **Windows (`.zip`)**: extract `youtube-investigator-1.5.0-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
+- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.5.1-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.5.1-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
+- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.5.1-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.5.1-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
+- **Windows (`.zip`)**: extract `youtube-investigator-1.5.1-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
 
 Building from source requires Rust `1.89` or newer (`rust-version` in [Cargo.toml](../Cargo.toml), checked by CI's `rust-msrv` job). In `.github/workflows/release.yml`, releases are published only for tags; a manual `workflow_dispatch` run without a `tag` input acts as a dry run that builds and uploads every platform's artifacts without creating a release.
 
