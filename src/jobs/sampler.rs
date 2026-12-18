@@ -372,7 +372,7 @@ impl Jobs {
              +gt(scene,{SCENE_THRESHOLD})*gte(t-prev_selected_t,{MIN_GAP_SECONDS})',\
              metadata=mode=print:file='pipe\\:2',split[image][thumb];\
              [image]scale='min({MAX_SIDE},iw)':'min({MAX_SIDE},ih)':\
-             force_original_aspect_ratio=decrease:force_divisible_by=2[out];\
+             force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p[out];\
              [thumb]scale=16:16:flags=area,format=gray[sig]"
         );
         let mut command = ffmpeg(s)?;
