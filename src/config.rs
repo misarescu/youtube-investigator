@@ -120,6 +120,11 @@ pub struct Settings {
     pub allow_url_audio: bool,
     /// Keep downloaded URL audio under `IMPORT_ROOT/url-audio` after its job ends.
     pub keep_audio: bool,
+    /// Operator opt-in for `watch_url`, which downloads one video stream with
+    /// yt-dlp. Separate from `allow_url_audio`: neither implies the other.
+    pub allow_url_video: bool,
+    /// Keep a downloaded URL video under `MEDIA_ROOT`, by reference, after its job ends.
+    pub keep_video: bool,
     /// The operator's proxy for the downloader process, as `scheme://host:port`.
     /// Nothing else uses it, and it is never stored, logged or returned.
     pub url_media_proxy: Option<Secret>,
@@ -199,6 +204,8 @@ impl Default for Settings {
             read_timeout: 30,
             allow_url_audio: false,
             keep_audio: false,
+            allow_url_video: false,
+            keep_video: false,
             url_media_proxy: None,
             whisper_vad: true,
             whisper_device: WhisperDevice::Cpu,
@@ -455,6 +462,8 @@ impl Settings {
         s.read_timeout = parse_range_u64("READ_TIMEOUT", s.read_timeout, 1, 3600)?;
         s.allow_url_audio = parse_bool("ALLOW_URL_AUDIO", s.allow_url_audio)?;
         s.keep_audio = parse_bool("KEEP_AUDIO", s.keep_audio)?;
+        s.allow_url_video = parse_bool("ALLOW_URL_VIDEO", s.allow_url_video)?;
+        s.keep_video = parse_bool("KEEP_VIDEO", s.keep_video)?;
         s.url_media_proxy = env_nonempty("URL_MEDIA_PROXY")
             .map(|raw| validate_media_proxy(&raw))
             .transpose()?;

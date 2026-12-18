@@ -776,6 +776,20 @@ fn dispatch_tool_inner(
             )?;
             Ok(serde_json::to_value(job).unwrap())
         }
+        "watch_url" => {
+            reject_unknown_keys(args, &["url", "priority", "no_expiry", "max_images"])?;
+            let max_images = match args.get("max_images") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(opt_i64(args, "max_images", 0)?),
+            };
+            let job = app.jobs.watch_url(
+                req_str(args, "url")?,
+                opt_i64(args, "priority", 0)?,
+                opt_bool(args, "no_expiry", false)?,
+                max_images,
+            )?;
+            Ok(serde_json::to_value(job).unwrap())
+        }
         "job_status" => {
             reject_unknown_keys(args, &["job_id"])?;
             let job = app.jobs.status(req_str(args, "job_id")?)?;

@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 
 use crate::db::Store;
 use crate::error::{Error, Result};
-use crate::evidence::{Provenance, Segment, VISUAL_METHOD, digest_json, video_id};
+use crate::evidence::{
+    Chapter, Provenance, Segment, VISUAL_METHOD, digest_json, validate_chapters, video_id,
+};
 use crate::jobs::IMAGE_CAP;
 use crate::jobs::frames::{Kept, MAX_IMAGE_BYTES, MAX_SIDE};
 use crate::jobs::ocr::{Corners, MAX_LINES, TextPassage};
@@ -32,6 +34,8 @@ pub struct VisualRun<'a> {
     pub frames: &'a [Kept],
     /// On-screen text in time order. Untrusted, and stored exactly as read.
     pub passages: &'a [TextPassage],
+    /// Chapter headings that came with a download. Untrusted, and empty for a local file.
+    pub chapters: &'a [Chapter],
     /// Platform metadata came with the recording, so the source expires like other enriched ones.
     pub enriched: bool,
     pub no_expiry: bool,
@@ -62,6 +66,7 @@ pub fn version_id(
     sampling: &Value,
     passages: &[TextPassage],
     frames: &[Kept],
+    chapters: &[Chapter],
 ) -> String {
     let frames: Vec<Value> = frames
         .iter()
@@ -71,7 +76,7 @@ pub fn version_id(
         .iter()
         .map(|passage| json!([passage.start, passage.end, passage.text, passage.confidence]))
         .collect();
-    let payload = json!([
+    let mut payload = json!([
         "visual",
         video,
         provenance.origin,
@@ -80,6 +85,10 @@ pub fn version_id(
         passages,
         frames,
     ]);
+    // A source without chapters keeps the ID it had before chapters were recorded.
+    if let (false, Some(parts)) = (chapters.is_empty(), payload.as_array_mut()) {
+        parts.push(json!(chapters));
+    }
     hex::encode(Sha256::digest(digest_json(&payload).as_bytes()))
 }
 
@@ -140,7 +149,11 @@ where
     run.provenance.validate_and_normalize()?;
     validate(&run)?;
     let sampling = digest_json(&run.sampling);
-    let source_id = version_id(&video, &run.provenance, &run.sampling, run.passages, run.frames);
+    validate_chapters(run.chapters)?;
+    let chapters =
+        serde_json::to_string(run.chapters).map_err(|_| Error::runtime("Invalid visual source"))?;
+    let source_id =
+        version_id(&video, &run.provenance, &run.sampling, run.passages, run.frames, run.chapters);
     let acquisition = serde_json::to_string(&run.provenance.acquisition)
         .map_err(|_| Error::runtime("Invalid visual source"))?;
 
@@ -183,7 +196,8 @@ where
         };
         let db = store.connect()?;
         db.execute_batch("BEGIN IMMEDIATE")?;
-        let saved = insert(&db, &video, &run, &stored, &sampling, &acquisition, |sha256| {
+        let record = Record { sampling: &sampling, acquisition: &acquisition, chapters: &chapters };
+        let saved = insert(&db, &video, &run, &stored, &record, |sha256| {
             // The lock is held now, so no sweep can remove a file under this
             // check. One that went missing since it was written is put back.
             let (key, bytes) = &images[sha256];
@@ -213,13 +227,19 @@ where
     result
 }
 
+/// The parts of a source row that are stored as JSON text.
+struct Record<'a> {
+    sampling: &'a str,
+    acquisition: &'a str,
+    chapters: &'a str,
+}
+
 fn insert<M>(
     db: &Connection,
     video: &str,
     run: &VisualRun<'_>,
     stored: &Stored,
-    sampling: &str,
-    acquisition: &str,
+    record: &Record<'_>,
     media: M,
 ) -> Result<Stored>
 where
@@ -234,7 +254,7 @@ where
         "INSERT INTO sources(id,video,origin,added,channel,published_at,extraction_method,model,\
          model_revision,refreshed_at,refresh_after,expires_at,acquisition,chapters,title,enriched,\
          modality,sampling) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,'visual',?) ON CONFLICT(id) DO NOTHING",
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'visual',?) ON CONFLICT(id) DO NOTHING",
         params![
             stored.source_id,
             video,
@@ -248,10 +268,11 @@ where
             refreshed_at,
             refresh_after,
             expires_at,
-            acquisition,
+            record.acquisition,
+            record.chapters,
             meta.title,
             i64::from(run.enriched),
-            sampling,
+            record.sampling,
         ],
     )?;
     if inserted == 0 {

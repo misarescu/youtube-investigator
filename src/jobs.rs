@@ -29,6 +29,8 @@ pub(crate) mod sampler;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod url_audio;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod url_video;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod worker;
 
 const MODEL_FILES: &[&str] = &[
@@ -49,6 +51,16 @@ pub const URL_AUDIO_DIR: &str = "url-audio";
 pub const URL_AUDIO_DISABLED: &str = "URL audio acquisition is disabled. Only the operator can enable it, \
      by setting ALLOW_URL_AUDIO=1 after accepting responsibility for the platform's terms. \
      Otherwise import an authorized transcript or queue authorized local media with submit_job";
+
+pub const URL_VIDEO_DISABLED: &str = "URL video acquisition is disabled. Only the operator can enable it, \
+     by setting ALLOW_URL_VIDEO=1 after accepting responsibility for the platform's terms and for copyright. \
+     ALLOW_URL_AUDIO does not enable it. Otherwise queue an authorized local video with submit_job";
+/// The reason a queued download shows while another download is running.
+pub const WAITING_FOR_DOWNLOAD: &str = "waiting_for_download";
+/// The name of the lock that lets one URL download run at a time on a workspace.
+pub(crate) const DOWNLOAD_LOCK: &str = "url_download";
+/// The input kinds whose worker starts the downloader.
+pub(crate) const URL_KINDS: [&str; 2] = ["url_audio", "url_video"];
 
 /// Video containers a visual job reads. Audio-only files have no picture.
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
@@ -687,6 +699,42 @@ impl Jobs {
         self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
     }
 
+    /// Queue a download of one video stream for visual sampling. The worker
+    /// fetches it with yt-dlp, and only where the operator set `ALLOW_URL_VIDEO`.
+    pub fn watch_url(
+        &self,
+        url: &str,
+        priority: i64,
+        no_expiry: bool,
+        max_images: Option<i64>,
+    ) -> Result<Job> {
+        let s = &self.store.settings;
+        if !s.allow_url_video {
+            return Err(Error::validation(URL_VIDEO_DISABLED));
+        }
+        if s.media_root.is_none() {
+            return Err(Error::validation(MEDIA_ROOT_REQUIRED));
+        }
+        if max_images.is_some_and(|cap| !(1..=IMAGE_CAP).contains(&cap)) {
+            return Err(Error::validation(format!("max_images must be between 1 and {IMAGE_CAP}")));
+        }
+        // Only the validated ID is kept. The worker builds the address it fetches.
+        let video = video_id(url)?;
+        let input = JobInput {
+            video,
+            input_kind: "url_video".into(),
+            identity: String::new(),
+            language: None,
+            file: None,
+            origin: None,
+            no_expiry,
+            visual: true,
+            // The default is not stored, so asking for it is the same job as not asking.
+            image_cap: max_images.filter(|cap| *cap != IMAGE_CAP),
+        };
+        self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
+    }
+
     pub fn status(&self, job_id: &str) -> Result<Job> {
         self.with_tx(|db| Self::get_job(db, job_id))
     }
@@ -741,6 +789,9 @@ impl Jobs {
             )?;
             if input.input_kind == "url_audio" && !self.store.settings.allow_url_audio {
                 return Err(Error::validation(URL_AUDIO_DISABLED));
+            }
+            if input.input_kind == "url_video" && !self.store.settings.allow_url_video {
+                return Err(Error::validation(URL_VIDEO_DISABLED));
             }
             if input.visual && self.store.settings.media_root.is_none() {
                 return Err(Error::validation(MEDIA_ROOT_REQUIRED));

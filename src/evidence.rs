@@ -328,6 +328,8 @@ pub const VISUAL_METHOD: &str = "video-frames";
 /// The picture of a local video file, timed by the presentation timestamps of its video stream.
 pub const LOCAL_VIDEO_METHOD: &str = "local_video";
 pub const VIDEO_ALIGNMENT: &str = "video_stream";
+/// One video stream downloaded with yt-dlp for an operator who enabled `ALLOW_URL_VIDEO`.
+pub const URL_VIDEO_METHOD: &str = "url_video";
 /// Sound and picture that start further apart than this are not treated as starting together.
 pub const STREAM_OFFSET_MS: i64 = 100;
 
@@ -335,7 +337,7 @@ impl Acquisition {
     pub fn validate(&self) -> Result<()> {
         let picture = matches!(
             (self.method.as_str(), self.alignment.as_str()),
-            (LOCAL_VIDEO_METHOD, VIDEO_ALIGNMENT)
+            (LOCAL_VIDEO_METHOD | URL_VIDEO_METHOD, VIDEO_ALIGNMENT)
         );
         let sound = matches!(
             (self.method.as_str(), self.alignment.as_str()),

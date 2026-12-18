@@ -118,6 +118,7 @@ fn rig() -> Rig {
             sampling: json!({"interval_seconds": 2.0}),
             frames: &frames,
             passages: &passages,
+            chapters: &[],
             enriched: false,
             no_expiry: false,
         },
