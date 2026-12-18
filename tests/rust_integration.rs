@@ -60,7 +60,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
     let app = Investigator::new(s).unwrap();
 
     let tools = list_tools(None);
-    assert_eq!(tools.len(), 48);
+    assert_eq!(tools.len(), 49);
     let names: HashSet<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -1614,6 +1614,7 @@ fn tool_annotations_mark_reads_and_only_reads_as_read_only() {
         "events",
         "export_evidence",
         "find_evidence",
+        "find_mismatches",
         "findings",
         "get_channel_videos",
         "get_comments",

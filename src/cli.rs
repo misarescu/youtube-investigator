@@ -591,6 +591,30 @@ pub enum Command {
         #[arg(long, default_value_t = 0)]
         offset: i64,
     },
+    /// List spots where the narration and the on-screen text of one video state
+    /// different facts. Candidates only: check both passages and the frame
+    FindMismatches {
+        /// Video ID or URL
+        video: String,
+        /// Compare only these source version IDs: a transcript, a visual run or one of each (repeatable)
+        #[arg(long = "source-id")]
+        source_ids: Vec<String>,
+        /// How far apart in seconds two passages may be and still be compared (1-60)
+        #[arg(long, default_value_t = crate::mismatches::DEFAULT_WINDOW)]
+        window: f64,
+        /// Entities to compare as well, as the JSON array analyze accepts
+        #[arg(long)]
+        entities: Option<String>,
+        /// Output format: compact (default), standard, or full
+        #[arg(long, value_enum, default_value_t = CliFormat::Compact)]
+        format: CliFormat,
+        /// Maximum candidates to return (1-100)
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        /// Number of candidates to skip
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+    },
     /// Locate one stored frame: its record and the path of its verified image
     Frame {
         /// A frame citation, source_id:fN, or the citation of an on-screen text passage
@@ -1219,6 +1243,30 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 offset: validate_offset(offset)?,
             },
         )?,
+        Command::FindMismatches {
+            video,
+            source_ids,
+            window,
+            entities,
+            format,
+            limit,
+            offset,
+        } => {
+            let entities = match entities {
+                Some(text) => parse_json(read_json_arg(&text)?, "entities")?,
+                None => Vec::new(),
+            };
+            let request = crate::mismatches::MismatchRequest {
+                video: &video,
+                source_ids: (!source_ids.is_empty()).then_some(source_ids.as_slice()),
+                window_seconds: window,
+                entities,
+                format: format.into(),
+                limit: validate_limit(limit)?,
+                offset: validate_offset(offset)?,
+            };
+            run_audited(&app, "find-mismatches", || crate::mismatches::find_mismatches(&app.store, request))?
+        }
         Command::Frame { evidence_id, crop } => {
             let crop = match crop {
                 None => None,

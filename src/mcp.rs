@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
 
-use crate::analysis::{AnalysisRequest, analyze};
+use crate::analysis::{AnalysisRequest, EntityInput, analyze};
 use crate::config::{McpProfile, Role, TextContentMode};
 use crate::coordination::coordinate;
 use crate::error::{Error, Result, parse_json};
@@ -24,6 +24,7 @@ use crate::search::{
 use crate::semantic::{SemanticRequest, semantic_search};
 use crate::notes::{NoteRequest, merge_paging, note_frame, search_notes};
 use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
+use crate::mismatches::{DEFAULT_WINDOW, MismatchRequest, find_mismatches};
 use crate::timeline::{FrameRequest, Region, TimelineRequest, get_frame, lookup_frame, timeline};
 use crate::workflow::investigate;
 
@@ -88,6 +89,7 @@ pub fn research_tools() -> HashSet<&'static str> {
         "get_timeline",
         "get_frame",
         "note_frame",
+        "find_mismatches",
     ]);
     set
 }
@@ -115,6 +117,7 @@ pub fn role_tools(role: Role) -> HashSet<&'static str> {
                 "investigate",
                 "list_caption_tracks",
                 "analyze",
+                "find_mismatches",
                 "submit_finding",
                 "label_speaker",
                 "note_frame",
@@ -983,6 +986,29 @@ fn dispatch_tool_inner(
                     source_ids: source_ids.as_deref(),
                     format: parse_result_format(args)?,
                     limit: crate::evidence::validate_limit(opt_i64(args, "limit", 100)?)?,
+                    offset: crate::evidence::validate_offset(opt_i64(args, "offset", 0)?)?,
+                },
+            )
+        }
+        "find_mismatches" => {
+            reject_unknown_keys(
+                args,
+                &["video", "source_ids", "window_seconds", "entities", "format", "limit", "offset"],
+            )?;
+            let source_ids = opt_str_vec(args, "source_ids")?;
+            let entities: Vec<EntityInput> = match args.get("entities") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(listed) => parse_json(listed.clone(), "entities")?,
+            };
+            find_mismatches(
+                &app.store,
+                MismatchRequest {
+                    video: req_str(args, "video")?,
+                    source_ids: source_ids.as_deref(),
+                    window_seconds: opt_f64(args, "window_seconds")?.unwrap_or(DEFAULT_WINDOW),
+                    entities,
+                    format: parse_result_format(args)?,
+                    limit: crate::evidence::validate_limit(opt_i64(args, "limit", 50)?)?,
                     offset: crate::evidence::validate_offset(opt_i64(args, "offset", 0)?)?,
                 },
             )
