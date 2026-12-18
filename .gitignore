@@ -13,3 +13,5 @@ __pycache__/
 /imports/
 /models/
 /target/
+media-cache/
+*.media-cache/

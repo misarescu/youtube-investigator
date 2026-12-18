@@ -123,7 +123,7 @@ pub(crate) fn frame(root: &RemoteRoot, key: &str, size: u64) -> Result<Vec<u8>> 
     Ok(image)
 }
 
-fn probe(client: &dyn Backend, write: bool) -> Result<bool> {
+fn probe(client: &dyn Backend, write: bool) -> Result<(bool, bool)> {
     let key = if write {
         format!(".yi-probe/{}", uuid::Uuid::new_v4().simple())
     } else {
@@ -135,7 +135,7 @@ fn probe(client: &dyn Backend, write: bool) -> Result<bool> {
     }
     let result = (|| {
         let (size, tag) = client.head(&key)?;
-        if size < 2 || tag.is_empty() || (write && size != sample.len() as u64) {
+        if !(2..=1024).contains(&size) || tag.is_empty() || (write && size != sample.len() as u64) {
             return Err(Error::archive(CHANGED));
         }
         let mut bytes = vec![];
@@ -149,12 +149,25 @@ fn probe(client: &dyn Backend, write: bool) -> Result<bool> {
         if write && bytes != if ranged { &sample[1..2] } else { &sample[..] } {
             return Err(Error::archive(CHANGED));
         }
-        Ok(ranged && bytes.len() == 1)
+        if bytes.len() as u64 != if ranged { 1 } else { size } {
+            return Err(Error::archive(CHANGED));
+        }
+        Ok(ranged)
     })();
     if write {
         client.delete(&key)?;
     }
-    result
+    let ranged = result?;
+    // Never attempt an upload on the read-only root. On a writable S3
+    // prefix, exercise both permissions needed to manage a session.
+    let mut multipart = client.multipart();
+    if write && multipart {
+        match client.start(&key) {
+            Ok(id) => client.abort(&key, &id)?,
+            Err(_) => multipart = false,
+        }
+    }
+    Ok((ranged, multipart))
 }
 
 pub(crate) fn check(settings: &Settings) -> Value {
@@ -168,8 +181,8 @@ pub(crate) fn check(settings: &Settings) -> Value {
         let result = connect(root, start + INTERACTIVE).and_then(|client| probe(&*client, write));
         report[name] = json!({
             "reachable": result.is_ok(),
-            "ranged_reads": result.as_ref().ok(),
-            "multipart": root.bucket.is_some(),
+            "ranged_reads": result.as_ref().ok().map(|r| r.0),
+            "multipart": result.as_ref().ok().map(|r| r.1),
             "round_trip_ms": start.elapsed().as_millis(),
             "error": result.err().map(|error| error.to_string())
         });

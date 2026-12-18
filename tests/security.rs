@@ -3134,6 +3134,9 @@ mod media_storage {
             "/etc/passwd",
             &format!("frames/{}/{hash}.jpg/..", &hash[..2]),
             &format!("frames/zz/{hash}.jpg"),
+            &format!("frames/00/{}.jpg", "ab".repeat(32)),
+            &format!("frames/{}/{hash}.bin", &hash[..2]),
+            &format!("video/{}/{hash}.jpg", &hash[..2]),
             &format!("other/{}/{hash}.jpg", &hash[..2]),
             &format!("frames/{}/{hash}.png", &hash[..2]),
             "demo.mp4",
@@ -3272,6 +3275,25 @@ mod media_storage {
         let app = Investigator::new(without).unwrap();
         let retried = call_tool(&app, None, "retry_job", json!({"job_id": id}).as_object().unwrap());
         assert_eq!(retried["content"][0]["text"], json!(MEDIA_ROOT_REQUIRED));
+    }
+
+    #[test]
+    fn staging_beyond_an_estimate_cannot_hide_bytes_from_another_worker() {
+        let rig = rig();
+        let mut settings = rig.settings.clone();
+        settings.media_cache_max_bytes = GIB;
+        let store = Store::open(None, settings).unwrap();
+        let db = store.connect().unwrap();
+        let cache = Cache::new(&store.settings);
+        db.execute(
+            "INSERT INTO media_jobs(id,video,state,created,work_key,lease_until,deadline,analysis)
+             VALUES('r','abcdefghijk','running',1,'key-r',9e12,9e12,'visual')", [],
+        ).unwrap();
+        assert_eq!(cache.reserve(&db, "key-r", GIB / 2, 1.0).unwrap(), Reservation::Reserved);
+        cache.record(&db, "stage/r", "stage", GIB - 1, Some("key-r"), 1.0).unwrap();
+        assert_eq!(Cache::used(&db).unwrap(), GIB - 1);
+        assert_eq!(cache.reserve(&db, "other", 2, 1.0).unwrap(), Reservation::Waiting);
+        assert_eq!(cache.reserve(&db, "other", 1, 1.0).unwrap(), Reservation::Reserved);
     }
 
     #[test]
@@ -5432,6 +5454,55 @@ mod storage_security {
                 "storage configuration or remote content leaked"
             );
         }
+    }
+
+    #[test]
+    fn storage_check_never_writes_to_imports_and_probes_multipart_on_media() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        let port = serve(axum::Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap| {
+                let requests = requests.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    requests.lock().unwrap().push((method.clone(), uri.to_string()));
+                    match method {
+                        Method::HEAD => [("content-length", "16"), ("etag", "\"v1\"")].into_response(),
+                        Method::GET => {
+                            assert_eq!(headers["range"], "bytes=1-1");
+                            (StatusCode::PARTIAL_CONTENT, [("content-range", "bytes 1-1/16"),
+                                ("etag", "\"v1\"")], "i").into_response()
+                        }
+                        Method::POST => "<InitiateMultipartUploadResult><UploadId>private-response</UploadId></InitiateMultipartUploadResult>".into_response(),
+                        _ => StatusCode::NO_CONTENT.into_response(),
+                    }
+                }
+            },
+        ));
+        let dir = TempDir::new().unwrap();
+        let output = cli(&dir, port)
+            .env("MEDIA_ROOT", "s3://operator-bucket/writable")
+            .env("MEDIA_ROOT_ACCESS_KEY_ID", "synthetic-access")
+            .env("MEDIA_ROOT_SECRET_ACCESS_KEY", "synthetic-secret")
+            .env("MEDIA_ROOT_S3_ENDPOINT", format!("http://127.0.0.1:{port}"))
+            .env("MEDIA_ROOT_ALLOW_HTTP", "1")
+            .args(["storage", "check"])
+            .output().unwrap();
+        assert!(output.status.success());
+        assert_clean(&output.stdout, port);
+        assert_clean(&output.stderr, port);
+        let check: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(check["import"]["ranged_reads"], true);
+        assert_eq!(check["media"]["multipart"], true);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 8);
+        for ((method, uri), expected) in calls.iter().zip(["HEAD", "GET", "PUT", "HEAD", "GET", "DELETE", "POST", "DELETE"]) {
+            assert_eq!(method.as_str(), expected);
+            assert!(uri.starts_with("/operator-bucket/"));
+        }
+        assert!(calls[..2].iter().all(|(_, uri)| uri.ends_with("/safe%20prefix/.yi-probe/read")));
+        assert!(calls[2..].iter().all(|(_, uri)| uri.starts_with("/operator-bucket/writable/.yi-probe/")));
+        assert!(calls[7].1.ends_with("?uploadId=private-response"));
     }
 
     #[test]

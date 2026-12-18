@@ -548,9 +548,14 @@ impl Settings {
         Ok(s)
     }
 
-    /// The working cache directory: `MEDIA_CACHE_DIR`, or `media-cache` beside the database.
+    /// Keep the v1.6 local default. Remote workspaces get a private cache per database.
     pub fn cache_dir(&self) -> PathBuf {
         self.media_cache_dir.clone().unwrap_or_else(|| {
+            if self.remote_media.is_some() || self.remote_import.is_some() {
+                let mut path = self.evidence_db.as_os_str().to_owned();
+                path.push(".media-cache");
+                return path.into();
+            }
             self.evidence_db
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new(""))

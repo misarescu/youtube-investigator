@@ -813,6 +813,10 @@ impl Jobs {
             // Files of images that leave the selection go only once the new
             // state is saved, so a retry never resumes from a state without its files.
             let mut dropped: BTreeSet<String> = BTreeSet::new();
+            let mut selected = Vec::new();
+            let mut stored = BTreeSet::new();
+            let previous: u64 = progress.selector.kept.iter()
+                .filter(|kept| stored.insert(kept.sha256.clone())).map(|kept| kept.bytes).sum();
             // First the times, and identical neighbours out before anything reads them.
             let mut samples: Vec<(Jpeg, String, f64, usize, f64)> = Vec::new();
             for (position, (image, stamp)) in stretch.images.into_iter().zip(&stretch.stamps).enumerate() {
@@ -856,11 +860,7 @@ impl Jobs {
                     continue;
                 };
                 progress.last_signature = Some(hex::encode(signature));
-                if progress.selector.takes(reason) {
-                    stage
-                        .write(&sha256, &image.bytes)
-                        .map_err(|_| Error::archive(VISUAL_FAILED))?;
-                }
+                let take = progress.selector.takes(reason);
                 let kept = Kept {
                     time,
                     sha256,
@@ -869,12 +869,29 @@ impl Jobs {
                     height: image.height,
                     reason,
                 };
+                if take {
+                    selected.push((kept.sha256.clone(), image.bytes));
+                }
                 dropped.extend(progress.selector.offer(kept).into_iter().map(|kept| kept.sha256));
             }
             progress.done = index + 1;
             let snapshot = serde_json::to_string(&progress).map_err(|_| Error::archive(VISUAL_FAILED))?;
             let covered = (progress.done as f64 * STRETCH_SECONDS).min(duration);
-            let staged: u64 = progress.selector.kept.iter().map(|kept| kept.bytes).sum();
+            let mut needed = BTreeSet::new();
+            let staged: u64 = progress.selector.kept.iter()
+                .filter(|kept| needed.insert(kept.sha256.as_str())).map(|kept| kept.bytes).sum();
+            selected.retain(|(hash, _)| needed.contains(hash.as_str()) && stored.insert(hash.clone()));
+            let peak = previous + selected.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
+            self.with_tx(|db| {
+                if !db.prepare("SELECT 1 FROM media_jobs WHERE state='running' AND lease=?")?.exists([lease])? {
+                    return Err(Error::runtime(INACTIVE));
+                }
+                cache.record(db, &stage.name, "stage", peak, Some(&key), now_unix())?;
+                cache.check_space(db)
+            })?;
+            for (hash, data) in selected {
+                stage.write(&hash, &data).map_err(|_| Error::archive(VISUAL_FAILED))?;
+            }
             self.with_tx(|db| {
                 let now = now_unix();
                 let changed = db.execute(
@@ -902,7 +919,6 @@ impl Jobs {
                 cache.record(db, &stage.name, "stage", staged.max(1), Some(&key), now)?;
                 Ok(())
             })?;
-            let needed: BTreeSet<&str> = progress.selector.kept.iter().map(|kept| kept.sha256.as_str()).collect();
             for sha256 in dropped.iter().filter(|sha256| !needed.contains(sha256.as_str())) {
                 let _ = fs::remove_file(stage.path(sha256));
             }
@@ -989,6 +1005,9 @@ impl Jobs {
             if keeps_video && s.remote_media.is_some() {
                 let video = MediaKey::content(Kind::Video, &file_sha256)?;
                 cache.stage_output(db, &video, file_bytes, &key, now_unix())?;
+            }
+            if s.remote_media.is_some() {
+                cache.check_space(db)?;
             }
             if keeps_video && !known.exists([MediaKey::content(Kind::Video, &file_sha256)?.as_str()])? {
                 adding += file_bytes;

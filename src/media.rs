@@ -71,11 +71,6 @@ impl Kind {
     }
 }
 
-fn key_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(frames|video)/[0-9a-f]{2}/[0-9a-f]{64}\.(jpg|bin)$").unwrap())
-}
-
 fn sha256_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").unwrap())
@@ -97,10 +92,13 @@ impl MediaKey {
 
     /// Accept a key read back from the database only in the shape `content` writes.
     pub fn stored(key: &str) -> Result<Self> {
-        if !key_re().is_match(key) {
+        let kind = if key.starts_with("frames/") { Kind::Frame } else { Kind::Video };
+        let hash = key.rsplit('/').next().unwrap_or_default().split('.').next().unwrap_or_default();
+        let canonical = Self::content(kind, hash)?;
+        if canonical.as_str() != key {
             return Err(Error::runtime(MEDIA_UNAVAILABLE));
         }
-        Ok(Self(key.to_owned()))
+        Ok(canonical)
     }
 
     pub fn as_str(&self) -> &str {
@@ -352,10 +350,12 @@ impl<'a> Cache<'a> {
         Ok(self.dir().join(name))
     }
 
-    /// Bytes spoken for: every reservation in full, plus files outside one.
+    /// Charge the larger of each reservation and its indexed files, plus
+    /// unreserved files. An unusually large JPEG can exceed the estimate.
     pub fn used(db: &Connection) -> Result<u64> {
         let used: i64 = db.query_row(
-            "SELECT (SELECT coalesce(sum(bytes),0) FROM cache_reservations)
+            "SELECT (SELECT coalesce(sum(max(r.bytes, (SELECT coalesce(sum(c.bytes),0)
+                    FROM cache_entries c WHERE c.work_key=r.work_key))),0) FROM cache_reservations r)
                 + (SELECT coalesce(sum(bytes),0) FROM cache_entries WHERE work_key IS NULL
                     OR work_key NOT IN (SELECT work_key FROM cache_reservations))",
             [],
@@ -379,6 +379,10 @@ impl<'a> Cache<'a> {
         )?;
         // This job's own files move inside its reservation.
         let mut others = Self::used(db)?.saturating_sub(own.max(0) as u64);
+        let bytes = bytes.max(own.max(0) as u64);
+        if bytes > cap {
+            return Ok(Reservation::TooLarge);
+        }
         if others + bytes > cap {
             others = others.saturating_sub(self.evict(db, others + bytes - cap)?);
         }
@@ -398,6 +402,15 @@ impl<'a> Cache<'a> {
             "UPDATE cache_reservations SET bytes=? WHERE work_key=? AND bytes>?",
             params![bytes.max(1) as i64, work_key, bytes.max(1) as i64],
         )?;
+        Ok(())
+    }
+
+    /// Run in the staging transaction, before writing any additional bytes.
+    pub(crate) fn check_space(&self, db: &Connection) -> Result<()> {
+        let excess = Self::used(db)?.saturating_sub(self.settings.media_cache_max_bytes);
+        if excess > 0 && self.evict(db, excess)? < excess {
+            return Err(Error::archive(CACHE_TOO_SMALL));
+        }
         Ok(())
     }
 

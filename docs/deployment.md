@@ -2,22 +2,22 @@
 
 ## Platform packages
 
-Download [v1.6.0 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.6.0). Use the full `v1.6.0` tag for source builds too.
+Download [v1.7.0 from GitHub Releases](https://github.com/misarescu/youtube-investigator/releases/tag/v1.7.0). Use the full `v1.7.0` tag for source builds too.
 
 Verify downloads against `SHA256SUMS` before installing (`shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, or `Get-FileHash` on Windows). To check signed build provenance, run `gh attestation verify <file> --repo misarescu/youtube-investigator`.
 
-- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.6.0-1_amd64.deb` (or `youtube-investigator_1.6.0-1_arm64.deb`)
-- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.6.0-1.x86_64.rpm` (or `youtube-investigator-1.6.0-1.aarch64.rpm`)
+- **Debian / Ubuntu (`.deb`)**: `sudo apt install ./youtube-investigator_1.7.0-1_amd64.deb` (or `youtube-investigator_1.7.0-1_arm64.deb`)
+- **Fedora / RHEL / openSUSE (`.rpm`)**: `sudo dnf install ./youtube-investigator-1.7.0-1.x86_64.rpm` (or `youtube-investigator-1.7.0-1.aarch64.rpm`)
 - **Flatpak (Linux `x86_64` or `aarch64`)**:
   ```sh
-  flatpak install --user ./youtube-investigator-1.6.0-x86_64.flatpak   # or -aarch64.flatpak
+  flatpak install --user ./youtube-investigator-1.7.0-x86_64.flatpak   # or -aarch64.flatpak
   flatpak run io.github.misarescu.YoutubeInvestigator --help
   flatpak run --command=yt-investigator-mcp io.github.misarescu.YoutubeInvestigator
   ```
   Pass `--filesystem=/path/to/imports:ro` to grant read-only access to a dedicated `IMPORT_ROOT` directory.
-- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.6.0-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.6.0-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
-- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.6.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.6.0-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
-- **Windows (`.zip`)**: extract `youtube-investigator-1.6.0-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
+- **Linux portable archives (`.tar.gz`)**: extract `youtube-investigator-1.7.0-x86_64-unknown-linux-gnu.tar.gz` or `youtube-investigator-1.7.0-aarch64-unknown-linux-gnu.tar.gz` onto your `PATH`.
+- **macOS (`.tar.gz`)**: extract `youtube-investigator-1.7.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.7.0-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
+- **Windows (`.zip`)**: extract `youtube-investigator-1.7.0-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
 
 Building from source requires Rust `1.95` or newer (`rust-version` in [Cargo.toml](../Cargo.toml), checked by CI's `rust-msrv` job). In `.github/workflows/release.yml`, releases are published only for tags; a manual `workflow_dispatch` run without a `tag` input acts as a dry run that builds and uploads every platform's artifacts without creating a release.
 
@@ -63,7 +63,7 @@ Settings are read from the process environment (see [.env.example](../.env.examp
 - Workspace: `YOUTUBE_PROVIDER=youtube` (`.env.example` sets `fixture` for offline trials), `EVIDENCE_DB=evidence.sqlite3`, `IMPORT_ROOT` unset (disabled in MCP; CLI defaults to CWD for `ingest` and `ingest-batch` only), `AGENT_NAME=local`, `MAX_ACTIVE_RUNS=16`
 - Transcripts: `MAX_TRANSCRIPT_BYTES=8388608` (8 MiB), `MAX_SEGMENTS=100000`
 - Media & worker: `WHISPER_MODEL=./models/tiny`, `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`, `MAX_QUEUED_JOBS=1000`, `MODEL_DIR=./models`, `WHISPER_DEVICE=cpu`, `WHISPER_VAD=true`, `CHUNK_SECONDS=600`, `CHUNK_OVERLAP_SECONDS=15`, `ALLOW_URL_AUDIO=0`, `KEEP_AUDIO=0`, `ALLOW_URL_VIDEO=0`, `KEEP_VIDEO=0`, `URL_MEDIA_DAILY_DOWNLOADS=20`, `URL_MEDIA_DAILY_BYTES=5368709120` (5 GiB), `URL_MEDIA_PROXY` unset (the worker's [download proxy](ingestion.md#download-proxy))
-- Stored media: `MEDIA_ROOT` unset (visual analysis off), `MEDIA_CACHE_DIR` unset (`media-cache` beside the database), `MEDIA_CACHE_MAX_BYTES=21474836480` (20 GiB, range 1 GiB to 1 TiB), `MAX_VIDEO_BYTES=1073741824` (1 GiB, at most 8 GiB), `OCR_INTERVAL_SECONDS=2` (0.5 to 30), `OCR_MIN_CONFIDENCE=0` (0 to 1), `OCR_THREADS=2` (1 to 32). See [stored media](#stored-media-and-the-working-cache)
+- Stored media: `MEDIA_ROOT` unset (visual analysis off), `MEDIA_CACHE_DIR` unset (`media-cache` beside a local-only database, `<database>.media-cache` with remote roots), `MEDIA_CACHE_MAX_BYTES=21474836480` (20 GiB, range 1 GiB to 1 TiB), `MAX_VIDEO_BYTES=1073741824` (1 GiB, at most 8 GiB), `OCR_INTERVAL_SECONDS=2` (0.5 to 30), `OCR_MIN_CONFIDENCE=0` (0 to 1), `OCR_THREADS=2` (1 to 32). See [stored media](#stored-media-and-the-working-cache)
 - Provider: `YOUTUBE_CACHE_SECONDS=300`, `YOUTUBE_REQUESTS_PER_MINUTE=30`, `YOUTUBE_DAILY_BUDGET=10000` units across all resources, `DISCOVERY_DAILY_BUDGET=100` search calls (OAuth responses bypass cache)
 - MCP, remote & audit: `MCP_PROFILE=complete`, `MCP_TEXT_CONTENT=compact`, `READER_POOL_SIZE=4` (`8` in remote mode), `READ_TIMEOUT=30` seconds per pooled read (`10` in remote mode), `REMOTE_PORT=8765`, `REMOTE_WAL=false`, `AUDIT_CALLS=false`, `ACTOR_REQUESTS_PER_MINUTE=0`
 
@@ -88,7 +88,7 @@ From v1.6 the worker can write files of its own. The database refers to each by 
 | Setting | Default | Purpose |
 | --- | ---: | --- |
 | `MEDIA_ROOT` | unset | The root for derived media. Local directories are created with mode `0700`, files `0600`. Without it a visual job is refused at submission |
-| `MEDIA_CACHE_DIR` | `media-cache` beside the database | Working files of running jobs |
+| `MEDIA_CACHE_DIR` | `media-cache` beside a local-only database, `<database>.media-cache` with remote roots | Working files and pending uploads |
 | `MEDIA_CACHE_MAX_BYTES` | `21474836480` | Cap on the working cache (1 GiB to 1 TiB), counting space promised to running jobs |
 | `MAX_VIDEO_BYTES` | `1073741824` | Largest video file a visual job reads, and largest stream `watch_url` downloads (up to 8 GiB). Audio keeps `MAX_MEDIA_BYTES` |
 | `KEEP_VIDEO` | `0` | `1` keeps a video that [`watch_url`](ingestion.md#url-video-opt-in) downloaded, under `MEDIA_ROOT` as `video/…/SHA256.bin`, until the last source that refers to it is deleted or expires. Otherwise the file is deleted when its job completes |

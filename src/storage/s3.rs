@@ -74,6 +74,7 @@ pub(super) struct S3 {
     credential: AwsCredential,
     region: String,
     client: HttpClient,
+    uploads: reqwest::Client,
     runtime: Runtime,
     deadline: Instant,
 }
@@ -86,7 +87,6 @@ impl S3 {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(STALL)
             .build()
             .map_err(unreachable)?;
         Ok(Self {
@@ -97,7 +97,8 @@ impl S3 {
                 secret_key: root.password.expose().to_owned(),
                 token: None,
             },
-            client: HttpClient::new(http),
+            client: HttpClient::new(http.clone()),
+            uploads: http,
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -116,6 +117,78 @@ impl S3 {
                 .await
                 .map_err(unreachable)?
         })
+    }
+
+    // The total duration of a part can exceed STALL on a slow link.
+    // Re-arm the idle timer as the HTTP client consumes each bounded chunk.
+    fn stream_put(
+        &self,
+        uri: &str,
+        headers: header::HeaderMap,
+        input: impl Read + Send + Sync + 'static,
+        size: u64,
+    ) -> Result<header::HeaderMap> {
+        let (progress, mut observed) = tokio::sync::watch::channel(Instant::now());
+        let stream = futures_util::stream::try_unfold(input.take(size), move |mut input| {
+            let progress = progress.clone();
+            async move {
+                let mut chunk = vec![0; 128 * 1024];
+                let n = input.read(&mut chunk)?;
+                if n == 0 {
+                    if input.limit() != 0 {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                    }
+                    return Ok(None);
+                }
+                chunk.truncate(n);
+                progress.send_replace(Instant::now());
+                Ok(Some((chunk, input)))
+            }
+        });
+        let send = self
+            .uploads
+            .put(uri)
+            .headers(headers)
+            .header(header::CONTENT_LENGTH, size)
+            .body(reqwest::Body::wrap_stream(stream))
+            .send();
+        let response = self.runtime.block_on(async {
+            tokio::pin!(send);
+            loop {
+                let last = *observed.borrow_and_update();
+                let end = (last + STALL).min(self.deadline);
+                match tokio::time::timeout_at(end.into(), &mut send).await {
+                    Ok(response) => break response.map_err(unreachable),
+                    Err(_) if end == self.deadline || *observed.borrow() == last => {
+                        break Err(unreachable(()));
+                    }
+                    Err(_) => continue,
+                }
+            }
+        })?;
+        if !response.status().is_success() {
+            return Err(failure(response.status()));
+        }
+        Ok(response.headers().clone())
+    }
+
+    fn upload(&self, key: &str, query: &str, bytes: Vec<u8>) -> Result<header::HeaderMap> {
+        validate_remote_key(key)?;
+        let uri = format!("{}/{}{query}", self.base, path(key));
+        let mut req = Request::put(&uri)
+            .body(HttpRequestBody::from(bytes))
+            .map_err(unreachable)?;
+        AwsAuthorizer::new(&self.credential, "s3", &self.region)
+            .try_authorize(&mut req, None)
+            .map_err(unreachable)?;
+        let (parts, body) = req.into_parts();
+        let data = body.as_bytes().ok_or_else(|| unreachable(()))?;
+        self.stream_put(
+            &uri,
+            parts.headers,
+            std::io::Cursor::new(data.clone()),
+            data.len() as u64,
+        )
     }
 
     fn request(
@@ -184,8 +257,10 @@ fn field<'a>(response: &'a HttpResponse, name: header::HeaderName) -> Option<&'a
     response.headers().get(name)?.to_str().ok()
 }
 
-fn tag(response: &HttpResponse) -> Result<String> {
-    field(response, header::ETAG)
+fn tag(headers: &header::HeaderMap) -> Result<String> {
+    headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty() && s.len() <= 1024)
         .map(str::to_owned)
         .ok_or_else(|| unreachable(()))
@@ -197,7 +272,7 @@ impl Backend for S3 {
         let size = field(&response, header::CONTENT_LENGTH)
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| unreachable(()))?;
-        Ok((size, tag(&response)?))
+        Ok((size, tag(response.headers())?))
     }
 
     fn read(
@@ -230,7 +305,7 @@ impl Backend for S3 {
     }
 
     fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
-        self.request(Method::PUT, key, "", data, None, None)?;
+        self.upload(key, "", data)?;
         Ok(())
     }
 
@@ -278,7 +353,7 @@ impl Backend for S3 {
 
     fn part(&self, key: &str, id: &str, index: usize, data: Vec<u8>) -> Result<String> {
         let query = format!("?partNumber={}&uploadId={}", index + 1, encode(id));
-        tag(&self.request(Method::PUT, key, &query, data, None, None)?)
+        tag(&self.upload(key, &query, data)?)
     }
 
     fn finish(&self, key: &str, id: &str, parts: &[String]) -> Result<()> {
@@ -371,7 +446,8 @@ mod tests {
         let result = (|| {
             let mut tags = vec![];
             let mut expected = Sha256::new();
-            for index in 0..64 {
+            let count = 64;
+            for index in 0..count {
                 if index == 32 {
                     drop(backend);
                     backend = client()?;
@@ -379,14 +455,30 @@ mod tests {
                 }
                 let data = vec![index as u8; PART];
                 expected.update(&data);
-                tags.push(backend.part(&key, &id, index, data)?);
+                for attempt in 0..=5 {
+                    match backend.part(&key, &id, index, data.clone()) {
+                        Err(Error::Archive(msg)) if msg == UNREACHABLE && attempt < 5 => {
+                            eprintln!("Retrying part {}", index + 1);
+                            std::thread::sleep(Duration::from_secs(2 << attempt));
+                        }
+                        result => {
+                            tags.push(result?);
+                            break;
+                        }
+                    }
+                }
+                if (index + 1) % 8 == 0 {
+                    eprintln!("Acknowledged {} parts", index + 1);
+                }
             }
+            eprintln!("Completing upload");
             backend.finish(&key, &id, &tags)?;
+            eprintln!("Checking length");
             let (size, tag) = backend.head(&key)?;
-            if size != (64 * PART) as u64 {
+            if size != (count * PART) as u64 {
                 return Err(Error::archive(CHANGED));
             }
-            eprintln!("Confirmed 1 GiB upload");
+            eprintln!("Confirmed upload length");
             let mut actual = Sha256::new();
             let mut offset = 0;
             let interrupted = backend.read(&key, None, Some(&tag), &mut |_, bytes| {

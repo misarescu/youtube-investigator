@@ -35,7 +35,7 @@ yt-investigator storage check
 
 Grant the input identity only `s3:GetObject` on `arn:aws:s3:::research/recordings/*`. Grant the output identity `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on `arn:aws:s3:::research/derived/*`. No bucket listing, creation or administration permission is needed. Apply a bucket lifecycle rule to abandon incomplete multipart uploads after a suitable recovery interval. Aborting can fail during an outage.
 
-`storage check` is CLI-only. Place a small file of 2 to 1,024 bytes under `.yi-probe/read` in the input prefix for its read test. It never writes there. For outputs it writes, checks and deletes a unique test object under `.yi-probe/`. It reports a round-trip time in milliseconds and whether the server honored a range. Multipart capability describes the backend. A read-only probe cannot verify upload permissions.
+`storage check` is CLI-only. Place a small file of 2 to 1,024 bytes under `.yi-probe/read` in the input prefix for its read test. It never writes there. For outputs it writes, checks and deletes a unique test object under `.yi-probe/`. It reports a round-trip time in milliseconds and whether the server honored a range. For S3 output it also starts and aborts a multipart session without sending parts. On an input root the multipart flag describes only the protocol because the probe cannot test upload permissions.
 
 ## Queue and recover
 
@@ -56,7 +56,7 @@ A completed visual job is usable from the cache while its outputs are pending. S
 
 ## Size and protect the cache
 
-Set `MEDIA_CACHE_DIR` to a private, durable directory dedicated to this database, outside all roots. The default is `media-cache` beside the database. `MEDIA_CACHE_MAX_BYTES` defaults to 20 GiB (1 GiB–1 TiB). Allow at least the largest input plus pending uploads, staging for concurrent workers, and space for views. A visual job reserves 512 KiB per allowed image, twice that with remote output. A retained URL video needs a second copy while it moves into remote storage. For example, reserve at least 1 GiB + 600 MiB for a 1 GiB remote visual input with the default 600-image cap and a remote output, before counting other jobs.
+Set `MEDIA_CACHE_DIR` to a private, durable directory dedicated to this database, outside all roots. With remote roots the default appends `.media-cache` to the database filename. Local-only workspaces keep the v1.6 default of `media-cache` beside the database. Drain pending work before changing cache locations. `MEDIA_CACHE_MAX_BYTES` defaults to 20 GiB (1 GiB–1 TiB). Allow at least the largest input plus pending uploads, staging for concurrent workers, and space for views. A visual job reserves 512 KiB per allowed image, twice that with remote output. Before writing larger batches, it checks that both the previous checkpoint and the new frames fit. A retained URL video needs a second copy while it moves into remote storage. For example, reserve at least 1 GiB + 600 MiB for a 1 GiB remote visual input with the default 600-image cap and a remote output, before counting other jobs.
 
 Reservations are all or nothing. The cache evicts least recently used files first, skipping active inputs and pending uploads. Queued work reports `waiting_for_cache` or `waiting_for_upload` when space is temporarily unavailable. Jobs that cannot fit even alone fail. A lost cache can mean lost evidence while uploads are pending. Do not edit the cache manually. Its cap covers indexed content and reservations, excluding filesystem overhead and foreign files.
 
