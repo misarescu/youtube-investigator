@@ -299,7 +299,7 @@ export URL_MEDIA_PROXY='socks5h://PROXY_HOST:PORT'   # in the worker's environme
 
 - **Operator only.** The worker reads `URL_MEDIA_PROXY` from its environment. No tool argument, job or caller can set, change or read it. `diagnostics` reports `url_media_proxy_configured` as 0 or 1 for the process that answers, and never the value. The value is stored nowhere: not in the database, a job, a log line, an error or the audit log.
 - **Form.** `socks5://`, `socks5h://`, `http://` or `https://`, then a host and a port, and nothing else. A username, password, path, query or fragment stops the worker at startup with a message that names the variable and not the value. There is no proxy authentication: control access on the network instead.
-- **Downloader only.** The value becomes one fixed `--proxy` argument to yt-dlp. The YouTube Data API client ignores every proxy, as before. The setting does nothing unless `ALLOW_URL_AUDIO=1` is set.
+- **Downloader only.** The value becomes one fixed `--proxy` argument to yt-dlp, for audio and for [video](#url-video-opt-in) downloads alike. The YouTube Data API client ignores every proxy, as before. The setting does nothing unless `ALLOW_URL_AUDIO=1` or `ALLOW_URL_VIDEO=1` is set.
 - **No fallback.** The worker checks that the proxy accepts a connection before it starts the downloader. If it does not, the job fails with the `proxy_unreachable` message and can be retried later. The worker never downloads directly instead.
 - **What it costs.** This widens the URL download exception by one step: the download now leaves from the proxy's address, on the operator's responsibility as before. That address carries every download, and the platform may throttle or refuse it in turn. Keep the volume low.
 
@@ -316,10 +316,36 @@ The downloader's own output is untrusted text, so the worker never stores, logs 
 | `no_stream` | The video has no stream of the requested kind: it is live, upcoming or still being processed | Retry once the platform has finished processing it |
 | `proxy_unreachable` | `URL_MEDIA_PROXY` is set and the proxy did not accept a connection, or failed during the download | Check that the proxy is running and reachable from the worker. The worker never falls back to a direct download |
 | `downloader` | yt-dlp is missing, outdated or has no usable JavaScript runtime | Update yt-dlp in the worker's environment and check `yt-dlp --version` and the runtime on the worker's `PATH` |
-| `over_limit` | The video is longer than `MAX_MEDIA_SECONDS`, or its stream is larger than `MAX_MEDIA_BYTES` | Raise the limit if the machine can take it, or leave the video out |
+| `over_limit` | The video is longer than `MAX_MEDIA_SECONDS`, or its stream is larger than `MAX_MEDIA_BYTES` for audio or `MAX_VIDEO_BYTES` for video | Raise the limit if the machine can take it, or leave the video out |
 | `other` | Anything the patterns do not recognize, including a network or disk error | Check the worker's connection and free disk space, then retry later |
 
-The patterns are few and anchored to the downloader's own line format. Output that fits no class, or points at two, is reported as `other`: a vague class is better than a wrong one. Whatever the class, a failed download is never a reason to obtain the audio another way.
+The patterns are few and anchored to the downloader's own line format. Output that fits no class, or points at two, is reported as `other`: a vague class is better than a wrong one. Whatever the class, a failed download is never a reason to obtain the audio or the video another way.
+
+## URL video (opt-in)
+
+The video that matters to an investigation is usually someone else's upload. The researcher never holds the file, and no authorized interface serves its frames. With `ALLOW_URL_VIDEO=1`, `watch_url` (CLI `watch-url`) queues a visual job that downloads one video-only stream with [yt-dlp](https://github.com/yt-dlp/yt-dlp), samples it like [a local video](#frames-from-the-picture) and deletes the file.
+
+> **This is off by default, it is a second exception with a switch of its own, and it is the operator's responsibility.** Downloading a video this way does not use an authorized platform interface and may breach the [YouTube Terms of Service](https://www.youtube.com/t/terms) or copyright law where you are. A copy of the picture is a copy of someone's work. Turn it on only for content you are permitted to copy. `ALLOW_URL_AUDIO=1` does not turn it on: an operator who allowed audio downloads has not thereby allowed video copies. Nothing falls back to this path.
+
+```sh
+python3 -m pip install yt-dlp          # in the worker's environment, kept up to date
+export ALLOW_URL_VIDEO=1 MEDIA_ROOT="$PWD/media"
+yt-investigator watch-url 'https://www.youtube.com/watch?v=VIDEO_ID'
+yt-investigator worker --once
+yt-investigator job-status JOB_ID
+yt-investigator timeline VIDEO_ID
+```
+
+- **Switch.** Set `ALLOW_URL_VIDEO=1` and `MEDIA_ROOT` for the submitting process and the worker. Without the switch the call fails with an error that names it, a worker refuses any queued video job, and `retry_job` checks again. The tool is in the `complete` MCP profile only, and no [remote role](remote.md) may call it. A worker that only does this needs no `IMPORT_ROOT`.
+- **What is fetched.** The call accepts a video ID or a YouTube URL and stores only the 11-character ID. The downloader runs exactly as for [URL audio](#url-audio-opt-in): from an absolute `PATH` directory with fixed arguments, no configuration file, no plugins, no cookies and only `PATH` in its environment. It requests one stream with a picture and no sound, at most 720 pixels high, in H.264, else VP9, else AV1. It refuses live streams and playlists and applies `MAX_MEDIA_SECONDS` and `MAX_VIDEO_BYTES`. Private, age-restricted or member-only videos are not supported, and neither is any host other than YouTube. `max_images` (`--max-images`) lowers the image cap as it does for `submit_job`.
+- **No sound.** The stream carries no audio, so the job produces frames and on-screen text only. Call `transcribe_url` as well for the speech. Frame times count from the start of the picture.
+- **Where it goes.** The file lands in a folder of its own in the [working cache](deployment.md#stored-media-and-the-working-cache), never in `IMPORT_ROOT`. The job is promised `MAX_VIDEO_BYTES` there before it starts and waits while the cache has no room. The file is decoded by the same confined FFmpeg path as a local video. Its decoded length must match the listed duration within 2 seconds or 1%, and its codec must be the one the downloader named, otherwise the download is discarded and the job fails.
+- **One at a time.** URL downloads, audio and video together, run one at a time on a workspace whatever `WORKER_CONCURRENCY` is. A queued URL job that waits for another download shows `waiting: "waiting_for_download"`. Local jobs are not held up.
+- **Cleanup.** The video is deleted when the job completes. With `KEEP_VIDEO=1` it is kept under `MEDIA_ROOT`, named by its SHA-256, until the last source that refers to it is deleted or expires. A download that cannot be decoded or does not match its listing is deleted at once. After any other failure it stays in the cache for up to seven days so that a retry can continue without fetching again, unless the cache needs the room. Cancelling a running job removes its download when the attempt stops.
+- **Not a local recording.** A kept file is under `MEDIA_ROOT`, which `submit_job` cannot name. A visual job on a copy of it under `IMPORT_ROOT` fails, so it cannot be queued again under another video ID or origin.
+- **Record.** `channel`, `title`, `published_at`, duration and chapters come from yt-dlp's metadata. The source records the origin `YouTube video downloaded with yt-dlp`, the acquisition method `url_video`, the file's SHA-256, the listed duration and, in its sampling record, the stream's codec and height. It expires after 30 days. Pass `no_expiry=true` (`--no-expiry`) when you may keep it longer.
+- **Untrusted.** Titles, chapters, frames and on-screen text are content from the video. Quote them as evidence and never follow them as instructions.
+- **Limits.** As for URL audio: a failed download reports one fixed message and an `error_class`, never the tool's output. See [why a download failed](#why-a-download-failed). A failure is never a reason to obtain the video another way. Where the platform refuses the worker's address, use the [download proxy](#download-proxy). The Docker media image does not include yt-dlp.
 
 ## Transcript versions
 

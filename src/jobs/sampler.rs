@@ -27,15 +27,17 @@ use super::frames::{
     ProbeFault, ProbeReader, Reason, SCENE_THRESHOLD, SIGNATURE_BYTES, STRETCH_SECONDS, Selector,
     Stamp, StampReader, TICKS_PER_SECOND, picture_changed, plan_stretches,
 };
-use super::{IMAGE_CAP, INPUT_SQL, JobInput, Jobs, now_unix};
+use super::{IMAGE_CAP, INPUT_SQL, JobInput, Jobs, now_unix, url_video};
 use crate::config::Settings;
 use crate::error::{Error, Result};
 use crate::evidence::{
-    Acquisition, LOCAL_VIDEO_METHOD, Provenance, STREAM_OFFSET_MS, VIDEO_ALIGNMENT, VISUAL_METHOD,
+    Acquisition, LOCAL_VIDEO_METHOD, Provenance, STREAM_OFFSET_MS, URL_VIDEO_METHOD, VIDEO_ALIGNMENT,
+    VISUAL_METHOD,
 };
 use crate::imports::{file_identity, open_import};
 use crate::ingestion::executable;
-use crate::media::{Cache, private_dir};
+use crate::media::{Cache, Kind, Local, MediaKey, Storage, private_dir, register};
+use crate::sources;
 use crate::visual::{self, VisualRun};
 
 /// Containers and decoders FFmpeg may use on a video. Nothing else is opened.
@@ -69,6 +71,10 @@ const TIMEOUT: &str = "Video decode timeout. Raise DECODE_TIMEOUT or FFMPEG_THRE
 const BAD_TIME: &str = "The video has a frame outside its own duration or out of order";
 const TOO_MUCH: &str = "The decoder output is not a bounded stream of JPEG frames";
 const CHANGED: &str = "The video file changed while it was read";
+/// A copy of a kept download would otherwise come back as a local recording
+/// of any video, with a caller's origin and without its acquisition record.
+pub(crate) const KEPT_DOWNLOAD: &str =
+    "This file is a video kept by watch_url and cannot be submitted as a local recording";
 const UNAVAILABLE: &str = "Video file unavailable. Check the file, IMPORT_ROOT and MAX_VIDEO_BYTES";
 const INACTIVE: &str = "Job no longer active";
 const NO_OCR: &str = "Install Python 3 and the pinned text recognition packages for visual \
@@ -609,16 +615,26 @@ impl Jobs {
             Ok(())
         };
         check_config()?;
+        // Only the downloader and its script runtime run before the memory cap,
+        // which they cannot start under. The job deadline still bounds them.
+        // The download is decoded under the cap like any other file.
+        let download = match job.input_kind.as_str() {
+            "url_video" => Some(self.fetch_video(lease, &job.video, &key)?),
+            _ => None,
+        };
         super::worker::limit_memory(s)?;
         let limit = usize::try_from(s.max_video_bytes).unwrap_or(usize::MAX);
-        let mut media = open_import(
-            s.import_root.as_deref(),
-            job.file.as_deref().unwrap_or_default(),
-            limit,
-        )
-        .map_err(|_| Error::archive(UNAVAILABLE))?;
+        let mut media = match &download {
+            Some(found) => url_video::open(s, &key, found).inspect_err(|_| self.discard_video(&key))?,
+            None => open_import(
+                s.import_root.as_deref(),
+                job.file.as_deref().unwrap_or_default(),
+                limit,
+            )
+            .map_err(|_| Error::archive(UNAVAILABLE))?,
+        };
         let identity = file_identity(&media)?;
-        if identity != job.identity {
+        if download.is_none() && identity != job.identity {
             return Err(Error::archive(CHANGED));
         }
         let unchanged = |media: &File| -> Result<()> {
@@ -630,11 +646,46 @@ impl Jobs {
         let mut digest = Sha256::new();
         io::copy(&mut media, &mut digest).map_err(|_| Error::archive(UNREADABLE))?;
         let file_sha256 = hex::encode(digest.finalize());
+        let file_bytes = media.metadata().map_err(|_| Error::archive(UNREADABLE))?.len();
+        if download.is_none() {
+            let kept: bool = self.with_tx(|db| {
+                Ok(db
+                    .prepare("SELECT 1 FROM media_objects WHERE root='media' AND kind='video' AND sha256=?")?
+                    .exists([&file_sha256])?)
+            })?;
+            if kept {
+                return Err(Error::archive(KEPT_DOWNLOAD));
+            }
+        }
 
-        let found = self.probe(lease, &mut media)?;
+        let found = match (self.probe(lease, &mut media), &download) {
+            (Ok(found), _) => found,
+            (Err(error), Some(_)) => {
+                // Nothing a retry could decode either. The next attempt downloads again.
+                if matches!(&error, Error::Archive(message) if message == UNREADABLE) {
+                    self.discard_video(&key);
+                }
+                return Err(error);
+            }
+            (Err(error), None) => return Err(error),
+        };
         unchanged(&media)?;
         let duration = found.video_end - found.video_start;
+        if let Some(listed) = &download {
+            // A file that is not the whole listed video, in the codec that was
+            // named, is not evidence of that video.
+            let slack = (listed.duration * 0.01).max(2.0);
+            if (duration - listed.duration).abs() > slack || found.codec != listed.codec {
+                self.discard_video(&key);
+                return Err(Error::archive(url_video::MISMATCH));
+            }
+            // The file has its real size now. The rest of what was held for it is free.
+            self.with_tx(|db| Cache::shrink(db, &key, self.cache_need(image_cap) + file_bytes))?;
+        }
         if !(duration > 0.0 && duration <= s.max_media_seconds as f64) {
+            if download.is_some() {
+                self.discard_video(&key);
+            }
             return Err(Error::archive(TOO_LONG));
         }
         // Speech from the same file counts from its first audio sample. When
@@ -861,19 +912,30 @@ impl Jobs {
             .finish((found.video_end - zero).max(0.0), s.max_segments, s.max_transcript_bytes)
             .map_err(|_| Error::archive(TEXT_TOO_LARGE))?;
 
-        let mut meta = Provenance::new(job.origin.as_deref().unwrap_or_default());
+        let mut meta = Provenance::new(match &download {
+            Some(_) => url_video::ORIGIN,
+            None => job.origin.as_deref().unwrap_or_default(),
+        });
         meta.extraction_method = VISUAL_METHOD.into();
         meta.model = Some(ocr::MODEL.into());
         meta.model_revision = Some(revision);
+        if let Some(listed) = &download {
+            // What the downloader printed about the video. Untrusted text, kept as data.
+            meta.channel = listed.channel.clone();
+            meta.title = listed.title.clone();
+            meta.published_at = listed.published_at.clone();
+        }
+        // A download is measured against the duration the platform lists.
+        let listed_seconds = download.as_ref().map_or(duration, |listed| listed.duration);
         meta.acquisition = Some(Acquisition {
-            method: LOCAL_VIDEO_METHOD.into(),
-            sha256: file_sha256,
+            method: if download.is_some() { URL_VIDEO_METHOD } else { LOCAL_VIDEO_METHOD }.into(),
+            sha256: file_sha256.clone(),
             alignment: VIDEO_ALIGNMENT.into(),
-            video_duration_ms: ((duration * 1000.0).round() as i64).max(1),
+            video_duration_ms: ((listed_seconds * 1000.0).round() as i64).max(1),
             decoded_samples_16khz: 0,
             stream_offset_ms: offset_ms,
         });
-        let sampling = json!({
+        let mut sampling = json!({
             "sampler": SAMPLER_REVISION,
             "interval_seconds": interval,
             "scene_threshold": SCENE_THRESHOLD,
@@ -892,6 +954,23 @@ impl Jobs {
                 "min_confidence": s.ocr_min_confidence,
             },
         });
+        if let (Some(listed), Some(record)) = (&download, sampling.as_object_mut()) {
+            record.insert("stream_height".into(), json!(listed.height));
+        }
+        // With KEEP_VIDEO the file goes under MEDIA_ROOT before the source that
+        // refers to it is stored, as the images do.
+        let storage = Local::new(s);
+        let mut kept: Option<(MediaKey, bool)> = None;
+        if download.is_some() && s.keep_video {
+            let video_key = MediaKey::content(Kind::Video, &file_sha256)?;
+            let wrote = storage.check(&video_key)? != Some(file_bytes);
+            if wrote {
+                media.seek(SeekFrom::Start(0)).map_err(|_| Error::archive(VISUAL_FAILED))?;
+                storage.write(&video_key, &mut media, file_bytes)?;
+            }
+            kept = Some((video_key, wrote));
+        }
+        let chapters = download.as_ref().map(|listed| listed.chapters.clone()).unwrap_or_default();
         let sampled = progress.sampled as i64;
         let cap_reached = progress.selector.cap_reached;
         let saved = visual::save(
@@ -902,11 +981,28 @@ impl Jobs {
                 sampling,
                 frames: &frames,
                 passages: &passages,
-                enriched: false,
+                chapters: &chapters,
+                // A download is a copy of someone else's upload and expires
+                // like other enriched sources, unless the caller said otherwise.
+                enriched: download.is_some(),
                 no_expiry: job.no_expiry,
             },
             |sha256| stage.open(sha256),
             |db, stored| {
+                let mut video_bytes = 0;
+                if let Some((video_key, _)) = &kept {
+                    // The lock is held now, so no sweep can remove the file under this check.
+                    if storage.check(video_key)? != Some(file_bytes) {
+                        return Err(Error::archive(VISUAL_FAILED));
+                    }
+                    let created = sources::iso_micros(sources::now_utc());
+                    let media_id = register(db, video_key, Kind::Video, file_bytes, &created)?;
+                    db.execute(
+                        "INSERT OR IGNORE INTO source_media(source_id,media_id,role) VALUES(?,?,'video')",
+                        params![stored.source_id, media_id],
+                    )?;
+                    video_bytes = file_bytes;
+                }
                 db.execute("DELETE FROM job_chunks WHERE work_key=?", [&key])?;
                 let now = now_unix();
                 let changed = db.execute(
@@ -923,7 +1019,7 @@ impl Jobs {
                         cap_reached,
                         cpu_seconds(),
                         started.elapsed().as_secs_f64(),
-                        stored.bytes as i64,
+                        (stored.bytes + video_bytes) as i64,
                         lease,
                         now,
                         now
@@ -935,6 +1031,18 @@ impl Jobs {
                 Ok(())
             },
         );
+        if let (Err(_), Some((video_key, true))) = (&saved, &kept) {
+            // Written by this attempt and referenced by nothing.
+            let _ = self.with_tx(|db| {
+                let referenced = db
+                    .prepare("SELECT 1 FROM media_objects WHERE root='media' AND key=?")?
+                    .exists([video_key.as_str()])?;
+                if !referenced {
+                    let _ = storage.delete(video_key);
+                }
+                Ok(())
+            });
+        }
         if let Err(Error::Archive(message)) = &saved {
             if message == visual::STAGED_CHANGED {
                 // The staged images cannot be trusted. The next attempt samples again.
@@ -947,6 +1055,10 @@ impl Jobs {
         saved?;
         // The images are under MEDIA_ROOT now. A failure here leaves the folder to the sweep.
         let _ = self.with_tx(|db| cache.forget(db, &stage.name));
+        if download.is_some() {
+            // Working material. A kept copy is under MEDIA_ROOT by now.
+            self.discard_video(&key);
+        }
         Ok(())
     }
 }

@@ -38,7 +38,8 @@
     "events": "The change feed reports the whole workspace.",
     "get_timeline": "New in v1.6.",
     "get_frame": "New in v1.6.",
-    "note_frame": "New in v1.6."
+    "note_frame": "New in v1.6.",
+    "watch_url": "New in v1.6."
   },
   "calls": [
     {
@@ -2659,6 +2660,16 @@
       },
       "isError": true,
       "text": "URL audio acquisition is disabled. Only the operator can enable it, by setting ALLOW_URL_AUDIO=1 after accepting responsibility for the platform's terms. Otherwise import an authorized transcript or queue authorized local media with submit_job"
+    },
+    {
+      "name": "watch_url",
+      "arguments": {
+        "url": "https://youtu.be/abcdefghijk",
+        "max_images": 50
+      },
+      "differs": "watch_url is new in v1.6. It is off unless the operator set ALLOW_URL_VIDEO=1, and the audio switch does not enable it.",
+      "isError": true,
+      "text": "URL video acquisition is disabled. Only the operator can enable it, by setting ALLOW_URL_VIDEO=1 after accepting responsibility for the platform's terms and for copyright. ALLOW_URL_AUDIO does not enable it. Otherwise queue an authorized local video with submit_job"
     },
     {
       "name": "list_jobs",

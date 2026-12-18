@@ -418,6 +418,20 @@ pub enum Command {
         #[arg(long)]
         no_expiry: bool,
     },
+    /// Queue a download of one video's picture for visual analysis (needs ALLOW_URL_VIDEO=1)
+    WatchUrl {
+        /// 11-character YouTube video ID or URL
+        url: String,
+        /// Queue priority (0-10)
+        #[arg(long, default_value_t = 0)]
+        priority: i64,
+        /// Keep the frames and on-screen text past the 30-day window of downloaded material
+        #[arg(long)]
+        no_expiry: bool,
+        /// Store at most this many images (1-600)
+        #[arg(long)]
+        max_images: Option<i64>,
+    },
     /// Read a job's status, progress, failure or completed source ID
     JobStatus {
         /// 32-hex transcription job identifier
@@ -1015,6 +1029,12 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             no_expiry,
         )?)
         .unwrap(),
+        Command::WatchUrl {
+            url,
+            priority,
+            no_expiry,
+            max_images,
+        } => serde_json::to_value(app.jobs.watch_url(&url, priority, no_expiry, max_images)?).unwrap(),
         Command::JobStatus { job_id } => serde_json::to_value(app.jobs.status(&job_id)?).unwrap(),
         Command::CancelJob { job_id } => serde_json::to_value(app.jobs.cancel(&job_id)?).unwrap(),
         Command::RetryJob { job_id } => serde_json::to_value(app.jobs.retry(&job_id)?).unwrap(),

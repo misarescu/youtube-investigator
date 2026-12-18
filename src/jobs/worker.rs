@@ -19,8 +19,8 @@ use super::chunks::{
     plan_windows, repetition_flags, stitch,
 };
 use super::{
-    INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, RESUME_SECONDS, now_unix, sampler,
-    url_audio,
+    DOWNLOAD_LOCK, INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, RESUME_SECONDS,
+    WAITING_FOR_DOWNLOAD, now_unix, sampler, url_audio,
 };
 use crate::config::{Settings, WhisperDevice};
 use crate::db::Store;
@@ -223,22 +223,35 @@ impl Jobs {
             let now = now_unix();
             // In claim order. A visual job that cannot have its working space
             // yet is passed over, so it never holds up the jobs behind it.
-            let queued: Vec<(String, bool, Option<String>, Option<i64>)> = {
+            let queued: Vec<(String, bool, Option<String>, Option<i64>, String)> = {
                 let mut query = db.prepare(
-                    "SELECT w.id,w.analysis='visual',w.work_key,w.image_cap FROM media_jobs w
+                    "SELECT w.id,w.analysis='visual',w.work_key,w.image_cap,w.input_kind FROM media_jobs w
                      WHERE w.state='queued'
                      ORDER BY w.created - 60 * (SELECT max(priority) FROM job_subscribers
                         WHERE work_id=w.id AND cancelled=0),w.created,w.id LIMIT 64",
                 )?;
                 query
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
             let cache = Cache::new(s);
-            for (id, visual, key, image_cap) in queued {
+            // One URL download runs at a time on a workspace, whatever the
+            // concurrency. A queued one is passed over while another holds the lock.
+            let downloading = Self::download_owner(db, now)?.is_some();
+            for (id, visual, key, image_cap, kind) in queued {
+                let download = super::URL_KINDS.contains(&kind.as_str());
+                if download && downloading {
+                    db.execute(
+                        "UPDATE media_jobs SET waiting=?1 WHERE id=?2 AND waiting IS NOT ?1",
+                        params![WAITING_FOR_DOWNLOAD, id],
+                    )?;
+                    continue;
+                }
                 if visual {
                     let Some(key) = key else { continue };
-                    match cache.reserve(db, &key, self.cache_need(image_cap), now)? {
+                    // A downloaded video waits in the cache beside the staged frames.
+                    let file = if kind == "url_video" { s.max_video_bytes } else { 0 };
+                    match cache.reserve(db, &key, self.cache_need(image_cap) + file, now)? {
                         Reservation::Reserved => {}
                         Reservation::Waiting => {
                             db.execute(
@@ -264,6 +277,14 @@ impl Jobs {
                      WHERE id=? AND state='queued'",
                     params![lease, now + LEASE_SECONDS, now + s.job_timeout as f64, id],
                 )?;
+                if updated == 1 && download {
+                    // Taken with the claim, so no second download is claimed
+                    // before this one has had the chance to start.
+                    db.execute(
+                        "INSERT OR REPLACE INTO worker_locks(name,owner,until) VALUES(?,?,?)",
+                        params![DOWNLOAD_LOCK, lease, now + s.job_timeout as f64],
+                    )?;
+                }
                 return Ok((updated == 1).then_some(lease));
             }
             Ok(None)
@@ -276,7 +297,7 @@ impl Jobs {
             Ok(db
                 .query_row(
                     "SELECT substr(work_key,1,16) FROM media_jobs \
-                     WHERE lease=? AND input_kind='url_audio'",
+                     WHERE lease=? AND input_kind IN ('url_audio','url_video')",
                     [lease],
                     |row| row.get::<_, Option<String>>(0),
                 )
@@ -285,6 +306,58 @@ impl Jobs {
         })
         .ok()
         .flatten()
+    }
+
+    /// The lease that holds the download lock now. A lock lasts only while its
+    /// owner is a running attempt with a live lease, so one that died or was
+    /// cancelled frees it without any cleanup.
+    fn download_owner(db: &Connection, now: f64) -> Result<Option<String>> {
+        db.execute(
+            "DELETE FROM worker_locks WHERE name=?1 AND (until<=?2 OR owner NOT IN
+                (SELECT lease FROM media_jobs WHERE state='running' AND lease IS NOT NULL AND lease_until>?2))",
+            params![DOWNLOAD_LOCK, now],
+        )?;
+        Ok(db
+            .query_row("SELECT owner FROM worker_locks WHERE name=?", [DOWNLOAD_LOCK], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// Wait for the download lock and take it. The lock is a row in the
+    /// workspace, so it holds across every worker process that shares it.
+    pub(super) fn take_download_lock(&self, lease: &str) -> Result<()> {
+        loop {
+            let owner = self.with_tx(|db| {
+                let now = now_unix();
+                if Self::download_owner(db, now)?.is_none() {
+                    db.execute(
+                        "INSERT OR IGNORE INTO worker_locks(name,owner,until)
+                         SELECT ?1,lease,deadline FROM media_jobs WHERE lease=?2 AND state='running'",
+                        params![DOWNLOAD_LOCK, lease],
+                    )?;
+                }
+                let running: bool = db
+                    .prepare("SELECT 1 FROM media_jobs WHERE lease=? AND state='running'")?
+                    .exists([lease])?;
+                if !running {
+                    return Err(Error::runtime(INACTIVE));
+                }
+                Self::download_owner(db, now)
+            })?;
+            if owner.as_deref() == Some(lease) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub(super) fn release_download_lock(&self, lease: &str) {
+        let _ = self.with_tx(|db| {
+            db.execute(
+                "DELETE FROM worker_locks WHERE name=? AND owner=?",
+                params![DOWNLOAD_LOCK, lease],
+            )?;
+            Ok(())
+        });
     }
 
     /// Remove cache files no job will resume from, and stored files whose last
@@ -424,7 +497,10 @@ impl Jobs {
                 // Only the downloader and its script runtime run before the memory
                 // cap, which they cannot start under. The job deadline still bounds
                 // them. The download is decoded under the cap like any other file.
-                let found = url_audio::fetch(s, &job.video, &stem)?;
+                self.take_download_lock(lease)?;
+                let fetched = url_audio::fetch(s, &job.video, &stem);
+                self.release_download_lock(lease);
+                let found = fetched?;
                 limit_memory(s)?;
                 let (pcm, guard) = self.url_pcm(&job, &stem, &found, &mut meta)?;
                 download = Some(found);
@@ -731,6 +807,8 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "CHUNK_OVERLAP_SECONDS",
         "ALLOW_URL_AUDIO",
         "KEEP_AUDIO",
+        "ALLOW_URL_VIDEO",
+        "KEEP_VIDEO",
         "MEDIA_ROOT",
         "MEDIA_CACHE_DIR",
         "MEDIA_CACHE_MAX_BYTES",
@@ -781,9 +859,11 @@ fn group_memory_kib(pid: u32) -> Result<u64> {
 }
 
 pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
-    if settings.import_root.is_none() && settings.audio_archive_root.is_none() {
+    // A worker that only downloads video for `watch_url` reads neither root.
+    let watches = settings.allow_url_video && settings.media_root.is_some();
+    if settings.import_root.is_none() && settings.audio_archive_root.is_none() && !watches {
         return Err(Error::validation(
-            "The worker requires IMPORT_ROOT or AUDIO_ARCHIVE_ROOT",
+            "The worker requires IMPORT_ROOT or AUDIO_ARCHIVE_ROOT, or MEDIA_ROOT with ALLOW_URL_VIDEO=1",
         ));
     }
     let jobs = Jobs::new(Store::open(None, settings)?);
@@ -847,6 +927,9 @@ pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
             // Stop the whole group first, so a cancelled download writes nothing more.
             drop(ended);
             let _ = url_audio::sweep(&jobs, key.as_deref());
+            if let Some(key) = &key {
+                let _ = jobs.sweep_video(key);
+            }
         }
         if once && active.is_empty() {
             return Ok(started);

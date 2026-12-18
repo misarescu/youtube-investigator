@@ -2618,6 +2618,301 @@ mod url_media_proxy {
     }
 }
 
+/// Video is a second, separately switched exception to "authorized interfaces
+/// only". It shares the downloader's confinement and nothing of its consent.
+mod url_video {
+    use super::*;
+    use youtube_investigator::config::McpProfile;
+    use youtube_investigator::jobs::URL_VIDEO_DISABLED;
+    use youtube_investigator::mcp::{profile_allowed, role_tools};
+
+    const URL: &str = "https://www.youtube.com/watch?v=abcdefghijk";
+
+    fn settings(dir: &TempDir, audio: bool, video: bool) -> Settings {
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let mut settings = fixture_settings(root.join("video.sqlite3"));
+        settings.allow_url_audio = audio;
+        settings.allow_url_video = video;
+        settings.audit_calls = true;
+        settings.import_root = Some(root.join("imports"));
+        settings.media_root = Some(root.join("media"));
+        settings.media_cache_dir = Some(root.join("cache"));
+        settings
+    }
+
+    fn app(dir: &TempDir, audio: bool, video: bool) -> Investigator {
+        Investigator::new(settings(dir, audio, video)).unwrap()
+    }
+
+    fn request(app: &Investigator, args: Value) -> Value {
+        call_tool(app, None, "watch_url", args.as_object().unwrap())
+    }
+
+    fn queued(app: &Investigator) -> i64 {
+        app.store
+            .connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM media_jobs", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn worker(dir: &TempDir, switches: &[&str]) -> std::process::Output {
+        let root = dir.path();
+        let mut worker = Command::new(env!("CARGO_BIN_EXE_yt-investigator"));
+        worker
+            .env_clear()
+            .env("PATH", root.join("bin"))
+            .env("EVIDENCE_DB", root.join("video.sqlite3"))
+            .env("IMPORT_ROOT", root.join("imports"))
+            .env("MEDIA_ROOT", root.join("media"))
+            .env("MEDIA_CACHE_DIR", root.join("cache"))
+            .env("YOUTUBE_PROVIDER", "fixture")
+            .env("JOB_TIMEOUT", "30")
+            .args(["worker", "--once"]);
+        for name in switches {
+            worker.env(name, "1");
+        }
+        worker.output().unwrap()
+    }
+
+    /// A stand-in that records what it was started with and then fails.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn downloader(dir: &TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        let path = dir.path().join("bin/yt-dlp");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nhere=\"${0%/*}\"\necho run >> \"$here/runs\"\n\
+             printf '%s\\n' \"$@\" > \"$here/argv\"\nenv > \"$here/env\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn the_video_switch_is_separate_from_the_audio_switch() {
+        assert!(!Settings::default().allow_url_video && !Settings::default().keep_video);
+        // An operator who allowed audio downloads has not allowed video copies.
+        for audio in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let off = app(&dir, audio, false);
+            let reply = request(&off, json!({"url": URL}));
+            assert_eq!(reply["isError"], json!(true));
+            assert_eq!(reply["content"][0]["text"], json!(URL_VIDEO_DISABLED));
+            assert!(URL_VIDEO_DISABLED.contains("ALLOW_URL_VIDEO=1"));
+            assert!(URL_VIDEO_DISABLED.contains("ALLOW_URL_AUDIO does not enable it"));
+            // No caller argument switches it on.
+            for extra in ["allow", "confirm", "allow_url_video", "keep_video", "file", "origin"] {
+                let mut args = json!({"url": URL});
+                args[extra] = json!(true);
+                assert_eq!(request(&off, args)["isError"], json!(true), "{extra}");
+            }
+            assert_eq!(queued(&off), 0);
+        }
+        // Nor does the video switch allow audio.
+        let dir = TempDir::new().unwrap();
+        let video_only = app(&dir, false, true);
+        let reply =
+            call_tool(&video_only, None, "transcribe_url", json!({"url": URL}).as_object().unwrap());
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("ALLOW_URL_AUDIO=1"));
+        assert_eq!(queued(&video_only), 0);
+        // The setting is read from the operator's environment only.
+        let built = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
+            .env_clear()
+            .env("EVIDENCE_DB", dir.path().join("cli.sqlite3"))
+            .env("IMPORT_ROOT", dir.path().join("imports"))
+            .env("MEDIA_ROOT", dir.path().join("cli-media"))
+            .env("MEDIA_CACHE_DIR", dir.path().join("cli-cache"))
+            .env("YOUTUBE_PROVIDER", "fixture")
+            .env("ALLOW_URL_AUDIO", "1")
+            .args(["watch-url", URL])
+            .output()
+            .unwrap();
+        assert!(!built.status.success());
+        assert!(String::from_utf8_lossy(&built.stderr).contains("ALLOW_URL_VIDEO=1"));
+        assert!(built.stdout.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_worker_and_a_retry_check_the_video_switch_again() {
+        let dir = TempDir::new().unwrap();
+        downloader(&dir);
+        let on = app(&dir, true, true);
+        let job = request(&on, json!({"url": URL}));
+        assert_eq!(job["isError"], json!(false), "{job}");
+        let id = job["structuredContent"]["job_id"].as_str().unwrap().to_owned();
+        // This worker's operator allowed audio only. It never starts the downloader.
+        assert!(worker(&dir, &["ALLOW_URL_AUDIO"]).status.success());
+        let failed = on.jobs.status(&id).unwrap();
+        assert_eq!((failed.state.as_str(), failed.error.as_deref()), ("failed", Some(URL_VIDEO_DISABLED)));
+        assert!(!dir.path().join("bin/runs").exists());
+        // With the switch gone, the job cannot be queued again either.
+        let off = app(&dir, true, false);
+        let reply = call_tool(&off, None, "retry_job", json!({"job_id": id}).as_object().unwrap());
+        assert_eq!(reply["isError"], json!(true));
+        assert_eq!(reply["content"][0]["text"], json!(URL_VIDEO_DISABLED));
+        assert_eq!(off.jobs.status(&id).unwrap().state, "failed");
+    }
+
+    #[test]
+    fn no_remote_role_or_reduced_profile_can_start_a_video_download() {
+        let dir = TempDir::new().unwrap();
+        let on = app(&dir, true, true);
+        for role in [
+            Role::Reader,
+            Role::Investigator,
+            Role::Worker,
+            Role::Reviewer,
+            Role::Administrator,
+        ] {
+            let allowed = role_tools(role);
+            assert!(!allowed.contains("watch_url"), "{role:?}");
+            let reply = call_tool(&on, Some(&allowed), "watch_url", json!({"url": URL}).as_object().unwrap());
+            assert_eq!(reply["content"][0]["text"], json!("Unknown tool: watch_url"));
+        }
+        for profile in [McpProfile::Essential, McpProfile::Research] {
+            let allowed = profile_allowed(profile).unwrap();
+            assert!(!allowed.contains("watch_url"));
+            let reply = call_tool(&on, Some(&allowed), "watch_url", json!({"url": URL}).as_object().unwrap());
+            assert_eq!(reply["isError"], json!(true));
+        }
+        assert_eq!(queued(&on), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_the_video_id_reaches_the_downloader_and_a_caller_adds_no_argument() {
+        let dir = TempDir::new().unwrap();
+        downloader(&dir);
+        let on = app(&dir, false, true);
+        // A reference that is not one YouTube video is refused before anything is queued.
+        for bad in [
+            "https://example.com/watch?v=abcdefghijk",
+            "https://www.youtube.com.example.com/watch?v=abcdefghijk",
+            "https://www.youtube.com/playlist?list=PLabcdefghijk",
+            "file:///etc/passwd",
+            "--exec=id",
+            "abcdefghijk --exec id",
+            "https://user:pass@www.youtube.com/watch?v=abcdefghijk",
+        ] {
+            assert_eq!(request(&on, json!({"url": bad}))["isError"], json!(true), "{bad}");
+        }
+        // No argument reaches the command line: the tool has none to offer.
+        for extra in [
+            "format", "height", "quality", "cookies", "cookies_from_browser", "proxy", "args",
+            "extra_args", "output", "paths", "host", "language", "file", "exec",
+        ] {
+            let mut args = json!({"url": URL});
+            args[extra] = json!("--exec=id");
+            assert_eq!(request(&on, args)["isError"], json!(true), "{extra}");
+        }
+        assert_eq!(request(&on, json!({"url": URL, "max_images": 601}))["isError"], json!(true));
+        assert_eq!(request(&on, json!({"url": URL, "priority": 11}))["isError"], json!(true));
+        assert_eq!(queued(&on), 0);
+
+        // Text around the ID is dropped. Only the ID is stored.
+        let job = request(&on, json!({"url": format!("{URL}&list=PLfictional&t=5s&format=best")}));
+        assert_eq!(job["isError"], json!(false), "{job}");
+        let stored: String = on
+            .store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT quote(video)||quote(file)||quote(origin)||quote(identity) FROM media_jobs",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "'abcdefghijk'NULLNULL''");
+
+        assert!(worker(&dir, &["ALLOW_URL_VIDEO"]).status.success());
+        let argv: Vec<String> = std::fs::read_to_string(dir.path().join("bin/argv"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // Every argument is fixed but the folder the worker made in its cache.
+        let folder = argv.iter().position(|arg| arg == "--paths").map(|at| argv[at + 1].clone()).unwrap();
+        let cache = std::fs::canonicalize(dir.path().join("cache")).unwrap();
+        let parent = std::fs::canonicalize(std::path::Path::new(&folder).parent().unwrap()).unwrap();
+        assert_eq!(parent, cache.join("url-video"));
+        let expected = [
+            "--ignore-config", "--no-plugin-dirs", "--no-cache-dir", "--no-playlist", "--no-progress",
+            "--color", "never", "--no-mtime", "--fixup", "never", "--socket-timeout", "30",
+            "--retries", "3", "--format",
+            "bestvideo[height<=720][vcodec^=avc1][ext=mp4]/bestvideo[height<=720][vcodec^=vp09][ext=webm]/\
+             bestvideo[height<=720][vcodec^=vp9][ext=webm]/bestvideo[height<=720][vcodec^=av01][ext=mp4]",
+            "--match-filters", "!is_live & duration <= 3600", "--max-filesize", "1073741824",
+            "--paths", folder.as_str(), "--output", "video.%(ext)s", "--no-simulate",
+        ];
+        assert_eq!(argv[..expected.len()], expected.map(str::to_owned));
+        // What follows prints bounded records, and the address is built from the ID.
+        let rest = &argv[expected.len()..];
+        assert_eq!(rest.len(), 8, "{rest:?}");
+        assert!(rest.iter().step_by(2).take(3).all(|arg| arg == "--print"));
+        assert_eq!(rest[6..], ["--".to_owned(), URL.to_owned()]);
+        for forbidden in ["PLfictional", "format=best", "--cookies", "--exec", "--config", "bestaudio"] {
+            assert!(!argv.iter().any(|arg| arg.contains(forbidden)), "{forbidden}");
+        }
+        // The downloader gets PATH and nothing else of the operator's.
+        let env = std::fs::read_to_string(dir.path().join("bin/env")).unwrap();
+        for name in ["ALLOW_URL_VIDEO", "KEEP_VIDEO", "EVIDENCE_DB", "MEDIA_ROOT", "JOB_LEASE", "HOME"] {
+            assert!(!env.contains(name), "{name} reached the downloader");
+        }
+        // A failed download stores nothing and leaves nothing behind.
+        let db = on.store.connect().unwrap();
+        for table in ["sources", "media_objects", "cache_entries", "cache_reservations", "worker_locks"] {
+            let rows: i64 =
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(rows, 0, "{table}");
+        }
+        assert!(std::fs::read_dir(cache.join("url-video")).map_or(true, |mut left| left.next().is_none()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_kept_video_cannot_re_enter_as_a_local_recording() {
+        use youtube_investigator::jobs::Analysis;
+        use youtube_investigator::media::{Kind, MediaKey, register};
+
+        let dir = TempDir::new().unwrap();
+        let on = app(&dir, false, true);
+        // A file kept by an earlier download, as the worker registers it.
+        let content = b"synthetic bytes standing in for a kept download";
+        let sha256 = hex::encode(Sha256::digest(content));
+        let db = on.store.connect().unwrap();
+        let key = MediaKey::content(Kind::Video, &sha256).unwrap();
+        register(&db, &key, Kind::Video, content.len() as u64, "2026-01-01T00:00:00.000000Z").unwrap();
+        // The kept file is under MEDIA_ROOT, which no submitted path can name.
+        for path in ["../media/video/ab/kept.mp4", "/etc/passwd.mp4", key.as_str()] {
+            assert!(
+                on.jobs.submit_analysis("bbbbbbbbbbb", path, "Mine", None, 0, Analysis::Visual, None).is_err(),
+                "{path}"
+            );
+        }
+        // A copy of it under IMPORT_ROOT, offered as a recording of another video.
+        std::fs::write(dir.path().join("imports/copy.mp4"), content).unwrap();
+        let job = on
+            .jobs
+            .submit_analysis("bbbbbbbbbbb", "copy.mp4", "My own recording", None, 0, Analysis::Visual, None)
+            .unwrap();
+        assert!(worker(&dir, &[]).status.success());
+        let failed = on.jobs.status(&job.job_id).unwrap();
+        assert_eq!(failed.state, "failed");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("This file is a video kept by watch_url and cannot be submitted as a local recording")
+        );
+        let sources: i64 = db.query_row("SELECT count(*) FROM sources", [], |row| row.get(0)).unwrap();
+        assert_eq!(sources, 0);
+    }
+}
+
 #[cfg(unix)]
 mod media_storage {
     use super::*;
@@ -3303,6 +3598,7 @@ printf '%s\n' "$header" > "$0.header.$n"
             sampling: json!({"interval_seconds": 2.0}),
             frames,
             passages: &[],
+            chapters: &[],
             enriched: false,
             no_expiry: false,
         }
@@ -3661,6 +3957,7 @@ mod modality {
                 sampling: json!({"interval_seconds": 2.0}),
                 frames: &[frame],
                 passages: &[shown],
+                chapters: &[],
                 enriched: false,
                 no_expiry: false,
             },
@@ -3933,6 +4230,7 @@ mod frames {
                 sampling: json!({"interval_seconds": 2.0}),
                 frames: &frames,
                 passages: &[shown],
+                chapters: &[],
                 enriched: false,
                 no_expiry: false,
             },

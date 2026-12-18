@@ -90,6 +90,7 @@ fn seed_visual_source(dir: &Path) -> String {
             sampling: json!({"interval_seconds": 2.0}),
             frames: &frames,
             passages: &passages,
+            chapters: &[],
             enriched: false,
             no_expiry: false,
         },
@@ -147,8 +148,8 @@ fn stdio_contract() {
         // Every tool that returns a job advertises the download failure class.
         let job = match tool["name"].as_str().unwrap() {
             "list_jobs" => Some(&tool["outputSchema"]["$defs"]["Job"]),
-            "job_status" | "submit_job" | "acquire_audio" | "transcribe_url" | "cancel_job"
-            | "retry_job" => Some(&tool["outputSchema"]),
+            "job_status" | "submit_job" | "acquire_audio" | "transcribe_url" | "watch_url"
+            | "cancel_job" | "retry_job" => Some(&tool["outputSchema"]),
             _ => None,
         };
         if let Some(job) = job {
@@ -171,7 +172,11 @@ fn stdio_contract() {
             assert!(job["required"].as_array().unwrap().contains(&json!("error_class")));
             // Fields added in v1.6 are optional, so a speech job reads as it did.
             assert_eq!(job["properties"]["analysis"]["enum"], json!(["visual"]));
-            assert_eq!(job["properties"]["waiting"]["enum"], json!(["waiting_for_cache"]));
+            assert_eq!(
+                job["properties"]["waiting"]["enum"],
+                json!(["waiting_for_cache", "waiting_for_download"])
+            );
+            assert_eq!(job["properties"]["input_kind"]["enum"][3], "url_video");
             let methods = json!(["faster-whisper", "video-frames"]);
             assert_eq!(job["properties"]["extraction_method"]["enum"], methods);
             assert_eq!(job["properties"]["images_stored"]["maximum"], 600);
@@ -213,7 +218,7 @@ fn stdio_contract() {
             assert_eq!(channel["anyOf"][1]["type"], "null");
         }
     }
-    assert_eq!(names.len(), 47);
+    assert_eq!(names.len(), 48);
     for (alias, replacement) in [
         ("discover", "search_videos"),
         ("metadata", "get_video_metadata"),
