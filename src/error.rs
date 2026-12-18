@@ -104,6 +104,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const EVIDENCE_ID_ERROR: &str =
     "Invalid evidence_id: expected source_id:ordinal (64 hex characters, a colon, then the passage number)";
 
+/// The same for tools that take a frame as well as a passage.
+pub const CITATION_ERROR: &str = "Invalid evidence_id: expected source_id:ordinal for a passage or \
+     source_id:fN for a frame (64 hex characters, a colon, then the number)";
+
 /// Deserialize a JSON argument, naming the nested field on failure
 /// (e.g. `request.operation: unknown variant ...`, `segments[3].end: ...`).
 /// Errors at the root (missing fields, whole-object checks) keep their own message.

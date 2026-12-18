@@ -37,7 +37,10 @@ The following endpoints are available on loopback.
 - `GET /metadata?video=abcdefghijk`
 - `GET /search`: `query`, `video`, `limit` (1–100, default 20), `offset` (default 0), `channel`, `language`, `source_id`, `match` (`all`|`any`|`phrase`), `word_mode` (`exact`|`prefix`|`romanian`|`substring`), `accent_insensitive`, `case_sensitive`, `version` (`asr`|`youtube`|`best`), `modality` (`speech`|`ocr`|`notes`|`visual`|`any`, default `speech`)
 - `GET /context`: `source_id`, `start`, `end`, `limit` (1–100, default 100), `offset` (default 0), `modality` (default `speech`: pass `ocr` with a visual source's ID to read its [on-screen text](ingestion.md#reading-on-screen-text))
-- `GET /evidence/{evidence_id}`
+- `GET /evidence/{evidence_id}`: a passage citation, or a frame citation `SOURCE_ID:fN`
+- `GET /timeline`: `video`, `start`, `end`, `modality` (default `any`), `version`, `source_ids` (comma separated), `format` (`compact`|`standard`|`full`, default `compact`), `limit` (1–100, default 100), `offset` (default 0). See [looking at what was shown](ingestion.md#looking-at-what-was-shown)
+- `GET /frame/{evidence_id}`: the record of one stored frame, by frame citation or by the citation of an on-screen text passage. Optional `x`, `y`, `width` and `height` name a crop. The answer never holds a path
+- `GET /frame/{evidence_id}/image`: the frame, or the crop, as `image/jpeg` scaled to at most 1024 pixels on its longest side
 
 With or without a token, a `Host` other than `127.0.0.1` or `localhost` gets 400 to prevent DNS rebinding. A request carrying `Origin` or a `Sec-Fetch-Site` value other than `same-origin` or `none` gets 403. The browser checks run before authentication.
 

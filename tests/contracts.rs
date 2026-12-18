@@ -213,7 +213,7 @@ fn stdio_contract() {
             assert_eq!(channel["anyOf"][1]["type"], "null");
         }
     }
-    assert_eq!(names.len(), 44);
+    assert_eq!(names.len(), 46);
     for (alias, replacement) in [
         ("discover", "search_videos"),
         ("metadata", "get_video_metadata"),
@@ -382,6 +382,8 @@ fn settle(value: &mut Value, key: Option<&str>) {
             *value = json!("<clock>");
         }
         Value::Number(_) => {}
+        // Where a frame is on this machine. The stdio test below opens it.
+        Value::String(text) if key == Some("path") => *text = "<path>".into(),
         Value::String(text) => {
             if ID.with(|id| id.is_match(text)) {
                 *text = "<id>".into();
@@ -444,6 +446,8 @@ fn every_tool_answers_as_v1_5_0_beside_a_visual_source() {
         .env_clear()
         .env("EVIDENCE_DB", dir.path().join("workspace.db"))
         .env("YOUTUBE_PROVIDER", "fixture")
+        // Where the seeded frames are. v1.5.0 does not read it.
+        .env("MEDIA_ROOT", dir.path().join("media"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -504,6 +508,12 @@ fn every_tool_answers_as_v1_5_0_beside_a_visual_source() {
             assert_eq!(serde_json::from_str::<Value>(text).unwrap(), structured, "{name}");
             structured
         };
+        // Over stdio a frame comes with the path of its file, and the file
+        // is the image the record names.
+        if let Some(path) = actual.get("path").and_then(Value::as_str) {
+            let stored = fs::read(path).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(&stored)), actual["sha256"].as_str().unwrap(), "{name}");
+        }
         if let Some(capture) = case.get("capture").and_then(Value::as_object) {
             for (variable, pointer) in capture {
                 let kept = actual.pointer(pointer.as_str().unwrap()).and_then(Value::as_str);

@@ -145,6 +145,10 @@ pub struct Settings {
     pub ocr_min_confidence: f64,
     /// Processor threads the text recognition engine may use.
     pub ocr_threads: usize,
+    /// Whether a read may answer with a path on this machine. Only the stdio
+    /// server and the CLI turn it on, because only their caller shares this
+    /// file system. It is not read from the environment.
+    pub local_paths: bool,
 }
 
 impl Default for Settings {
@@ -206,6 +210,7 @@ impl Default for Settings {
             ocr_interval_ms: 2000,
             ocr_min_confidence: 0.0,
             ocr_threads: 2,
+            local_paths: false,
         }
     }
 }

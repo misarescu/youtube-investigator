@@ -19,7 +19,8 @@ use crate::search::{
 };
 use crate::sources::{self, ACTIVE};
 
-const SELECT_SQL: &str = "SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,\
+/// One passage row with its source. It binds the read time first.
+pub(crate) const SELECT_SQL: &str = "SELECT p.ordinal,p.start,p.end,p.text,p.speaker,p.confidence,p.source_id,\
     coalesce(p.language,s.language) language,s.languages,s.video,s.origin,s.added,s.channel,\
     s.title,s.published_at,s.extraction_method,s.track_id,s.model,s.model_revision,s.acquisition,\
     (SELECT l.speaker FROM speaker_labels l WHERE l.source_id=p.source_id AND l.ordinal=p.ordinal),\

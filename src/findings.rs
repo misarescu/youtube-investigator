@@ -8,11 +8,14 @@ use uuid::Uuid;
 use crate::datetime::parse_rfc3339;
 use crate::db::{Store, check_actor_limit};
 use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
-use crate::evidence::{citation_re, set_id_re, validate_limit, validate_offset};
+use crate::evidence::{Citation, set_id_re, validate_limit, validate_offset};
 use crate::sources;
 
-pub const ACTIVE: &str = "NOT EXISTS (SELECT 1 FROM finding_refs r JOIN sources s ON s.id=r.source_id \
-    WHERE r.finding=f.id AND s.expires_at IS NOT NULL AND s.expires_at<=?)";
+/// A finding is hidden once any source it cites has expired, whether it cites
+/// a passage or a frame of it. Binds the read time once.
+pub const ACTIVE: &str = "NOT EXISTS (SELECT 1 FROM (SELECT r.source_id FROM finding_refs r \
+    WHERE r.finding=f.id UNION ALL SELECT k.source_id FROM finding_frames k WHERE k.finding=f.id) c \
+    JOIN sources s ON s.id=c.source_id WHERE s.expires_at IS NOT NULL AND s.expires_at<=?)";
 
 const KINDS: &[&str] = &[
     "claim",
@@ -112,7 +115,8 @@ pub fn submit_finding(store: &Store, req: Finding, actor: &str) -> Result<Value>
     }
     let mut seen = HashSet::new();
     for cid in &req.evidence_ids {
-        if !citation_re().is_match(cid) {
+        // A passage or a frame, each in its canonical form.
+        if Citation::parse(cid).is_none() {
             return Err(Error::validation(EVIDENCE_ID_ERROR));
         }
         if !seen.insert(cid.as_str()) {
@@ -176,10 +180,38 @@ pub fn submit_finding(store: &Store, req: Finding, actor: &str) -> Result<Value>
             );
             let mut lookup_stmt = db.prepare(&lookup_sql)?;
             let mut ref_stmt = db.prepare("INSERT INTO finding_refs VALUES(?,?,?)")?;
+            let frame_sql = format!(
+                "SELECT f.time,m.sha256 FROM frames f JOIN sources s ON s.id=f.source_id \
+                 JOIN media_objects m ON m.id=f.media_id WHERE f.source_id=? AND f.ordinal=? AND {}",
+                sources::ACTIVE
+            );
+            let mut frame_stmt = db.prepare(&frame_sql)?;
+            let mut frame_ref = db.prepare("INSERT INTO finding_frames VALUES(?,?,?)")?;
             let mut citations = Vec::with_capacity(req.evidence_ids.len());
             for cid in &req.evidence_ids {
-                let (src, ord_s) = cid.split_once(':').unwrap();
-                let ord: i64 = ord_s.parse().unwrap_or(0);
+                let (src, ord) = match Citation::parse(cid) {
+                    Some(Citation::Passage(src, ord)) => (src, ord),
+                    Some(Citation::Frame(src, frame)) => {
+                        // A frame is echoed by its time and hash, never by a path.
+                        let found: Option<(f64, String)> = frame_stmt
+                            .query_row(rusqlite::params![src, frame, &stamp], |r| {
+                                Ok((r.get(0)?, r.get(1)?))
+                            })
+                            .ok();
+                        let Some((time, sha256)) = found else {
+                            return Err(Error::validation("Citation unavailable or expired"));
+                        };
+                        frame_ref.execute(rusqlite::params![&key, src, frame])?;
+                        citations.push(json!({
+                            "evidence_id": cid,
+                            "modality": "frame",
+                            "time": time,
+                            "sha256": sha256,
+                        }));
+                        continue;
+                    }
+                    None => return Err(Error::validation(EVIDENCE_ID_ERROR)),
+                };
                 let found: Option<(f64, String)> = lookup_stmt
                     .query_row(rusqlite::params![src, ord, &stamp], |r| {
                         Ok((r.get(0)?, r.get(1)?))
@@ -323,15 +355,14 @@ pub fn findings(store: &Store, req: FindingQuery) -> Result<Value> {
         params.push(rusqlite::types::Value::Text(ent.clone()));
     }
     if let Some(ref eid) = req.evidence_id {
-        if !citation_re().is_match(eid) {
-            return Err(Error::validation("Invalid evidence_id"));
-        }
-        let (src, ord_s) = eid.split_once(':').unwrap();
-        let ord: i64 = ord_s.parse().unwrap_or(0);
-        clauses.push(
-            "EXISTS (SELECT 1 FROM finding_refs r WHERE r.finding=f.id AND r.source_id=? AND r.ordinal=?)"
-                .into(),
-        );
+        let (table, column, src, ord) = match Citation::parse(eid) {
+            Some(Citation::Passage(src, ord)) => ("finding_refs", "ordinal", src, ord),
+            Some(Citation::Frame(src, frame)) => ("finding_frames", "frame", src, frame),
+            None => return Err(Error::validation("Invalid evidence_id")),
+        };
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM {table} r WHERE r.finding=f.id AND r.source_id=? AND r.{column}=?)"
+        ));
         params.push(rusqlite::types::Value::Text(src.to_string()));
         params.push(rusqlite::types::Value::Integer(ord));
     }

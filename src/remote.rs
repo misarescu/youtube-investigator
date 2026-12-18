@@ -62,6 +62,8 @@ impl RemoteState {
             cfg.import_root = None;
             cfg.audio_archive_root = None;
             cfg.audit_calls = true;
+            // A remote caller does not share this file system.
+            cfg.local_paths = false;
             cfg.actor_requests_per_minute = actor.requests_per_minute;
             let store = Store::attach(root_store.path.clone(), cfg);
             let inv = Investigator::from_store(store)?;
