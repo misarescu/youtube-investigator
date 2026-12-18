@@ -4,7 +4,7 @@
 //! A frame is addressed by its citation and by nothing else. A path leaves
 //! this module only as output, and only when the transport says its caller
 //! shares this machine's file system.
-use std::io::{Cursor, Read, Write};
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -20,9 +20,10 @@ use crate::db::Store;
 use crate::db::storage::SELECT_SQL;
 use crate::error::{CITATION_ERROR, Error, Result};
 use crate::evidence::{Acquisition, Citation, Evidence, id_re, video_id};
+use crate::imports::{read_import, read_open_import};
 use crate::jobs::frames::{MAX_IMAGE_BYTES, MAX_SIDE};
 use crate::jobs::ocr::Corners;
-use crate::media::{Cache, Local, MEDIA_UNAVAILABLE, MediaKey, Root, Storage, VIEW, VIEWS, private_dir};
+use crate::media::{Cache, Kind, Local, MEDIA_UNAVAILABLE, MediaKey, Root, Storage, VIEW, VIEWS, confined, private_dir};
 use crate::results::ResultFormat;
 use crate::search::{Modality, OCR, SPEECH, Version, source_condition};
 use crate::sources::{self, ACTIVE};
@@ -40,6 +41,7 @@ pub const TEXT_HAS_NO_FRAME: &str = "The frame this text first appeared on was n
      around its time with get_timeline and modality='visual'";
 pub const CROP_OUTSIDE: &str = "The crop region must lie inside the frame, in pixels of the stored frame";
 pub const CACHE_FULL: &str = "The media cache has no room for this crop now. Try again later";
+const FRAME_CACHE_FULL: &str = "The media cache has no room for this frame now. Try again later";
 /// The longest side of an inline image.
 pub const INLINE_SIDE: u32 = 1024;
 /// A time after every stored time, for a range left open at the end.
@@ -175,7 +177,8 @@ pub fn frame_record(
         "SELECT f.time,m.sha256,m.bytes,f.width,f.height,f.reason,m.key,s.video,s.origin,s.channel,\
          s.title,s.published_at,s.extraction_method,s.model,s.model_revision,s.acquisition,s.added \
          FROM frames f JOIN sources s ON s.id=f.source_id AND {ACTIVE} \
-         JOIN media_objects m ON m.id=f.media_id WHERE f.source_id=? AND f.ordinal=?"
+         JOIN media_objects m ON m.id=f.media_id AND m.root='media' AND m.kind='frame' \
+         WHERE f.source_id=? AND f.ordinal=?"
     );
     let found = db
         .prepare_cached(&sql)?
@@ -306,20 +309,49 @@ fn unavailable<E>(_: E) -> Error {
     Error::runtime(MEDIA_UNAVAILABLE)
 }
 
-/// The stored image, read without following a link and checked against the
-/// hash and the size the database holds for it.
-fn verified(storage: &Local, record: &FrameRecord) -> Result<Vec<u8>> {
+fn full_view(record: &FrameRecord) -> String {
+    format!("{VIEWS}/{}-full.jpg", record.sha256)
+}
+
+/// A pending upload (or a retained local copy) comes first. Otherwise try a
+/// previous view before fetching exactly the cited image, outside any snapshot.
+fn verified(store: &Store, storage: &Local, record: &FrameRecord) -> Result<Vec<u8>> {
     let size = u64::try_from(record.bytes).map_err(unavailable)?;
-    if size == 0 || size > MAX_IMAGE_BYTES as u64 {
+    let key = MediaKey::content(Kind::Frame, &record.sha256)?;
+    if size == 0 || size > MAX_IMAGE_BYTES as u64 || key.as_str() != record.key {
         return Err(Error::runtime(MEDIA_UNAVAILABLE));
     }
+    let matches = |bytes: &[u8]| {
+        bytes.len() as u64 == size && hex::encode(Sha256::digest(bytes)) == record.sha256
+    };
+    if let Some(root) = &store.settings.remote_media
+        && storage.check(&key)?.is_none()
+    {
+        let cache = Cache::new(&store.settings);
+        if let Ok(bytes) = read_import(Some(&cache.dir()), &full_view(record), size as usize)
+            && matches(&bytes)
+        {
+            return Ok(bytes);
+        }
+        let bytes = crate::storage::frame(root, key.as_str(), size)?;
+        if !matches(&bytes) {
+            return Err(Error::archive(crate::storage::FRAME_UNAVAILABLE));
+        }
+        return Ok(bytes);
+    }
     let file = storage.read(Root::Media, &record.key, size).map_err(unavailable)?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.take(size + 1).read_to_end(&mut bytes).map_err(unavailable)?;
-    if bytes.len() as u64 != size || hex::encode(Sha256::digest(&bytes)) != record.sha256 {
+    let bytes = read_open_import(file, size as usize).map_err(unavailable)?;
+    if !matches(&bytes) {
         return Err(Error::runtime(MEDIA_UNAVAILABLE));
     }
     Ok(bytes)
+}
+
+fn still_active(db: &Connection, record: &FrameRecord) -> Result<()> {
+    match sources::read_snapshot(db, Some(&record.source_id)) {
+        Err(Error::SourceUnavailable(_)) => Err(Error::validation("Evidence not found")),
+        other => other.map(|_| ()),
+    }
 }
 
 /// Decode a stored frame. Its size must be the one recorded when it was stored.
@@ -362,66 +394,60 @@ fn now_unix() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-/// Keep a crop in the view folder of the media cache and say where it is. The
-/// name comes from the frame's hash and the region. It is accounted for before
-/// it is written, counts toward the cache cap and is evicted like any entry no
-/// job needs.
-fn keep_view(store: &Store, sha256: &str, region: Region, bytes: &[u8]) -> Result<String> {
+/// Keep the full image and/or its crop under one write lock. Expiry and
+/// deletion cannot race a late download into recreating a forgotten view.
+fn keep_views(store: &Store, record: &FrameRecord, views: &[(String, &[u8])]) -> Result<PathBuf> {
     let cache = Cache::new(&store.settings);
-    let name = format!(
-        "{VIEWS}/{sha256}-{}-{}-{}-{}.jpg",
-        region.x, region.y, region.width, region.height
-    );
-    let path = cache.path(&name)?;
-    let folder = cache.dir().join(VIEWS);
-    private_dir(&folder).map_err(|_| Error::runtime(CACHE_FULL))?;
+    let dir = cache.dir();
     let db = store.connect()?;
     db.execute_batch("BEGIN IMMEDIATE")?;
-    let kept = (|| -> Result<()> {
-        let now = now_unix();
-        let on_disk = std::fs::symlink_metadata(&path)
-            .ok()
-            .filter(|meta| meta.is_file())
-            .map(|meta| meta.len());
-        if on_disk.is_some() && on_disk == Cache::recorded(&db, &name)? && on_disk == Some(bytes.len() as u64) {
-            Cache::touch(&db, &name, now)?;
-            return Ok(());
+    still_active(&db, record)?;
+    let no_room = if store.settings.remote_media.is_some() { FRAME_CACHE_FULL } else { CACHE_FULL };
+    if views.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>() > store.settings.media_cache_max_bytes {
+        return Err(Error::validation(no_room));
+    }
+    private_dir(&dir).map_err(|_| Error::runtime(no_room))?;
+    let now = now_unix();
+    let matches = |name: &str, bytes: &[u8]| {
+        read_import(Some(&dir), name, bytes.len()).is_ok_and(|stored| stored == bytes)
+    };
+    let mut pending = Vec::new();
+    for (name, bytes) in views {
+        if Cache::recorded(&db, name)? == Some(bytes.len() as u64) && matches(name, bytes) {
+            Cache::touch(&db, name, now)?;
+            continue;
         }
-        if !cache.admit(&db, &name, VIEW, bytes.len() as u64, now)? {
-            return Err(Error::validation(CACHE_FULL));
+        if !cache.admit(&db, name, VIEW, bytes.len() as u64, now)? {
+            return Err(Error::validation(no_room));
         }
-        // Written beside its final name, so a reader never sees half a file.
-        let staged = folder.join(format!(".{}.{}.tmp", std::process::id(), &sha256[..16]));
-        let _ = std::fs::remove_file(&staged);
-        let written = write_private(&staged, bytes).and_then(|()| std::fs::rename(&staged, &path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&staged);
-            return Err(Error::runtime("Cannot write the crop to the media cache"));
+        pending.push((name, *bytes));
+    }
+    // A worker reservation can leave too little room to keep both paths.
+    if views.len() > 1 && Cache::recorded(&db, &views[0].0)?.is_none() {
+        return Err(Error::validation(no_room));
+    }
+    let mut written = Vec::new();
+    let result = (|| -> Result<()> {
+        for (name, bytes) in pending {
+            let (_, file) = name.split_once('/').ok_or_else(|| Error::runtime(MEDIA_UNAVAILABLE))?;
+            let mut reader = bytes;
+            confined::write(&dir, &[VIEWS], file, &mut reader, bytes.len() as u64)
+                .map_err(|_| Error::runtime("Cannot write the image to the media cache. Try again later"))?;
+            written.push(file);
+            if !matches(name, bytes) {
+                return Err(Error::runtime(MEDIA_UNAVAILABLE));
+            }
         }
+        db.execute_batch("COMMIT")?;
         Ok(())
     })();
-    match kept {
-        Ok(()) => db.execute_batch("COMMIT")?,
-        Err(error) => {
-            let _ = db.execute_batch("ROLLBACK");
-            return Err(error);
+    if let Err(error) = result {
+        for file in written {
+            let _ = confined::remove(&dir, &[VIEWS], file);
         }
+        return Err(error);
     }
-    let folder = std::fs::canonicalize(cache.dir()).map_err(unavailable)?;
-    shown_path(folder.join(name))
+    std::fs::canonicalize(dir).map_err(unavailable)
 }
 
 /// A path as text. One that is not valid Unicode cannot be handed over.
@@ -430,10 +456,10 @@ fn shown_path(path: PathBuf) -> Result<String> {
 }
 
 /// One frame to look at. `paths` is true only when the caller shares this
-/// machine's file system: then the answer names the verified file, and a crop
-/// is written to the media cache. Otherwise the answer is the record alone,
-/// and the image itself when `inline` asks for it.
+/// machine's file system. For remote storage, only verified views can be
+/// named. A caller without paths gets the record and, on request, image bytes.
 pub fn get_frame(store: &Store, request: &FrameRequest, paths: bool) -> Result<FrameAnswer> {
+    let paths = paths && store.settings.local_paths;
     let record = {
         let db = store.read()?;
         db.execute_batch("BEGIN")?;
@@ -447,10 +473,13 @@ pub fn get_frame(store: &Store, request: &FrameRequest, paths: bool) -> Result<F
         return Err(Error::validation(CROP_OUTSIDE));
     }
     let mut answer = serde_json::to_value(&record).map_err(|_| Error::runtime("Internal error"))?;
+    if let Some(region) = request.crop {
+        answer["crop"] = serde_json::to_value(region).map_err(|_| Error::runtime("Internal error"))?;
+    }
     let mut image = None;
     if paths || request.inline {
         let storage = Local::new(&store.settings);
-        let bytes = verified(&storage, &record)?;
+        let bytes = verified(store, &storage, &record)?;
         let decoded = match (request.crop, request.inline) {
             (None, false) => None,
             _ => Some(decode(&bytes, width, height)?),
@@ -465,15 +494,29 @@ pub fn get_frame(store: &Store, request: &FrameRequest, paths: bool) -> Result<F
             _ => None,
         };
         if paths {
-            let key = MediaKey::stored(&record.key)?;
-            answer["path"] = json!(shown_path(storage.local_path(&key)?)?);
-        }
-        if let Some((region, _, encoded)) = &cropped {
-            let mut crop = serde_json::to_value(region).map_err(|_| Error::runtime("Internal error"))?;
-            if paths {
-                crop["path"] = json!(keep_view(store, &record.sha256, *region, encoded)?);
+            let mut views = Vec::new();
+            if store.settings.remote_media.is_some() {
+                views.push((full_view(&record), bytes.as_slice()));
+            } else {
+                let key = MediaKey::stored(&record.key)?;
+                answer["path"] = json!(shown_path(storage.local_path(&key)?)?);
             }
-            answer["crop"] = crop;
+            if let Some((region, _, encoded)) = &cropped {
+                let Region { x, y, width, height } = region;
+                views.push((format!("{VIEWS}/{}-{x}-{y}-{width}-{height}.jpg", record.sha256), encoded.as_slice()));
+            }
+            if !views.is_empty() {
+                let dir = keep_views(store, &record, &views)?;
+                if store.settings.remote_media.is_some() {
+                    answer["path"] = json!(shown_path(dir.join(full_view(&record)))?);
+                }
+                if let Some((name, _)) = views.last().filter(|_| cropped.is_some()) {
+                    answer["crop"]["path"] = json!(shown_path(dir.join(name))?);
+                }
+            }
+        } else if store.settings.remote_media.is_some() {
+            let db = store.read()?;
+            still_active(&db, &record)?;
         }
         if request.inline {
             let shown = match (&cropped, &decoded) {
@@ -495,8 +538,6 @@ pub fn get_frame(store: &Store, request: &FrameRequest, paths: bool) -> Result<F
             });
             image = Some(sent);
         }
-    } else if let Some(region) = request.crop {
-        answer["crop"] = serde_json::to_value(region).map_err(|_| Error::runtime("Internal error"))?;
     }
     Ok(FrameAnswer { record: answer, image })
 }

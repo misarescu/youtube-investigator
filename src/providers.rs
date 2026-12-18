@@ -613,8 +613,11 @@ impl Provider {
                 })
             }
             ProviderKind::Youtube => {
-                let client = Client::builder()
+                let client = crate::http::blocking_client_builder()
+                    .https_only(true)
                     .timeout(Duration::from_secs(15))
+                    // object_store enables HTTP/2. Keep one dispatch per quota reservation.
+                    .retry(reqwest::retry::never())
                     .redirect(Policy::none())
                     .no_proxy()
                     .build()

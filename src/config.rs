@@ -9,6 +9,9 @@ use url::Url;
 
 use crate::error::{Error, Result};
 
+mod storage;
+pub use storage::{RemoteRoot, STORAGE_ENV, validate_remote_key};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
@@ -77,7 +80,9 @@ pub struct Settings {
     pub youtube_api_key: Option<Secret>,
     pub youtube_oauth_token: Option<Secret>,
     pub local_api_token: Option<Secret>,
+    /// Only one of the local path and the remote root is set for each root.
     pub import_root: Option<PathBuf>,
+    pub remote_import: Option<RemoteRoot>,
     pub audio_archive_root: Option<PathBuf>,
     pub whisper_model: String,
     pub semantic_model: Option<PathBuf>,
@@ -108,6 +113,8 @@ pub struct Settings {
     pub audit_calls: bool,
     pub actor_requests_per_minute: usize,
     pub job_timeout: u64,
+    /// Maximum seconds for one storage transfer, independent of the job deadline.
+    pub transfer_timeout: u64,
     pub job_memory_mb: u64,
     pub decode_timeout: u64,
     pub youtube_requests_per_minute: usize,
@@ -137,8 +144,9 @@ pub struct Settings {
     pub chunk_overlap_seconds: u64,
     /// Where `models fetch` installs CTranslate2 model directories.
     pub model_dir: PathBuf,
-    /// The one directory the worker writes stored media to. Unset turns visual analysis off.
+    /// Local and remote alternatives for stored media. Both unset disables visual analysis.
     pub media_root: Option<PathBuf>,
+    pub remote_media: Option<RemoteRoot>,
     /// The working cache. Unset places it beside the database.
     pub media_cache_dir: Option<PathBuf>,
     /// The most the working cache may hold, counting space promised to running jobs.
@@ -172,6 +180,7 @@ impl Default for Settings {
             youtube_oauth_token: None,
             local_api_token: None,
             import_root: None,
+            remote_import: None,
             audio_archive_root: None,
             whisper_model: "./models/tiny".to_string(),
             semantic_model: None,
@@ -201,6 +210,7 @@ impl Default for Settings {
             audit_calls: false,
             actor_requests_per_minute: 0,
             job_timeout: 1800,
+            transfer_timeout: 3600,
             job_memory_mb: 4096,
             decode_timeout: 120,
             youtube_requests_per_minute: 30,
@@ -219,6 +229,7 @@ impl Default for Settings {
             chunk_overlap_seconds: 15,
             model_dir: PathBuf::from("models"),
             media_root: None,
+            remote_media: None,
             media_cache_dir: None,
             media_cache_max_bytes: 20 * GIB,
             max_video_bytes: GIB,
@@ -240,7 +251,11 @@ fn env_nonempty(key: &str) -> Option<String> {
 }
 
 fn parse_bool(key: &str, default: bool) -> Result<bool> {
-    let Some(raw) = env_nonempty(key) else {
+    bool_value(key, env_nonempty(key), default)
+}
+
+fn bool_value(key: &str, raw: Option<String>, default: bool) -> Result<bool> {
+    let Some(raw) = raw else {
         return Ok(default);
     };
     match raw.to_ascii_lowercase().as_str() {
@@ -264,7 +279,11 @@ fn parse_range_usize(key: &str, default: usize, min: usize, max: usize) -> Resul
 }
 
 fn parse_range_u64(key: &str, default: u64, min: u64, max: u64) -> Result<u64> {
-    let Some(raw) = env_nonempty(key) else {
+    u64_value(key, env_nonempty(key), default, min, max)
+}
+
+fn u64_value(key: &str, raw: Option<String>, default: u64, min: u64, max: u64) -> Result<u64> {
+    let Some(raw) = raw else {
         return Ok(default);
     };
     let val: u64 = raw
@@ -371,8 +390,7 @@ impl Settings {
                 ));
             }
         };
-        s.import_root = env_nonempty("IMPORT_ROOT").map(PathBuf::from);
-        s.audio_archive_root = env_nonempty("AUDIO_ARCHIVE_ROOT").map(PathBuf::from);
+        s.read_storage(storage::from_env)?;
         if let Some(m) = env_nonempty("WHISPER_MODEL") {
             s.whisper_model = m;
         }
@@ -495,7 +513,6 @@ impl Settings {
         if let Some(dir) = env_nonempty("MODEL_DIR") {
             s.model_dir = PathBuf::from(dir);
         }
-        s.media_root = env_nonempty("MEDIA_ROOT").map(PathBuf::from);
         s.media_cache_dir = env_nonempty("MEDIA_CACHE_DIR").map(PathBuf::from);
         s.media_cache_max_bytes =
             parse_range_u64("MEDIA_CACHE_MAX_BYTES", s.media_cache_max_bytes, GIB, 1024 * GIB)?;
@@ -528,9 +545,14 @@ impl Settings {
         Ok(s)
     }
 
-    /// The working cache directory: `MEDIA_CACHE_DIR`, or `media-cache` beside the database.
+    /// Keep the v1.6 local default. Remote workspaces get a private cache per database.
     pub fn cache_dir(&self) -> PathBuf {
         self.media_cache_dir.clone().unwrap_or_else(|| {
+            if self.remote_media.is_some() || self.remote_import.is_some() {
+                let mut path = self.evidence_db.as_os_str().to_owned();
+                path.push(".media-cache");
+                return path.into();
+            }
             self.evidence_db
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new(""))

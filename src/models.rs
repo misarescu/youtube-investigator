@@ -146,7 +146,7 @@ pub struct Hub(Client);
 
 impl Hub {
     pub fn new() -> Result<Self> {
-        Client::builder()
+        crate::http::blocking_client_builder()
             .https_only(true)
             .redirect(Policy::limited(5))
             .connect_timeout(Duration::from_secs(30))

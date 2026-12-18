@@ -17,13 +17,12 @@ use crate::imports::open_import;
 /// The reason a queued job shows while the cache has no room for it.
 pub const WAITING_FOR_CACHE: &str = "waiting_for_cache";
 pub const MEDIA_ROOT_REQUIRED: &str = "Visual analysis needs MEDIA_ROOT. Only the operator can set it, \
-     to a dedicated directory on durable storage that the worker may write to";
+     to a dedicated writable storage root";
 pub const MEDIA_ROOT_LAYOUT: &str =
     "MEDIA_ROOT must be a dedicated directory outside IMPORT_ROOT and AUDIO_ARCHIVE_ROOT";
 pub const CACHE_LAYOUT: &str =
     "MEDIA_CACHE_DIR must be outside IMPORT_ROOT, AUDIO_ARCHIVE_ROOT and MEDIA_ROOT";
-pub const CACHE_TOO_SMALL: &str =
-    "This job needs more working space than MEDIA_CACHE_MAX_BYTES allows";
+pub const CACHE_TOO_SMALL: &str = "This job needs more working space than MEDIA_CACHE_MAX_BYTES allows";
 /// One fixed message for every stored object that cannot be used.
 pub const MEDIA_UNAVAILABLE: &str = "Stored media is missing or has changed";
 
@@ -72,11 +71,6 @@ impl Kind {
     }
 }
 
-fn key_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(frames|video)/[0-9a-f]{2}/[0-9a-f]{64}\.(jpg|bin)$").unwrap())
-}
-
 fn sha256_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").unwrap())
@@ -98,10 +92,13 @@ impl MediaKey {
 
     /// Accept a key read back from the database only in the shape `content` writes.
     pub fn stored(key: &str) -> Result<Self> {
-        if !key_re().is_match(key) {
+        let kind = if key.starts_with("frames/") { Kind::Frame } else { Kind::Video };
+        let hash = key.rsplit('/').next().unwrap_or_default().split('.').next().unwrap_or_default();
+        let canonical = Self::content(kind, hash)?;
+        if canonical.as_str() != key {
             return Err(Error::runtime(MEDIA_UNAVAILABLE));
         }
-        Ok(Self(key.to_owned()))
+        Ok(canonical)
     }
 
     pub fn as_str(&self) -> &str {
@@ -122,7 +119,8 @@ impl MediaKey {
 }
 
 /// What the pipeline needs from wherever media lives, and nothing more.
-/// v1.6 has one backend. Remote backends arrive behind this trait.
+/// This side of storage exposes only seekable local copies. Remote transfers
+/// run separately, behind the transport interface in storage.
 pub trait Storage {
     /// The size of a stored object, or `None` when it is not there.
     fn check(&self, key: &MediaKey) -> Result<Option<u64>>;
@@ -145,7 +143,11 @@ impl Local {
     pub fn new(settings: &Settings) -> Self {
         Self {
             import_root: settings.import_root.clone(),
-            media_root: settings.media_root.clone(),
+            media_root: if settings.remote_media.is_some() {
+                Some(settings.cache_dir().join("objects"))
+            } else {
+                settings.media_root.clone()
+            },
         }
     }
 
@@ -157,8 +159,8 @@ impl Local {
 
     /// Where a stored object is on this machine. Output only: no tool takes a path.
     pub fn local_path(&self, key: &MediaKey) -> Result<PathBuf> {
-        let root = std::fs::canonicalize(self.media_root()?)
-            .map_err(|_| Error::runtime(MEDIA_UNAVAILABLE))?;
+        let root =
+            std::fs::canonicalize(self.media_root()?).map_err(|_| Error::runtime(MEDIA_UNAVAILABLE))?;
         Ok(root.join(key.as_str()))
     }
 }
@@ -241,27 +243,62 @@ fn apart(a: &Path, b: &Path) -> bool {
     !a.starts_with(b) && !b.starts_with(a)
 }
 
-/// Create `MEDIA_ROOT` and refuse a layout where the roots or the cache overlap.
-/// Nothing is checked while `MEDIA_ROOT` is unset, so earlier setups start as before.
+/// Keep the worker's writable areas disjoint from all authorized inputs.
 pub fn prepare(settings: &Settings) -> Result<()> {
-    let Some(media) = settings.media_root.as_deref() else {
+    let remote = settings.remote_import.is_some() || settings.remote_media.is_some();
+    if settings.media_root.is_none() && !remote {
         return Ok(());
-    };
+    }
     let inputs: Vec<PathBuf> = [&settings.import_root, &settings.audio_archive_root]
         .into_iter()
         .flatten()
         .map(|root| resolved(root))
         .collect();
-    let media_real = resolved(media);
-    if !inputs.iter().all(|input| apart(&media_real, input)) {
-        return Err(Error::validation(MEDIA_ROOT_LAYOUT));
-    }
     let cache = resolved(&settings.cache_dir());
-    if !apart(&cache, &media_real) || !inputs.iter().all(|input| apart(&cache, input)) {
+    if let Some(media) = &settings.media_root {
+        let media_real = resolved(media);
+        if !inputs.iter().all(|input| apart(&media_real, input)) {
+            return Err(Error::validation(MEDIA_ROOT_LAYOUT));
+        }
+        if !apart(&cache, &media_real) {
+            return Err(Error::validation(CACHE_LAYOUT));
+        }
+    }
+    if !inputs.iter().all(|input| apart(&cache, input)) {
         return Err(Error::validation(CACHE_LAYOUT));
     }
-    private_dir(media)
-        .map_err(|_| Error::validation("Cannot create MEDIA_ROOT. Check the path and its permissions"))
+    if let Some(media) = &settings.media_root {
+        private_dir(media)
+            .map_err(|_| Error::validation("Cannot create MEDIA_ROOT. Check the path and its permissions"))?;
+    }
+    if remote {
+        let dir = settings.cache_dir();
+        for path in [
+            Some(dir.clone()),
+            settings.remote_media.as_ref().map(|_| dir.join("objects")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            private_dir(&path).map_err(|_| Error::validation(CACHE_LAYOUT))?;
+            let meta = std::fs::symlink_metadata(&path).map_err(|_| Error::validation(CACHE_LAYOUT))?;
+            if !meta.is_dir() || meta.is_symlink() {
+                return Err(Error::validation(CACHE_LAYOUT));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn waiting_reason(db: &Connection) -> Result<&'static str> {
+    let pending = db
+        .prepare("SELECT 1 FROM cache_entries WHERE kind='pending'")?
+        .exists([])?;
+    Ok(if pending {
+        "waiting_for_upload"
+    } else {
+        WAITING_FOR_CACHE
+    })
 }
 
 /// What happened to a request for working space.
@@ -286,9 +323,13 @@ pub struct Cache<'a> {
     settings: &'a Settings,
 }
 
-/// Jobs that still need their cache files.
-const ACTIVE_KEYS: &str =
-    "SELECT work_key FROM media_jobs WHERE state IN ('queued','running') AND work_key IS NOT NULL";
+/// Pending outputs have no other durable copy. Shared input files remain
+/// pinned until the last job using that digest finishes.
+const EVICTABLE: &str = "kind <> 'pending'
+    AND (work_key IS NULL OR work_key NOT IN
+        (SELECT work_key FROM media_jobs WHERE state IN ('queued','running') AND work_key IS NOT NULL))
+    AND name NOT IN (SELECT 'inputs/' || input_hash FROM media_jobs
+        WHERE state IN ('queued','running') AND input_hash IS NOT NULL)";
 
 impl<'a> Cache<'a> {
     pub fn new(settings: &'a Settings) -> Self {
@@ -301,16 +342,20 @@ impl<'a> Cache<'a> {
 
     /// Where an entry is on disk. Names are generated by the worker.
     pub fn path(&self, name: &str) -> Result<PathBuf> {
-        if !entry_re().is_match(name) || name.contains("..") {
+        if let Some(key) = name.strip_prefix("objects/") {
+            MediaKey::stored(key)?;
+        } else if !entry_re().is_match(name) || name.contains("..") {
             return Err(Error::runtime("Invalid cache entry"));
         }
         Ok(self.dir().join(name))
     }
 
-    /// Bytes spoken for: every reservation in full, plus files outside one.
+    /// Charge the larger of each reservation and its indexed files, plus
+    /// unreserved files. An unusually large JPEG can exceed the estimate.
     pub fn used(db: &Connection) -> Result<u64> {
         let used: i64 = db.query_row(
-            "SELECT (SELECT coalesce(sum(bytes),0) FROM cache_reservations)
+            "SELECT (SELECT coalesce(sum(max(r.bytes, (SELECT coalesce(sum(c.bytes),0)
+                    FROM cache_entries c WHERE c.work_key=r.work_key))),0) FROM cache_reservations r)
                 + (SELECT coalesce(sum(bytes),0) FROM cache_entries WHERE work_key IS NULL
                     OR work_key NOT IN (SELECT work_key FROM cache_reservations))",
             [],
@@ -334,6 +379,10 @@ impl<'a> Cache<'a> {
         )?;
         // This job's own files move inside its reservation.
         let mut others = Self::used(db)?.saturating_sub(own.max(0) as u64);
+        let bytes = bytes.max(own.max(0) as u64);
+        if bytes > cap {
+            return Ok(Reservation::TooLarge);
+        }
         if others + bytes > cap {
             others = others.saturating_sub(self.evict(db, others + bytes - cap)?);
         }
@@ -353,6 +402,15 @@ impl<'a> Cache<'a> {
             "UPDATE cache_reservations SET bytes=? WHERE work_key=? AND bytes>?",
             params![bytes.max(1) as i64, work_key, bytes.max(1) as i64],
         )?;
+        Ok(())
+    }
+
+    /// Run in the staging transaction, before writing any additional bytes.
+    pub(crate) fn check_space(&self, db: &Connection) -> Result<()> {
+        let excess = Self::used(db)?.saturating_sub(self.settings.media_cache_max_bytes);
+        if excess > 0 && self.evict(db, excess)? < excess {
+            return Err(Error::archive(CACHE_TOO_SMALL));
+        }
         Ok(())
     }
 
@@ -387,6 +445,63 @@ impl<'a> Cache<'a> {
         Ok(())
     }
 
+    /// Record the destination copy inside the job reservation before writing
+    /// it. If the process dies before commit the unreferenced file is evictable.
+    pub(crate) fn stage_output(
+        &self,
+        db: &Connection,
+        key: &MediaKey,
+        bytes: u64,
+        work: &str,
+        now: f64,
+    ) -> Result<()> {
+        let name = format!("objects/{}", key.as_str());
+        if !Self::touch(db, &name, now)? {
+            self.record(db, &name, "staging", bytes, Some(work), now)?;
+        }
+        Ok(())
+    }
+
+    /// Commit the local copies and their upload obligation with the evidence.
+    pub(crate) fn queue_outputs(&self, db: &Connection, source: &str) -> Result<()> {
+        let mut stmt = db.prepare(
+            "SELECT id,key,bytes,state FROM media_objects WHERE root='media' AND id IN (
+                SELECT media_id FROM frames WHERE source_id=?1 UNION
+                SELECT media_id FROM source_media WHERE source_id=?1)",
+        )?;
+        let rows = stmt
+            .query_map([source], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        for (id, key, size, state) in rows {
+            let name = format!("objects/{key}");
+            let kind = if state == "remote" { "uploaded" } else { "pending" };
+            self.record(db, &name, kind, size as u64, None, now)?;
+            db.execute(
+                "UPDATE cache_entries SET kind=? WHERE name=?",
+                params![kind, name],
+            )?;
+            if state == "local" {
+                db.execute("UPDATE media_objects SET state='pending' WHERE id=?", [id])?;
+            }
+        }
+        Self::release_ended(db)?;
+        if Self::used(db)? > self.settings.media_cache_max_bytes {
+            return Err(Error::archive(CACHE_TOO_SMALL));
+        }
+        Ok(())
+    }
+
     /// Account for a file no job owns, evicting what no job needs to make
     /// room. False when the cache cannot hold it now. An entry of the same
     /// name is replaced.
@@ -408,8 +523,7 @@ impl<'a> Cache<'a> {
     /// Remove every crop cut from one stored image.
     pub fn forget_views(&self, db: &Connection, sha256: &str) -> Result<()> {
         let names: Vec<String> = {
-            let mut query =
-                db.prepare("SELECT name FROM cache_entries WHERE kind=? AND name LIKE ?")?;
+            let mut query = db.prepare("SELECT name FROM cache_entries WHERE kind=? AND name LIKE ?")?;
             query
                 .query_map(params![VIEW, format!("{VIEWS}/{sha256}-%")], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?
@@ -423,7 +537,9 @@ impl<'a> Cache<'a> {
     /// The recorded size of an entry, when there is one.
     pub fn recorded(db: &Connection, name: &str) -> Result<Option<u64>> {
         let bytes: Option<i64> = db
-            .query_row("SELECT bytes FROM cache_entries WHERE name=?", [name], |row| row.get(0))
+            .query_row("SELECT bytes FROM cache_entries WHERE name=?", [name], |row| {
+                row.get(0)
+            })
             .optional()?;
         Ok(bytes.map(|bytes| bytes.max(0) as u64))
     }
@@ -435,24 +551,30 @@ impl<'a> Cache<'a> {
 
     /// Remove an entry and its file or folder.
     pub fn forget(&self, db: &Connection, name: &str) -> Result<()> {
-        self.unlink(name);
+        self.unlink(name)?;
         db.execute("DELETE FROM cache_entries WHERE name=?", [name])?;
         Ok(())
     }
 
-    fn unlink(&self, name: &str) {
-        let Ok(path) = self.path(name) else {
-            return;
+    fn unlink(&self, name: &str) -> Result<()> {
+        let path = self.path(name)?;
+        let result = if let Some(key) = name.strip_prefix("objects/") {
+            let key = MediaKey::stored(key)?;
+            let (mut folders, file) = key.parts();
+            folders.insert(0, "objects");
+            confined::remove(&self.dir(), &folders, file)
+        } else if let Some((folder @ ("inputs" | "views"), file)) = name.split_once('/') {
+            confined::remove(&self.dir(), &[folder], file)
+        } else {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+                Ok(_) => std::fs::remove_file(&path),
+                Err(error) => Err(error),
+            }
         };
-        // Neither call follows a link at the end of the path.
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-            Ok(_) => {
-                let _ = std::fs::remove_file(&path);
-            }
-            Err(_) => {}
+        match result {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(unavailable(error)),
+            _ => Ok(()),
         }
     }
 
@@ -462,7 +584,7 @@ impl<'a> Cache<'a> {
         let victims: Vec<(String, i64)> = {
             let mut query = db.prepare(&format!(
                 "SELECT name,bytes FROM cache_entries
-                 WHERE work_key IS NULL OR work_key NOT IN ({ACTIVE_KEYS}) ORDER BY used,name"
+                 WHERE {EVICTABLE} ORDER BY used,name"
             ))?;
             query
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -489,7 +611,7 @@ impl<'a> Cache<'a> {
         let stale: Vec<String> = {
             let mut query = db.prepare(&format!(
                 "SELECT name FROM cache_entries WHERE used<=?
-                 AND (work_key IS NULL OR work_key NOT IN ({ACTIVE_KEYS}))"
+                 AND kind <> 'partial' AND {EVICTABLE}"
             ))?;
             query
                 .query_map([before], |row| row.get(0))?
@@ -504,13 +626,7 @@ impl<'a> Cache<'a> {
 
 /// Register a stored object, or find the one already stored under its key.
 /// Objects are shared by content, so a second reference adds no row.
-pub fn register(
-    db: &Connection,
-    key: &MediaKey,
-    kind: Kind,
-    bytes: u64,
-    created: &str,
-) -> Result<i64> {
+pub fn register(db: &Connection, key: &MediaKey, kind: Kind, bytes: u64, created: &str) -> Result<i64> {
     // A reference arriving now cancels a deletion queued for the same file.
     db.execute(
         "DELETE FROM media_deletions WHERE root='media' AND key=?",
@@ -547,6 +663,9 @@ pub fn purge_deleted(
     cache: &Cache<'_>,
     limit: usize,
 ) -> Result<usize> {
+    if cache.settings.remote_media.is_some() || cache.settings.media_root.is_none() {
+        return Ok(0);
+    }
     let queued: Vec<(i64, String)> = {
         let mut query = db.prepare(
             "SELECT d.id,d.key FROM media_deletions d WHERE d.root='media' AND d.state='local'
@@ -600,7 +719,7 @@ pub fn purge(store: &crate::db::Store) -> Result<usize> {
 }
 
 #[cfg(unix)]
-mod confined {
+pub(crate) mod confined {
     //! `openat` traversal from the root, never following a link.
     use std::ffi::CString;
     use std::fs::File;
@@ -617,7 +736,10 @@ mod confined {
         let root = c(root.as_os_str().as_bytes())?;
         // SAFETY: every descriptor is checked and owned before the next call.
         unsafe {
-            let fd = libc::open(root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+            let fd = libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            );
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -697,7 +819,15 @@ mod confined {
             file.flush()?;
             file.sync_all()?;
             // SAFETY: both names are in the directory held open above.
-            if unsafe { libc::renameat(dir.as_raw_fd(), partial.as_ptr(), dir.as_raw_fd(), target.as_ptr()) } != 0 {
+            if unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    partial.as_ptr(),
+                    dir.as_raw_fd(),
+                    target.as_ptr(),
+                )
+            } != 0
+            {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -721,7 +851,7 @@ mod confined {
 }
 
 #[cfg(not(unix))]
-mod confined {
+pub(crate) mod confined {
     //! Path-based traversal that refuses links and reparse points at every step.
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};

@@ -23,6 +23,8 @@ pub(crate) mod chunks;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub mod download_errors;
 pub mod frames;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod inputs;
 pub mod ledger;
 pub mod ocr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -113,8 +115,17 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled THEN w.downloaded_bytes END downloaded_bytes,\
         CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.cpu_seconds END cpu_seconds,\
         CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.wall_seconds END wall_seconds,\
-        CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.stored_bytes END stored_bytes \
+        CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.stored_bytes END stored_bytes,\
+        CASE WHEN NOT s.cancelled THEN w.transfer_done END transfer_done,\
+        CASE WHEN NOT s.cancelled THEN w.transfer_total END transfer_total \
     FROM job_subscribers s JOIN media_jobs w ON w.id=s.work_id)";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transfer {
+    pub phase: String,
+    pub bytes_done: i64,
+    pub bytes_total: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
@@ -155,8 +166,11 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<String>,
     /// Why a queued job has not started, when the worker knows a reason.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub waiting: Option<String>,
+    /// Progress of a remote input transfer, once the worker has claimed the job.
+    #[serde(default)]
+    pub transfer: Option<Transfer>,
     /// The second job of a submission with `analysis="both"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_job: Option<Box<Job>>,
@@ -228,6 +242,14 @@ fn progress(
     )
 }
 
+/// Distinct from the colon-separated identity of a local file. The storage
+/// address and credentials never participate in a job's identity.
+#[derive(Serialize, Deserialize)]
+struct RemoteIdentity {
+    bytes: u64,
+    etag: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct JobInput {
     video: String,
@@ -251,6 +273,15 @@ const INPUT_SQL: &str = "SELECT video,input_kind,identity,language,file,origin,w
      analysis='visual',image_cap FROM media_jobs";
 
 impl JobInput {
+    fn remote(&self) -> Result<Option<RemoteIdentity>> {
+        if self.input_kind == "local" && self.identity.starts_with('{') {
+            return serde_json::from_str(&self.identity)
+                .map(Some)
+                .map_err(|_| Error::archive("Invalid remote input identity"));
+        }
+        Ok(None)
+    }
+
     fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Self, Option<String>)> {
         Ok((
             Self {
@@ -295,9 +326,10 @@ impl Jobs {
             let now = now_unix();
             db.execute(
                 "UPDATE media_jobs SET state='failed',lease=NULL,\
-                 error=CASE WHEN deadline<=? THEN 'Runtime limit exceeded' ELSE 'Worker interrupted' END \
-                 WHERE state='running' AND (lease_until<=? OR deadline<=?)",
-                rusqlite::params![now, now, now],
+                 error=CASE WHEN deadline<=?1 AND transfer_done<transfer_total THEN 'Storage unreachable' \
+                    WHEN deadline<=?1 THEN 'Runtime limit exceeded' ELSE 'Worker interrupted' END \
+                 WHERE state='running' AND (lease_until<=?1 OR deadline<=?1)",
+                [now],
             )?;
             db.execute(
                 "DELETE FROM job_chunks WHERE created<=?",
@@ -310,6 +342,7 @@ impl Jobs {
             // same way, before and after whatever this call changes.
             ledger::release_ended(&db)?;
             let value = f(&db)?;
+            Cache::release_ended(&db)?;
             ledger::release_ended(&db)?;
             Ok(value)
         })();
@@ -370,6 +403,12 @@ impl Jobs {
             device: r.get(17)?,
             analysis: visual.then(|| "visual".to_owned()),
             waiting: r.get(19)?,
+            transfer: r.get::<_, Option<i64>>(28)?.zip(r.get(29)?)
+                .map(|(bytes_done, bytes_total)| Transfer {
+                    phase: "download".into(),
+                    bytes_done,
+                    bytes_total,
+                }),
             visual_job: None,
             downloaded_bytes: r.get(24)?,
             cpu_seconds: r.get(25)?,
@@ -394,9 +433,24 @@ impl Jobs {
         ledger::estimate(db, &self.store.settings, video, &added)
     }
 
-    /// Working space a visual job is promised before it starts.
+    /// Space for staging and, for remote media, a second copy awaiting upload.
     pub(crate) fn cache_need(&self, image_cap: Option<i64>) -> u64 {
-        image_cap.unwrap_or(IMAGE_CAP).clamp(1, IMAGE_CAP) as u64 * STAGE_BYTES_PER_IMAGE
+        let stage = image_cap.unwrap_or(IMAGE_CAP).clamp(1, IMAGE_CAP) as u64 * STAGE_BYTES_PER_IMAGE;
+        if self.store.settings.remote_media.is_some() {
+            stage * 2
+        } else {
+            stage
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn video_need(&self, bytes: u64) -> u64 {
+        let s = &self.store.settings;
+        if s.keep_video && s.remote_media.is_some() {
+            bytes * 2
+        } else {
+            bytes
+        }
     }
 
     fn work_key(&self, req: &JobInput) -> Result<String> {
@@ -462,7 +516,7 @@ impl Jobs {
         )?;
         db.execute(
             "UPDATE media_jobs SET state='cancelled',lease=NULL,file=NULL,identity=NULL,\
-             origin=NULL,work_key=NULL,error=NULL \
+             origin=NULL,work_key=NULL,error=NULL,input_hash=NULL,transfer_done=NULL,transfer_total=NULL \
              WHERE id=? AND NOT EXISTS (SELECT 1 FROM job_subscribers WHERE work_id=? AND cancelled=0)",
             rusqlite::params![work_id, work_id],
         )?;
@@ -545,6 +599,14 @@ impl Jobs {
                     download_day,
                 ],
             )?;
+            if let Some(remote) = req.remote()? {
+                db.execute(
+                    "UPDATE media_jobs SET transfer_total=?1,input_hash=(
+                         SELECT sha256 FROM import_hashes WHERE key=?2 AND etag=?3 AND bytes=?1
+                     ) WHERE id=?4",
+                    rusqlite::params![remote.bytes as i64, req.file, remote.etag, wid],
+                )?;
+            }
             wid
         };
 
@@ -567,7 +629,7 @@ impl Jobs {
         Self::get_job(db, &job_id)
     }
 
-    /// Queue a local recording for speech recognition.
+    /// Queue an authorized recording for speech recognition.
     pub fn submit(
         &self,
         video: &str,
@@ -579,7 +641,7 @@ impl Jobs {
         self.submit_analysis(video, file, origin, language, priority, Analysis::Speech, None)
     }
 
-    /// Queue a local recording for speech recognition, for visual sampling, or
+    /// Queue an authorized recording for speech recognition, for visual sampling, or
     /// for both as two jobs that run and retry on their own.
     pub fn submit_analysis(
         &self,
@@ -619,7 +681,7 @@ impl Jobs {
                     "language applies to speech. Leave it out for analysis=visual",
                 ));
             }
-            if s.media_root.is_none() {
+            if !s.has_media_root() {
                 return Err(Error::validation(MEDIA_ROOT_REQUIRED));
             }
             if !VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
@@ -636,28 +698,41 @@ impl Jobs {
                 "Files under url-audio belong to transcribe_url and cannot be submitted",
             ));
         }
-        let input = |visual: bool| -> Result<JobInput> {
-            let limit = if visual {
-                usize::try_from(s.max_video_bytes).unwrap_or(usize::MAX)
-            } else {
-                s.max_media_bytes
-            };
-            let media = open_import(s.import_root.as_deref(), file, limit)?;
-            Ok(JobInput {
-                video: v.clone(),
-                input_kind: "local".into(),
-                identity: file_identity(&media)?,
-                language: if visual { None } else { meta.language.clone() },
-                file: Some(file.to_string()),
-                origin: Some(meta.origin.clone()),
-                no_expiry: false,
-                visual,
-                image_cap: max_images.filter(|_| visual),
-            })
+        if !(0..=10).contains(&priority) {
+            return Err(Error::validation("Priority must be between 0 and 10"));
+        }
+        // Check a combined submission once, before taking the database lock.
+        let limit = match analysis {
+            Analysis::Speech => s.max_media_bytes as u64,
+            Analysis::Visual => s.max_video_bytes,
+            Analysis::Both => s.max_video_bytes.min(s.max_media_bytes as u64),
+        };
+        let identity = if let Some(root) = &s.remote_import {
+            crate::config::validate_remote_key(file)?;
+            let (bytes, etag) = crate::storage::head(root, file)?;
+            if bytes == 0 || bytes > limit {
+                return Err(Error::validation("Expected a nonempty media file within configured size limits"));
+            }
+            serde_json::to_string(&RemoteIdentity { bytes, etag })
+                .map_err(|_| Error::runtime("Cannot identify remote input"))?
+        } else {
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            file_identity(&open_import(s.import_root.as_deref(), file, limit)?)?
+        };
+        let input = |visual: bool| JobInput {
+            video: v.clone(),
+            input_kind: "local".into(),
+            identity: identity.clone(),
+            language: if visual { None } else { meta.language.clone() },
+            file: Some(file.to_string()),
+            origin: Some(meta.origin.clone()),
+            no_expiry: false,
+            visual,
+            image_cap: max_images.filter(|_| visual),
         };
         // Both inputs are checked before either job is queued.
-        let speech = (analysis != Analysis::Visual).then(|| input(false)).transpose()?;
-        let visual = (analysis != Analysis::Speech).then(|| input(true)).transpose()?;
+        let speech = (analysis != Analysis::Visual).then(|| input(false));
+        let visual = (analysis != Analysis::Speech).then(|| input(true));
         self.with_tx(|db| {
             let visual = visual
                 .as_ref()
@@ -729,6 +804,9 @@ impl Jobs {
         if !s.allow_url_audio {
             return Err(Error::validation(URL_AUDIO_DISABLED));
         }
+        if s.remote_import.is_some() {
+            return Err(Error::validation("URL audio requires a local IMPORT_ROOT"));
+        }
         if s.import_root.is_none() {
             return Err(Error::validation(
                 "URL audio needs IMPORT_ROOT. The worker stores downloads in its url-audio directory",
@@ -768,7 +846,7 @@ impl Jobs {
         if !s.allow_url_video {
             return Err(Error::validation(URL_VIDEO_DISABLED));
         }
-        if s.media_root.is_none() {
+        if !s.has_media_root() {
             return Err(Error::validation(MEDIA_ROOT_REQUIRED));
         }
         if max_images.is_some_and(|cap| !(1..=IMAGE_CAP).contains(&cap)) {
@@ -856,7 +934,10 @@ impl Jobs {
             if input.input_kind == "url_video" && !self.store.settings.allow_url_video {
                 return Err(Error::validation(URL_VIDEO_DISABLED));
             }
-            if input.visual && self.store.settings.media_root.is_none() {
+            if input.input_kind == "url_audio" && self.store.settings.remote_import.is_some() {
+                return Err(Error::validation("URL audio requires a local IMPORT_ROOT"));
+            }
+            if input.visual && !self.store.settings.has_media_root() {
                 return Err(Error::validation(MEDIA_ROOT_REQUIRED));
             }
             if input.visual {

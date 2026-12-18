@@ -1,4 +1,4 @@
-//! Samples the picture of a local video inside a worker attempt.
+//! Samples a pinned video descriptor inside a worker attempt.
 //!
 //! FFmpeg reads the pinned descriptor twice. The first run lists packets
 //! without opening a decoder. The second decodes one stretch of the recording
@@ -624,17 +624,23 @@ impl Jobs {
         };
         super::worker::limit_memory(s)?;
         let limit = usize::try_from(s.max_video_bytes).unwrap_or(usize::MAX);
-        let mut media = match &download {
-            Some(found) => url_video::open(s, &key, found).inspect_err(|_| self.discard_video(&key))?,
-            None => open_import(
+        let (mut media, verified_hash) = if let Some(found) = &download {
+            let file = url_video::open(s, &key, found).inspect_err(|_| self.discard_video(&key))?;
+            (file, None)
+        } else if let Some(remote) = job.remote()? {
+            let (file, hash) = self.fetch_input(lease, &job, &key, &remote)?;
+            (file, Some(hash))
+        } else {
+            let file = open_import(
                 s.import_root.as_deref(),
                 job.file.as_deref().unwrap_or_default(),
                 limit,
             )
-            .map_err(|_| Error::archive(UNAVAILABLE))?,
+            .map_err(|_| Error::archive(UNAVAILABLE))?;
+            (file, None)
         };
         let identity = file_identity(&media)?;
-        if download.is_none() && identity != job.identity {
+        if download.is_none() && verified_hash.is_none() && identity != job.identity {
             return Err(Error::archive(CHANGED));
         }
         let unchanged = |media: &File| -> Result<()> {
@@ -643,9 +649,13 @@ impl Jobs {
             }
             Ok(())
         };
-        let mut digest = Sha256::new();
-        io::copy(&mut media, &mut digest).map_err(|_| Error::archive(UNREADABLE))?;
-        let file_sha256 = hex::encode(digest.finalize());
+        let file_sha256 = if let Some(hash) = verified_hash {
+            hash
+        } else {
+            let mut digest = Sha256::new();
+            io::copy(&mut media, &mut digest).map_err(|_| Error::archive(UNREADABLE))?;
+            hex::encode(digest.finalize())
+        };
         let file_bytes = media.metadata().map_err(|_| Error::archive(UNREADABLE))?.len();
         if download.is_none() {
             let kept: bool = self.with_tx(|db| {
@@ -680,7 +690,9 @@ impl Jobs {
                 return Err(Error::archive(url_video::MISMATCH));
             }
             // The file has its real size now. The rest of what was held for it is free.
-            self.with_tx(|db| Cache::shrink(db, &key, self.cache_need(image_cap) + file_bytes))?;
+            self.with_tx(|db| {
+                Cache::shrink(db, &key, self.cache_need(image_cap) + self.video_need(file_bytes))
+            })?;
         }
         if !(duration > 0.0 && duration <= s.max_media_seconds as f64) {
             if download.is_some() {
@@ -727,7 +739,7 @@ impl Jobs {
             dir: cache.path(&stage_name)?,
             name: stage_name,
         };
-        let reserved = self.cache_need(image_cap);
+        let reserved = cap as u64 * super::STAGE_BYTES_PER_IMAGE;
         let mut progress = self.with_tx(|db| {
             db.execute(
                 "DELETE FROM job_chunks WHERE work_key=? AND plan<>?",
@@ -801,6 +813,10 @@ impl Jobs {
             // Files of images that leave the selection go only once the new
             // state is saved, so a retry never resumes from a state without its files.
             let mut dropped: BTreeSet<String> = BTreeSet::new();
+            let mut selected = Vec::new();
+            let mut stored = BTreeSet::new();
+            let previous: u64 = progress.selector.kept.iter()
+                .filter(|kept| stored.insert(kept.sha256.clone())).map(|kept| kept.bytes).sum();
             // First the times, and identical neighbours out before anything reads them.
             let mut samples: Vec<(Jpeg, String, f64, usize, f64)> = Vec::new();
             for (position, (image, stamp)) in stretch.images.into_iter().zip(&stretch.stamps).enumerate() {
@@ -844,11 +860,7 @@ impl Jobs {
                     continue;
                 };
                 progress.last_signature = Some(hex::encode(signature));
-                if progress.selector.takes(reason) {
-                    stage
-                        .write(&sha256, &image.bytes)
-                        .map_err(|_| Error::archive(VISUAL_FAILED))?;
-                }
+                let take = progress.selector.takes(reason);
                 let kept = Kept {
                     time,
                     sha256,
@@ -857,12 +869,29 @@ impl Jobs {
                     height: image.height,
                     reason,
                 };
+                if take {
+                    selected.push((kept.sha256.clone(), image.bytes));
+                }
                 dropped.extend(progress.selector.offer(kept).into_iter().map(|kept| kept.sha256));
             }
             progress.done = index + 1;
             let snapshot = serde_json::to_string(&progress).map_err(|_| Error::archive(VISUAL_FAILED))?;
             let covered = (progress.done as f64 * STRETCH_SECONDS).min(duration);
-            let staged: u64 = progress.selector.kept.iter().map(|kept| kept.bytes).sum();
+            let mut needed = BTreeSet::new();
+            let staged: u64 = progress.selector.kept.iter()
+                .filter(|kept| needed.insert(kept.sha256.as_str())).map(|kept| kept.bytes).sum();
+            selected.retain(|(hash, _)| needed.contains(hash.as_str()) && stored.insert(hash.clone()));
+            let peak = previous + selected.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
+            self.with_tx(|db| {
+                if !db.prepare("SELECT 1 FROM media_jobs WHERE state='running' AND lease=?")?.exists([lease])? {
+                    return Err(Error::runtime(INACTIVE));
+                }
+                cache.record(db, &stage.name, "stage", peak, Some(&key), now_unix())?;
+                cache.check_space(db)
+            })?;
+            for (hash, data) in selected {
+                stage.write(&hash, &data).map_err(|_| Error::archive(VISUAL_FAILED))?;
+            }
             self.with_tx(|db| {
                 let now = now_unix();
                 let changed = db.execute(
@@ -890,7 +919,6 @@ impl Jobs {
                 cache.record(db, &stage.name, "stage", staged.max(1), Some(&key), now)?;
                 Ok(())
             })?;
-            let needed: BTreeSet<&str> = progress.selector.kept.iter().map(|kept| kept.sha256.as_str()).collect();
             for sha256 in dropped.iter().filter(|sha256| !needed.contains(sha256.as_str())) {
                 let _ = fs::remove_file(stage.path(sha256));
             }
@@ -967,9 +995,19 @@ impl Jobs {
             let mut seen = BTreeSet::new();
             for frame in frames.iter().filter(|frame| seen.insert(frame.sha256.as_str())) {
                 let image = MediaKey::content(Kind::Frame, &frame.sha256)?;
+                if s.remote_media.is_some() {
+                    cache.stage_output(db, &image, frame.bytes, &key, now_unix())?;
+                }
                 if !known.exists([image.as_str()])? {
                     adding += frame.bytes;
                 }
+            }
+            if keeps_video && s.remote_media.is_some() {
+                let video = MediaKey::content(Kind::Video, &file_sha256)?;
+                cache.stage_output(db, &video, file_bytes, &key, now_unix())?;
+            }
+            if s.remote_media.is_some() {
+                cache.check_space(db)?;
             }
             if keeps_video && !known.exists([MediaKey::content(Kind::Video, &file_sha256)?.as_str()])? {
                 adding += file_bytes;

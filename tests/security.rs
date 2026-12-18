@@ -950,6 +950,27 @@ mod workspace_upgrade {
     }
 
     #[test]
+    fn schema16_upgrade_preserves_media_and_rolls_back_on_conflict() {
+        let db = schema15();
+        db.execute_batch(include_str!("../src/db/schema16.sql")).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version=16;
+             INSERT INTO media_objects(root,key,sha256,bytes,kind,created)
+                 VALUES('media','frame','digest',42,'frame','then');
+             CREATE TABLE media_transfers(unrelated);",
+        ).unwrap();
+        assert!(migrate(&db).is_err());
+        assert_eq!(version(&db), 16);
+        assert!(db.prepare("SELECT transfer_done FROM media_jobs").is_err());
+        let before = rows(&db, "media_objects", "id,root,key,sha256,bytes,kind,state,created");
+        db.execute("DROP TABLE media_transfers", []).unwrap();
+        migrate(&db).unwrap();
+        assert_eq!(version(&db), 17);
+        assert_eq!(before, rows(&db, "media_objects", "id,root,key,sha256,bytes,kind,state,created"));
+        assert!(db.prepare("SELECT transfer_done,transfer_total,input_hash FROM media_jobs").is_ok());
+    }
+
+    #[test]
     fn schema15_upgrade_adds_media_tables_beside_unchanged_evidence_and_jobs() {
         let db = schema15();
         let kept = [
@@ -969,7 +990,7 @@ mod workspace_upgrade {
         assert_eq!(before[1].len(), 2);
         migrate(&db).unwrap();
         migrate(&db).unwrap();
-        assert_eq!(version(&db), 16);
+        assert_eq!(version(&db), 17);
         let after: Vec<_> = kept.iter().map(|(table, columns)| rows(&db, table, columns)).collect();
         assert_eq!(before, after);
         // The index still finds each passage under its unchanged citation ordinal.
@@ -1118,7 +1139,7 @@ mod workspace_upgrade {
             assert_eq!(triggers, 0);
             db.execute("DROP TABLE worker_locks", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 16);
+            assert_eq!(version(&db), 17);
         }
     }
 
@@ -1138,10 +1159,10 @@ mod workspace_upgrade {
         // refuse a schema 16 database in these words.
         let db = schema15();
         migrate(&db).unwrap();
-        db.execute_batch("PRAGMA user_version=17;").unwrap();
+        db.execute_batch("PRAGMA user_version=18;").unwrap();
         let error = migrate(&db).unwrap_err().to_string();
-        assert_eq!(error, "database schema 17 is newer than this binary supports (16)");
-        assert_eq!(version(&db), 17);
+        assert_eq!(error, "database schema 18 is newer than this binary supports (17)");
+        assert_eq!(version(&db), 18);
     }
 
     #[test]
@@ -1151,7 +1172,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=16
+                "SELECT (SELECT user_version FROM pragma_user_version)=17
              AND NOT EXISTS (SELECT 1 FROM passage_flags)
              AND NOT EXISTS (SELECT 1 FROM job_chunks)
              AND EXISTS (SELECT 1 FROM speaker_labels WHERE source_id='original' AND speaker='Fictional')
@@ -1210,7 +1231,7 @@ mod workspace_upgrade {
             assert_eq!(passages, 1);
             db.execute("DROP TABLE passage_flags", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 16);
+            assert_eq!(version(&db), 17);
         }
     }
 
@@ -1236,7 +1257,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=16
+                "SELECT (SELECT user_version FROM pragma_user_version)=17
              AND NOT EXISTS (SELECT 1 FROM speaker_labels)
              AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
                  spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7)
@@ -1289,7 +1310,7 @@ mod workspace_upgrade {
             assert_eq!(passages, 1);
             db.execute("DROP TABLE speaker_labels", []).unwrap();
             migrate(&db).unwrap();
-            assert_eq!(version(&db), 16);
+            assert_eq!(version(&db), 17);
         }
     }
 
@@ -1309,7 +1330,7 @@ mod workspace_upgrade {
         migrate(&db).unwrap();
         let upgraded: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=16
+                "SELECT (SELECT user_version FROM pragma_user_version)=17
              AND NOT EXISTS (SELECT 1 FROM speaker_labels)
              AND EXISTS (SELECT 1 FROM discovery_quota WHERE provider='youtube' AND
                  spent=7 AND budget=45 AND retry_at=1234 AND units_spent=7 AND unit_budget IS NULL)
@@ -1357,7 +1378,7 @@ mod workspace_upgrade {
             "DROP TRIGGER IF EXISTS unindex_note;
              CREATE TRIGGER remove_frame_findings_too BEFORE DELETE ON sources BEGIN SELECT 1; END",
         ] {
-            for version in [12, 13, 14, 15, 16] {
+            for version in [12, 13, 14, 15, 16, 17] {
                 let db = match version {
                     12 => schema12(),
                     13 => schema13(),
@@ -1365,6 +1386,9 @@ mod workspace_upgrade {
                     _ => schema15(),
                 };
                 if version == 16 {
+                    db.execute_batch(include_str!("../src/db/schema16.sql")).unwrap();
+                    db.pragma_update(None, "user_version", 16).unwrap();
+                } else if version == 17 {
                     migrate(&db).unwrap();
                 }
                 db.execute_batch(ddl).unwrap();
@@ -2397,6 +2421,8 @@ mod url_media_proxy {
                 .env("PATH", self.dir.path().join("bin"))
                 .env("EVIDENCE_DB", &self.app.settings.evidence_db)
                 .env("IMPORT_ROOT", self.dir.path())
+                .env("MEDIA_ROOT_SECRET_ACCESS_KEY","synthetic-storage-secret")
+                .env("IMPORT_ROOT_ACCESS_KEY_ID","synthetic-storage-id")
                 .env("WHISPER_MODEL", &self.app.settings.whisper_model)
                 .env("JOB_TIMEOUT", "30")
                 .args(["worker", "--once"]);
@@ -2510,7 +2536,7 @@ mod url_media_proxy {
         assert!(argv.contains(&"--no-plugin-dirs".to_owned()));
         // The downloader still gets PATH and nothing else of the operator's.
         let env = std::fs::read_to_string(rig.dir.path().join("bin/env")).unwrap();
-        for name in ["URL_MEDIA_PROXY", "ALL_PROXY", "HTTPS_PROXY", "EVIDENCE_DB", "JOB_LEASE"] {
+        for name in ["URL_MEDIA_PROXY", "ALL_PROXY", "HTTPS_PROXY", "EVIDENCE_DB", "JOB_LEASE", "MEDIA_ROOT_SECRET_ACCESS_KEY", "IMPORT_ROOT_ACCESS_KEY_ID", "synthetic-storage"] {
             assert!(!env.contains(name), "{name} reached the downloader");
         }
 
@@ -3108,6 +3134,9 @@ mod media_storage {
             "/etc/passwd",
             &format!("frames/{}/{hash}.jpg/..", &hash[..2]),
             &format!("frames/zz/{hash}.jpg"),
+            &format!("frames/00/{}.jpg", "ab".repeat(32)),
+            &format!("frames/{}/{hash}.bin", &hash[..2]),
+            &format!("video/{}/{hash}.jpg", &hash[..2]),
             &format!("other/{}/{hash}.jpg", &hash[..2]),
             &format!("frames/{}/{hash}.png", &hash[..2]),
             "demo.mp4",
@@ -3246,6 +3275,25 @@ mod media_storage {
         let app = Investigator::new(without).unwrap();
         let retried = call_tool(&app, None, "retry_job", json!({"job_id": id}).as_object().unwrap());
         assert_eq!(retried["content"][0]["text"], json!(MEDIA_ROOT_REQUIRED));
+    }
+
+    #[test]
+    fn staging_beyond_an_estimate_cannot_hide_bytes_from_another_worker() {
+        let rig = rig();
+        let mut settings = rig.settings.clone();
+        settings.media_cache_max_bytes = GIB;
+        let store = Store::open(None, settings).unwrap();
+        let db = store.connect().unwrap();
+        let cache = Cache::new(&store.settings);
+        db.execute(
+            "INSERT INTO media_jobs(id,video,state,created,work_key,lease_until,deadline,analysis)
+             VALUES('r','abcdefghijk','running',1,'key-r',9e12,9e12,'visual')", [],
+        ).unwrap();
+        assert_eq!(cache.reserve(&db, "key-r", GIB / 2, 1.0).unwrap(), Reservation::Reserved);
+        cache.record(&db, "stage/r", "stage", GIB - 1, Some("key-r"), 1.0).unwrap();
+        assert_eq!(Cache::used(&db).unwrap(), GIB - 1);
+        assert_eq!(cache.reserve(&db, "other", 2, 1.0).unwrap(), Reservation::Waiting);
+        assert_eq!(cache.reserve(&db, "other", 1, 1.0).unwrap(), Reservation::Reserved);
     }
 
     #[test]
@@ -3549,6 +3597,8 @@ printf '%s\n' "$header" > "$0.header.$n"
             let result = Command::new(env!("CARGO_BIN_EXE_yt-investigator"))
                 .env_clear()
                 .env("YOUTUBE_API_KEY", "synthetic-sentinel")
+                .env("IMPORT_ROOT_SECRET_ACCESS_KEY","synthetic-sentinel")
+                .env("MEDIA_ROOT_PASSWORD","synthetic-sentinel")
                 .env("URL_MEDIA_PROXY", "socks5h://127.0.0.1:9")
                 .env("PATH", root.join("tools"))
                 .env("IMPORT_ROOT", root.join("imports"))
@@ -5272,5 +5322,276 @@ mod mismatches {
             assert!(!role_tools(role).contains("find_mismatches"), "{role:?}");
         }
         assert!(role_tools(Role::Investigator).contains("find_mismatches"));
+    }
+}
+
+mod storage_security {
+    use super::*;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use std::sync::Mutex;
+
+    fn cli(dir: &TempDir, port: u16) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_yt-investigator"));
+        command
+            .env_clear()
+            .env("EVIDENCE_DB", dir.path().join("index.db"))
+            .env("YOUTUBE_PROVIDER", "fixture")
+            .env("AUDIT_CALLS", "1")
+            .env("IMPORT_ROOT", "s3://operator-bucket/safe%20prefix")
+            .env("IMPORT_ROOT_ACCESS_KEY_ID", "synthetic-access")
+            .env("IMPORT_ROOT_SECRET_ACCESS_KEY", "synthetic-secret")
+            .env(
+                "IMPORT_ROOT_S3_ENDPOINT",
+                format!("http://127.0.0.1:{port}"),
+            )
+            .env("IMPORT_ROOT_ALLOW_HTTP", "1");
+        // Winsock resolves its provider DLLs relative to SystemRoot. Preserve
+        // that OS setting while excluding user credentials and proxy settings.
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        command
+    }
+
+    #[test]
+    fn only_a_signed_head_inside_the_prefix_and_no_proxy_or_redirect() {
+        let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        trap.set_nonblocking(true).unwrap();
+        let other = format!("http://{}", trap.local_addr().unwrap());
+        let target = other.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        let port = serve(axum::Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap| {
+                let target = target.clone();
+                let requests = requests.clone();
+                async move {
+                    let signed = headers
+                        .get("authorization")
+                        .and_then(|h| h.to_str().ok())
+                        .is_some_and(|s| {
+                            s.starts_with("AWS4-HMAC-SHA256 Credential=synthetic-access/")
+                                && s.contains("Signature=")
+                        });
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push((method, uri.to_string(), signed));
+                    let status = if uri.path().ends_with("redirect.wav") {
+                        StatusCode::TEMPORARY_REDIRECT
+                    } else {
+                        StatusCode::OK
+                    };
+                    (
+                        status,
+                        [
+                            ("location", target),
+                            ("etag", "\"v1\"".into()),
+                            ("content-length", "12".into()),
+                        ],
+                    )
+                }
+            },
+        ));
+        let dir = TempDir::new().unwrap();
+        for (file, ok) in [
+            ("../hidden.wav", false),
+            ("a/./b.wav", false),
+            ("a//b.wav", false),
+            ("a\\b.wav", false),
+            ("redirect.wav", false),
+            ("a/%2e%2e/?# file.wav", true),
+        ] {
+            let result = cli(&dir, port)
+                .env("HTTP_PROXY", &other)
+                .env("HTTPS_PROXY", &other)
+                .env("ALL_PROXY", &other)
+                .env("NO_PROXY", "")
+                .args(["submit-job", "abcdefghijk", file, "--origin", "synthetic"])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), ok, "{file}");
+            for output in [result.stdout, result.stderr] {
+                assert_clean(&output, port);
+            }
+        }
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|(m, _, signed)| *m == Method::HEAD && *signed)
+        );
+        assert_eq!(
+            requests[1].1,
+            "/operator-bucket/safe%20prefix/a/%252e%252e/%3F%23%20file.wav"
+        );
+        assert_eq!(
+            trap.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        for args in [
+            vec!["diagnostics", "{}"],
+            vec!["jobs"],
+            vec!["events", "{}"],
+        ] {
+            let output = cli(&dir, port).args(args).output().unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            assert_clean(&output.stdout, port);
+            assert_clean(&output.stderr, port);
+        }
+        let db = std::fs::read(dir.path().join("index.db")).unwrap();
+        assert_clean(&db, port);
+    }
+
+    fn assert_clean(bytes: &[u8], port: u16) {
+        let text = String::from_utf8_lossy(bytes);
+        for token in [
+            "synthetic-access",
+            "synthetic-secret",
+            "operator-bucket",
+            "safe%20prefix",
+            &format!("127.0.0.1:{port}"),
+            "private-response",
+        ] {
+            assert!(
+                !text.contains(token),
+                "storage configuration or remote content leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn webdav_refuses_login_errors_and_never_redirects_basic_credentials() {
+        let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        trap.set_nonblocking(true).unwrap();
+        let other = format!("http://{}", trap.local_addr().unwrap());
+        let dir = TempDir::new().unwrap();
+        for (code, message) in [(401, "Storage access denied"), (307, "Storage unreachable")] {
+            let target = other.clone();
+            let port = serve(axum::Router::new().fallback(move |headers: HeaderMap| {
+                let target = target.clone();
+                async move {
+                    use base64::Engine;
+                    let encoded = base64::engine::general_purpose::STANDARD.encode("synthetic-access:synthetic-secret");
+                    assert_eq!(headers["authorization"], format!("Basic {encoded}"));
+                    (StatusCode::from_u16(code).unwrap(), [("location", target)], "private-response")
+                }
+            }));
+            let output = cli(&dir, port)
+                .env("IMPORT_ROOT", format!("webdav+http://127.0.0.1:{port}/safe%20prefix"))
+                .env("IMPORT_ROOT_USERNAME", "synthetic-access")
+                .env("IMPORT_ROOT_PASSWORD", "synthetic-secret")
+                .env("ALL_PROXY", &other)
+                .env("HTTP_PROXY", &other)
+                .env("NO_PROXY", "")
+                .args(["storage", "check"]).output().unwrap();
+            assert_clean(&output.stdout, port);
+            assert_clean(&output.stderr, port);
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["import"]["error"], message);
+            assert_eq!(trap.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+
+    #[test]
+    fn storage_check_never_writes_to_imports_and_probes_multipart_on_media() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        let port = serve(axum::Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap| {
+                let requests = requests.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    requests.lock().unwrap().push((method.clone(), uri.to_string()));
+                    match method {
+                        Method::HEAD => [("content-length", "16"), ("etag", "\"v1\"")].into_response(),
+                        Method::GET => {
+                            assert_eq!(headers["range"], "bytes=1-1");
+                            (StatusCode::PARTIAL_CONTENT, [("content-range", "bytes 1-1/16"),
+                                ("etag", "\"v1\"")], "i").into_response()
+                        }
+                        Method::POST => "<InitiateMultipartUploadResult><UploadId>private-response</UploadId></InitiateMultipartUploadResult>".into_response(),
+                        _ => StatusCode::NO_CONTENT.into_response(),
+                    }
+                }
+            },
+        ));
+        let dir = TempDir::new().unwrap();
+        let output = cli(&dir, port)
+            .env("MEDIA_ROOT", "s3://operator-bucket/writable")
+            .env("MEDIA_ROOT_ACCESS_KEY_ID", "synthetic-access")
+            .env("MEDIA_ROOT_SECRET_ACCESS_KEY", "synthetic-secret")
+            .env("MEDIA_ROOT_S3_ENDPOINT", format!("http://127.0.0.1:{port}"))
+            .env("MEDIA_ROOT_ALLOW_HTTP", "1")
+            .args(["storage", "check"])
+            .output().unwrap();
+        assert!(output.status.success());
+        assert_clean(&output.stdout, port);
+        assert_clean(&output.stderr, port);
+        let check: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(check["import"]["ranged_reads"], true);
+        assert_eq!(check["media"]["multipart"], true);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 8);
+        for ((method, uri), expected) in calls.iter().zip(["HEAD", "GET", "PUT", "HEAD", "GET", "DELETE", "POST", "DELETE"]) {
+            assert_eq!(method.as_str(), expected);
+            assert!(uri.starts_with("/operator-bucket/"));
+        }
+        assert!(calls[..2].iter().all(|(_, uri)| uri.ends_with("/safe%20prefix/.yi-probe/read")));
+        assert!(calls[2..].iter().all(|(_, uri)| uri.starts_with("/operator-bucket/writable/.yi-probe/")));
+        assert!(calls[7].1.ends_with("?uploadId=private-response"));
+    }
+
+    #[test]
+    fn status_errors_are_fixed_and_uri_secrets_never_appear() {
+        let dir = TempDir::new().unwrap();
+        for (code, message) in [
+            (403, "Storage access denied"),
+            (404, "Storage object not found"),
+            (412, "input changed"),
+            (503, "Storage unreachable"),
+            (507, "Storage full"),
+        ] {
+            let port = serve(axum::Router::new().fallback(move || async move {
+                (
+                    StatusCode::from_u16(code).unwrap(),
+                    [("x-private", "private-response")],
+                    "private-response",
+                )
+            }));
+            let result = cli(&dir, port)
+                .args([
+                    "submit-job",
+                    "abcdefghijk",
+                    "sample.wav",
+                    "--origin",
+                    "fixture",
+                ])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_clean(text.as_bytes(), port);
+            assert!(text.contains(message), "{code}");
+        }
+        for uri in [
+            "s3://synthetic-secret@bucket/path",
+            "s3://bucket?key=synthetic-secret",
+            "webdav+https://user:synthetic-secret@example.org",
+            "ftp://synthetic-secret",
+        ] {
+            let result = cli(&dir, 1)
+                .env("MEDIA_ROOT", uri)
+                .args(["storage", "check"])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert_clean(&result.stdout, 1);
+            assert_clean(&result.stderr, 1);
+        }
     }
 }

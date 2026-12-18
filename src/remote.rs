@@ -59,7 +59,9 @@ impl RemoteState {
         for actor in &settings.remote_actors {
             let mut cfg = settings.base.clone();
             cfg.agent_name = actor.name.clone();
+            cfg.media_cache_dir = Some(settings.base.cache_dir());
             cfg.import_root = None;
+            cfg.remote_import = None;
             cfg.audio_archive_root = None;
             cfg.audit_calls = true;
             // A remote caller does not share this file system.

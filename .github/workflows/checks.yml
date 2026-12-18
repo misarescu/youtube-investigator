@@ -32,9 +32,9 @@ jobs:
           persist-credentials: false
       - name: Build and test on the declared minimum Rust
         run: |
-          rustup toolchain install 1.89.0 --profile minimal
-          cargo +1.89.0 test --locked
-          cargo +1.89.0 build --release --locked --bins
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 test --locked
+          cargo +1.95.0 build --release --locked --bins
 
   containers:
     runs-on: ubuntu-latest
