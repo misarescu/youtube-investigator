@@ -19,7 +19,7 @@ Verify downloads against `SHA256SUMS` before installing (`shasum -a 256 -c SHA25
 - **macOS (`.tar.gz`)**: extract `youtube-investigator-1.6.0-aarch64-apple-darwin.tar.gz` (Apple Silicon) or `youtube-investigator-1.6.0-x86_64-apple-darwin.tar.gz` (Intel) onto your `PATH`.
 - **Windows (`.zip`)**: extract `youtube-investigator-1.6.0-x86_64-pc-windows-msvc.zip` and run `yt-investigator.exe` or `yt-investigator-mcp.exe`.
 
-Building from source requires Rust `1.89` or newer (`rust-version` in [Cargo.toml](../Cargo.toml), checked by CI's `rust-msrv` job). In `.github/workflows/release.yml`, releases are published only for tags; a manual `workflow_dispatch` run without a `tag` input acts as a dry run that builds and uploads every platform's artifacts without creating a release.
+Building from source requires Rust `1.95` or newer (`rust-version` in [Cargo.toml](../Cargo.toml), checked by CI's `rust-msrv` job). In `.github/workflows/release.yml`, releases are published only for tags; a manual `workflow_dispatch` run without a `tag` input acts as a dry run that builds and uploads every platform's artifacts without creating a release.
 
 ## Read-only local HTTP API
 
@@ -69,15 +69,25 @@ Settings are read from the process environment (see [.env.example](../.env.examp
 
 On POSIX systems a database created by v1.2 or later is readable by its owner only (mode `0600`, including its journal and WAL files). An existing database keeps its mode, so tighten older files and the directory yourself (`chmod 600` and `chmod 700`). On Windows, access follows the directory's ACL.
 
-Back up existing databases with SQLite's backup API before upgrading. Drain queued jobs and stop all clients and workers before switching binaries or model settings. Opening a v1 schema-12 to schema-15 database upgrades it to schema 16 in one transaction. New databases start at 16. v1.5 and earlier binaries refuse a schema-16 database and name both versions, so a rollback needs the backup. Older layouts and unexpected triggers or views are refused. Keep the backup until you have verified citations and [maintenance](maintenance.md) on the upgraded copy. Keep the matching executable and database together for archival access. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
+Back up existing databases with SQLite's backup API before upgrading. Drain queued jobs and stop all clients and workers before switching binaries or model settings. Opening a v1 schema-12 to schema-16 database upgrades it to schema 17 in one transaction. New databases start at 17. v1.6 and earlier binaries refuse a schema-17 database and name both versions, so a rollback needs the backup. Older layouts and unexpected triggers or views are refused. Keep the backup until you have verified citations and [maintenance](maintenance.md) on the upgraded copy. Keep the matching executable and database together for archival access. To roll back, stop all clients and restore the pre-upgrade backup with the previous executable.
 
 ### Stored media and the working cache
+
+See [remote storage](storage.md) for permissions, cache sizing and moving a root. Use a distinct prefix for each of `IMPORT_ROOT` and `MEDIA_ROOT`. Supply `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_S3_ENDPOINT`, `_S3_REGION`, `_S3_PATH_STYLE` and optionally `_ALLOW_HTTP` separately for each root, with the root variable as prefix. `TRANSFER_TIMEOUT=3600` allows 60 to 86,400 seconds. For example, with the respective key pairs injected, the following configuration reads Scaleway and writes to a self-hosted S3 service.
+
+```sh
+export IMPORT_ROOT=s3://example-research/inputs IMPORT_ROOT_S3_REGION=fr-par
+export IMPORT_ROOT_S3_ENDPOINT=https://s3.fr-par.scw.cloud IMPORT_ROOT_S3_PATH_STYLE=0
+export MEDIA_ROOT=s3://research/outputs MEDIA_ROOT_S3_REGION=us-east-1
+export MEDIA_ROOT_S3_ENDPOINT=https://storage.example.org:9000 MEDIA_ROOT_S3_PATH_STYLE=1
+yt-investigator storage check
+```
 
 From v1.6 the worker can write files of its own. The database refers to each by a root name (`import` or `media`), a key, a SHA-256 and a size. It never holds a path or the bytes.
 
 | Setting | Default | Purpose |
 | --- | ---: | --- |
-| `MEDIA_ROOT` | unset | The one directory the worker writes stored media to. Created with mode `0700`, files `0600`. Without it a visual job is refused at submission |
+| `MEDIA_ROOT` | unset | The root for derived media. Local directories are created with mode `0700`, files `0600`. Without it a visual job is refused at submission |
 | `MEDIA_CACHE_DIR` | `media-cache` beside the database | Working files of running jobs |
 | `MEDIA_CACHE_MAX_BYTES` | `21474836480` | Cap on the working cache (1 GiB to 1 TiB), counting space promised to running jobs |
 | `MAX_VIDEO_BYTES` | `1073741824` | Largest video file a visual job reads, and largest stream `watch_url` downloads (up to 8 GiB). Audio keeps `MAX_MEDIA_BYTES` |
@@ -87,7 +97,7 @@ From v1.6 the worker can write files of its own. The database refers to each by 
 | `OCR_MIN_CONFIDENCE` | `0` | Recognized on-screen lines below this confidence are left out (0 to 1). The default keeps every line. Changing it makes a different job and a different source. See [on-screen text](ingestion.md#on-screen-text) |
 | `OCR_THREADS` | `2` | Processor threads the text recognition engine may use (1 to 32). It does not change what is read |
 
-- **Keep `MEDIA_ROOT` and the database on durable storage, and back them up together.** A database without its media has citations that point at nothing. Some hosts drop folders named `dist`, `build`, `out` or `target`, and hidden cache folders such as `.cache`, when a machine is rebuilt or replaced. Never put `MEDIA_ROOT` or the database in one. The cache may live there: losing it costs a retry and no evidence.
+- **Keep `MEDIA_ROOT` and the database on durable storage, and back them up together.** A database without its media has citations that point at nothing. Some hosts drop folders named `dist`, `build`, `out` or `target`, and hidden cache folders such as `.cache`, when a machine is rebuilt or replaced. Never put `MEDIA_ROOT` or the database in one. With remote outputs, the cache must also survive restarts until pending uploads have drained.
 - **Keep the three places apart.** `MEDIA_ROOT` must not be inside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, nor contain either. The cache must be outside all of them. A process that finds an overlap stops at startup with a fixed message. `IMPORT_ROOT` is only ever read.
 - **Names come from content.** A stored file's key is derived from its SHA-256, never from a caller's text, and every path component is opened without following a link. Two sources that hold the same image share one file, which is deleted when the last of them is deleted or expires.
 - **The cache is reserved before use.** A job is promised its full working space before it starts, all or nothing. If the space is taken, the job stays queued, `job_status` and `list_jobs` show `waiting: "waiting_for_cache"`, and later jobs are not held up. A `watch_url` job is promised `MAX_VIDEO_BYTES` for its download on top of its staged frames, so the cache must be larger than that. Files that no queued or running job needs are evicted, least recently used first. A job that needs more than the whole cap fails at once. A crashed worker's reservation is released when its lease expires.
@@ -101,4 +111,4 @@ sh scripts/images.sh  # Docker build and network-disabled fixture checks, requir
 sh scripts/audit.sh   # OSV lookup via curl and jq, sends public package names and versions
 ```
 
-CI (`.github/workflows/checks.yml`) also checks Rust `1.89.0` (`rust-msrv`) and builds the Docker images with an empty `DOCKER_CONFIG` for anonymous base-image pulls. See [ARCHITECTURE.md](../ARCHITECTURE.md#release-and-rollback) for dependency locks, scanning, and recovery.
+CI (`.github/workflows/checks.yml`) also checks Rust `1.95.0` (`rust-msrv`) and builds the Docker images with an empty `DOCKER_CONFIG` for anonymous base-image pulls. See [ARCHITECTURE.md](../ARCHITECTURE.md#release-and-rollback) for dependency locks, scanning, and recovery.

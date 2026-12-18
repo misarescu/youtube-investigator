@@ -276,6 +276,28 @@ fn default_diag_format() -> String {
     "json".to_string()
 }
 
+/// Read both queues from the diagnostics snapshot. Only aggregate values leave SQLite.
+fn storage_backlog(db: &Connection, now: i64) -> Result<Map<String, Value>> {
+    let queue = |sql: &str| {
+        db.query_row(sql, [], |row| {
+            let oldest: Option<i64> = row.get(1)?;
+            let age = oldest.map(|created| (now - created).max(0));
+            Ok((row.get::<_, i64>(0)?, age))
+        })
+    };
+    let (uploads, upload_age) = queue(
+        "SELECT count(*),min(unixepoch(created)) FROM media_objects WHERE state='pending'",
+    )?;
+    let (deletions, deletion_age) =
+        queue("SELECT count(*),min(unixepoch(created)) FROM media_deletions")?;
+    Ok(Map::from_iter([
+        ("pending_uploads".into(), json!(uploads)),
+        ("pending_deletions".into(), json!(deletions)),
+        ("oldest_upload_seconds".into(), json!(upload_age)),
+        ("oldest_deletion_seconds".into(), json!(deletion_age)),
+    ]))
+}
+
 pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> {
     if !matches!(request.format.as_str(), "json" | "prometheus") {
         return Err(Error::validation("format must be json or prometheus"));
@@ -480,7 +502,13 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
         json!(total_saved_bytes / 4),
     );
 
+    let storage = storage_backlog(&db, now as i64)?;
     if request.format == "prometheus" {
+        for (key, value) in storage {
+            // An empty queue has no age in JSON. Export zero for the numeric gauge.
+            let gauge = if value.is_null() { json!(0) } else { value };
+            values.insert(format!("storage_{key}"), gauge);
+        }
         let mut keys: Vec<&String> = values.keys().collect();
         keys.sort();
         let mut content = String::new();
@@ -496,6 +524,7 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
 
     Ok(json!({
         "metrics": values,
+        "storage": storage,
         "operations": calls,
         "measurement": "Retained audited calls. Rate uses starts over 60 seconds. Latency includes completed \
             successes and errors. Dictionary response bytes and net savings vs full items use \

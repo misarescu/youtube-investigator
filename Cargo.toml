@@ -1,9 +1,9 @@
 [package]
 name = "youtube-investigator"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
-# Locked dependencies need Rust 1.89 (uuid 1.29; icu_* need 1.88). CI builds on exactly this version.
-rust-version = "1.89"
+# object_store 0.14.3 requires Rust 1.95. CI builds on exactly this version.
+rust-version = "1.95"
 license = "Apache-2.0"
 description = "Local timestamped YouTube evidence for research agents"
 readme = "README.md"
@@ -27,6 +27,7 @@ axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 httpdate = "1"
 # Both come with axum already. Named here to serve with a connection cap and header timeout.
@@ -34,9 +35,13 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 jiff = { version = "1.1", default-features = false, features = ["std", "static"] }
+# Local files stay under imports.rs. The base features let S3 and WebDAV share ring with reqwest.
+object_store = { version = "0.14.3", default-features = false, features = ["aws-base", "http-base", "reqwest", "ring"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "blocking", "json", "query", "stream"] }
 rusqlite = { version = "0.44", features = ["bundled", "functions", "backup", "hooks", "vtab"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_path_to_error = "0.1"

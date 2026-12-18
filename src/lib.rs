@@ -31,6 +31,7 @@ pub mod search;
 pub mod semantic;
 pub mod sources;
 pub mod speakers;
+mod storage;
 pub mod timeline;
 pub mod visual;
 pub mod workflow;

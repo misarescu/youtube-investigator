@@ -978,7 +978,7 @@ fn a_visual_job_waits_for_cache_space_and_both_queues_two_independent_jobs() {
     assert_ne!(speech.work_id, visual.work_id);
     assert_ne!(speech.job_id, visual.job_id);
     let shown = serde_json::to_value(&speech).unwrap();
-    assert!(shown.get("analysis").is_none() && shown.get("waiting").is_none());
+    assert!(shown.get("analysis").is_none() && shown["waiting"].is_null());
     assert_eq!(shown["visual_job"]["analysis"], "visual");
     assert_eq!(shown["visual_job"]["language"], Value::Null);
     assert_eq!(shown["extraction_method"], "faster-whisper");

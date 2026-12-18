@@ -2456,7 +2456,7 @@
       "arguments": {
         "request": {}
       },
-      "differs": "Storage metrics count the whole workspace, so sources and passages include the visual source. The url_media_proxy_configured metric arrived in v1.5.1. v1.6 adds today's URL downloads and volume with their caps, and stored media with its cap.",
+      "differs": "Storage metrics count the whole workspace, so sources and passages include the visual source. The url_media_proxy_configured metric arrived in v1.5.1. v1.6 adds today's URL downloads and volume with their caps, and stored media with its cap. v1.7 reports the count and oldest age of pending uploads and deletions.",
       "isError": false,
       "structuredContent": {
         "metrics": {
@@ -2517,6 +2517,12 @@
           "latency_max_ms": 0,
           "estimated_response_tokens": 0,
           "estimated_tokens_saved": 0
+        },
+        "storage": {
+          "pending_uploads": 0,
+          "pending_deletions": 0,
+          "oldest_upload_seconds": null,
+          "oldest_deletion_seconds": null
         },
         "operations": [],
         "measurement": "Retained audited calls. Rate uses starts over 60 seconds. Latency includes completed successes and errors. Dictionary response bytes and net savings vs full items use compact UTF-8 JSON, estimated at four bytes per token. Discovery counts accumulate audited investigate responses including resumes. Gaps count reported coverage only. Provider units, search calls and URL downloads use the current Pacific day. URL download counts include downloads that are queued and not yet started. Stored media is counted from its reference rows. Local usage counts retained completed media jobs and live worker slots, without pricing or CPU-time estimates."
@@ -5832,6 +5838,135 @@
         ],
         "notes_total": 0,
         "notes": []
+      }
+    },
+    {
+      "name": "job_status",
+      "arguments": {
+        "job_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "differs": "A visual job can now wait for a pending upload to release cache space. The worker has no transfer progress yet.",
+      "seed_transfer_jobs": true,
+      "isError": false,
+      "structuredContent": {
+        "job_id": "<id>",
+        "work_id": "<id>",
+        "priority": 0,
+        "video_id": "abcdefghijk",
+        "input_kind": "local",
+        "language": null,
+        "model_revision": null,
+        "extraction_method": "video-frames",
+        "state": "queued",
+        "error": null,
+        "created": "<clock>",
+        "source_id": null,
+        "audio_seconds": null,
+        "progress": null,
+        "eta_seconds": null,
+        "real_time_factor": null,
+        "flagged_segments": null,
+        "device": null,
+        "error_class": null,
+        "analysis": "visual",
+        "waiting": "waiting_for_upload",
+        "transfer": null
+      }
+    },
+    {
+      "name": "job_status",
+      "arguments": {
+        "job_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "differs": "v1.7 reports progress in bytes while the worker fetches an input from remote storage.",
+      "isError": false,
+      "structuredContent": {
+        "job_id": "<id>",
+        "work_id": "<id>",
+        "priority": 0,
+        "video_id": "abcdefghijk",
+        "input_kind": "local",
+        "language": null,
+        "model_revision": null,
+        "extraction_method": "faster-whisper",
+        "state": "running",
+        "error": null,
+        "created": "<clock>",
+        "source_id": null,
+        "audio_seconds": null,
+        "progress": null,
+        "eta_seconds": null,
+        "real_time_factor": null,
+        "flagged_segments": null,
+        "device": null,
+        "error_class": null,
+        "waiting": null,
+        "transfer": {
+          "phase": "download",
+          "bytes_done": 4096,
+          "bytes_total": 16384
+        }
+      }
+    },
+    {
+      "name": "list_jobs",
+      "arguments": {},
+      "differs": "v1.7 lists the same nullable waiting reason and transfer progress as job_status for both jobs.",
+      "isError": false,
+      "structuredContent": {
+        "result": [
+          {
+            "job_id": "<id>",
+            "work_id": "<id>",
+            "priority": 0,
+            "video_id": "abcdefghijk",
+            "input_kind": "local",
+            "language": null,
+            "model_revision": null,
+            "extraction_method": "faster-whisper",
+            "state": "running",
+            "error": null,
+            "created": "<clock>",
+            "source_id": null,
+            "audio_seconds": null,
+            "progress": null,
+            "eta_seconds": null,
+            "real_time_factor": null,
+            "flagged_segments": null,
+            "device": null,
+            "error_class": null,
+            "waiting": null,
+            "transfer": {
+              "phase": "download",
+              "bytes_done": 4096,
+              "bytes_total": 16384
+            }
+          },
+          {
+            "job_id": "<id>",
+            "work_id": "<id>",
+            "priority": 0,
+            "video_id": "abcdefghijk",
+            "input_kind": "local",
+            "language": null,
+            "model_revision": null,
+            "extraction_method": "video-frames",
+            "state": "queued",
+            "error": null,
+            "created": "<clock>",
+            "source_id": null,
+            "audio_seconds": null,
+            "progress": null,
+            "eta_seconds": null,
+            "real_time_factor": null,
+            "flagged_segments": null,
+            "device": null,
+            "error_class": null,
+            "analysis": "visual",
+            "waiting": "waiting_for_upload",
+            "transfer": null
+          }
+        ]
       }
     }
   ]

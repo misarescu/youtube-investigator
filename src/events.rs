@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -99,7 +98,7 @@ pub fn notify(store: &Store, req: EventRequest) -> Result<Value> {
     let batch = events(store, req)?;
     let count = batch["items"].as_array().map(Vec::len).unwrap_or(0);
     if count > 0 {
-        let client = Client::builder()
+        let client = crate::http::blocking_client_builder()
             .timeout(Duration::from_secs(10))
             .redirect(Policy::none())
             .no_proxy()
