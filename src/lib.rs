@@ -16,6 +16,7 @@ pub mod investigations;
 pub mod jobs;
 pub mod maintenance;
 pub mod mcp;
+pub mod media;
 pub mod models;
 pub mod monitor;
 pub mod operations;

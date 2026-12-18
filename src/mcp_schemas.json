@@ -6713,7 +6713,7 @@
   },
   {
     "name": "submit_job",
-    "description": "Queue authorized local media under IMPORT_ROOT. A separate local worker must be running. Files under url-audio belong to transcribe_url and are refused.",
+    "description": "Queue authorized local media under IMPORT_ROOT. A separate local worker must be running. analysis chooses what is extracted: speech (the default) transcribes the audio, visual samples the picture of a video file, and both queues two jobs that run and retry on their own, returning the speech job with the visual one in visual_job. Visual analysis needs the operator's MEDIA_ROOT and is refused without it. Files under url-audio belong to transcribe_url and are refused.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -6760,6 +6760,17 @@
           "minimum": 0,
           "title": "Priority",
           "type": "integer"
+        },
+        "analysis": {
+          "default": "speech",
+          "description": "speech, visual or both. language applies to speech only.",
+          "enum": [
+            "speech",
+            "visual",
+            "both"
+          ],
+          "title": "Analysis",
+          "type": "string"
         }
       },
       "required": [
@@ -6971,6 +6982,27 @@
           ],
           "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
           "title": "Error Class"
+        },
+        "analysis": {
+          "description": "Present only on a job that samples the picture. A speech job leaves it out.",
+          "enum": [
+            "visual"
+          ],
+          "title": "Analysis",
+          "type": "string"
+        },
+        "waiting": {
+          "description": "Present only while a queued job has a known reason for not starting. waiting_for_cache: the working cache has no room yet, and the job starts once other jobs release space.",
+          "enum": [
+            "waiting_for_cache"
+          ],
+          "title": "Waiting",
+          "type": "string"
+        },
+        "visual_job": {
+          "description": "With analysis=both, the visual job: the same fields as this job, with analysis set to visual.",
+          "title": "Visual Job",
+          "type": "object"
         }
       },
       "required": [
@@ -7247,6 +7279,22 @@
           ],
           "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
           "title": "Error Class"
+        },
+        "analysis": {
+          "description": "Present only on a job that samples the picture. A speech job leaves it out.",
+          "enum": [
+            "visual"
+          ],
+          "title": "Analysis",
+          "type": "string"
+        },
+        "waiting": {
+          "description": "Present only while a queued job has a known reason for not starting. waiting_for_cache: the working cache has no room yet, and the job starts once other jobs release space.",
+          "enum": [
+            "waiting_for_cache"
+          ],
+          "title": "Waiting",
+          "type": "string"
         }
       },
       "required": [
@@ -7526,6 +7574,22 @@
           ],
           "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
           "title": "Error Class"
+        },
+        "analysis": {
+          "description": "Present only on a job that samples the picture. A speech job leaves it out.",
+          "enum": [
+            "visual"
+          ],
+          "title": "Analysis",
+          "type": "string"
+        },
+        "waiting": {
+          "description": "Present only while a queued job has a known reason for not starting. waiting_for_cache: the working cache has no room yet, and the job starts once other jobs release space.",
+          "enum": [
+            "waiting_for_cache"
+          ],
+          "title": "Waiting",
+          "type": "string"
         }
       },
       "required": [
@@ -7776,6 +7840,22 @@
           ],
           "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
           "title": "Error Class"
+        },
+        "analysis": {
+          "description": "Present only on a job that samples the picture. A speech job leaves it out.",
+          "enum": [
+            "visual"
+          ],
+          "title": "Analysis",
+          "type": "string"
+        },
+        "waiting": {
+          "description": "Present only while a queued job has a known reason for not starting. waiting_for_cache: the working cache has no room yet, and the job starts once other jobs release space.",
+          "enum": [
+            "waiting_for_cache"
+          ],
+          "title": "Waiting",
+          "type": "string"
         }
       },
       "required": [
@@ -8053,6 +8133,22 @@
               ],
               "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
               "title": "Error Class"
+            },
+            "analysis": {
+              "description": "Present only on a job that samples the picture. A speech job leaves it out.",
+              "enum": [
+                "visual"
+              ],
+              "title": "Analysis",
+              "type": "string"
+            },
+            "waiting": {
+              "description": "Present only while a queued job has a known reason for not starting. waiting_for_cache: the working cache has no room yet, and the job starts once other jobs release space.",
+              "enum": [
+                "waiting_for_cache"
+              ],
+              "title": "Waiting",
+              "type": "string"
             }
           },
           "required": [
@@ -8319,6 +8415,22 @@
           ],
           "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
           "title": "Error Class"
+        },
+        "analysis": {
+          "description": "Present only on a job that samples the picture. A speech job leaves it out.",
+          "enum": [
+            "visual"
+          ],
+          "title": "Analysis",
+          "type": "string"
+        },
+        "waiting": {
+          "description": "Present only while a queued job has a known reason for not starting. waiting_for_cache: the working cache has no room yet, and the job starts once other jobs release space.",
+          "enum": [
+            "waiting_for_cache"
+          ],
+          "title": "Waiting",
+          "type": "string"
         }
       },
       "required": [
@@ -8569,6 +8681,22 @@
           ],
           "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
           "title": "Error Class"
+        },
+        "analysis": {
+          "description": "Present only on a job that samples the picture. A speech job leaves it out.",
+          "enum": [
+            "visual"
+          ],
+          "title": "Analysis",
+          "type": "string"
+        },
+        "waiting": {
+          "description": "Present only while a queued job has a known reason for not starting. waiting_for_cache: the working cache has no room yet, and the job starts once other jobs release space.",
+          "enum": [
+            "waiting_for_cache"
+          ],
+          "title": "Waiting",
+          "type": "string"
         }
       },
       "required": [

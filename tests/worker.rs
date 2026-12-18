@@ -941,3 +941,108 @@ fn a_gpu_run_that_ends_the_binding_continues_on_the_cpu() {
         "4"
     );
 }
+
+#[test]
+fn a_visual_job_waits_for_cache_space_and_both_queues_two_independent_jobs() {
+    use youtube_investigator::jobs::{Analysis, VISUAL_UNAVAILABLE};
+
+    let f = Fixture::new();
+    fs::write(f.dir.path().join("demo.mp4"), b"fictional").unwrap();
+    // The media root and the cache live outside the import root.
+    let outside = TempDir::new().unwrap();
+    let (media, cache) = (outside.path().join("media"), outside.path().join("cache"));
+    let mut settings = f.app.settings.clone();
+    settings.media_root = Some(media.clone());
+    settings.media_cache_dir = Some(cache.clone());
+    let app = Investigator::new(settings).unwrap();
+    let jobs = &app.jobs;
+    let both = |priority| {
+        jobs.submit_analysis(VIDEO, "demo.mp4", "Synthetic", Some("en"), priority, Analysis::Both)
+            .unwrap()
+    };
+    let speech = both(0);
+    let visual = speech.visual_job.clone().unwrap();
+    // Two jobs with their own work, of which only one is marked visual.
+    assert_ne!(speech.work_id, visual.work_id);
+    assert_ne!(speech.job_id, visual.job_id);
+    let shown = serde_json::to_value(&speech).unwrap();
+    assert!(shown.get("analysis").is_none() && shown.get("waiting").is_none());
+    assert_eq!(shown["visual_job"]["analysis"], "visual");
+    assert_eq!(shown["visual_job"]["language"], Value::Null);
+    assert_eq!(shown["extraction_method"], "faster-whisper");
+    assert_eq!(shown["visual_job"]["extraction_method"], "video-frames");
+    // The same request again shares both pieces of work.
+    let again = both(1);
+    assert_eq!(again.work_id, speech.work_id);
+    assert_eq!(again.visual_job.as_ref().unwrap().work_id, visual.work_id);
+    // A speech-only request is the job it always was.
+    let plain = jobs
+        .submit(VIDEO, "demo.mp4", "Synthetic", Some("en"), 0)
+        .unwrap();
+    assert_eq!(plain.work_id, speech.work_id);
+    assert!(plain.visual_job.is_none());
+
+    // Another queued job's file fills the cache, so the visual job cannot have its space.
+    let db = app.store.connect().unwrap();
+    db.execute(
+        "INSERT INTO cache_entries(name,kind,bytes,work_key,created,used)
+         SELECT 'held.bin','test',1073741824,work_key,1,1 FROM media_jobs WHERE id=?",
+        [&speech.work_id],
+    )
+    .unwrap();
+    let worker = || {
+        let mut cmd = f.worker();
+        cmd.env("MEDIA_ROOT", &media)
+            .env("MEDIA_CACHE_DIR", &cache)
+            .env("MEDIA_CACHE_MAX_BYTES", "1073741824");
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    // The visual job is first in line, is passed over, and the speech job runs.
+    assert_eq!(worker(), json!({"started":1}));
+    assert_eq!(jobs.status(&speech.job_id).unwrap().state, "completed");
+    let waiting = jobs.status(&visual.job_id).unwrap();
+    assert_eq!(waiting.state, "queued");
+    assert_eq!(waiting.waiting.as_deref(), Some("waiting_for_cache"));
+    let listed = serde_json::to_value(jobs.list_jobs(Some("queued"), 10, 0).unwrap()).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert!(listed.as_array().unwrap().iter().all(|job| job["waiting"] == "waiting_for_cache"));
+    let reserved: i64 = db
+        .query_row("SELECT count(*) FROM cache_reservations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reserved, 0);
+
+    // The speech job is done, so nothing needs the file any more. It is evicted,
+    // the visual job starts, and in this version it ends with a fixed message.
+    assert_eq!(worker(), json!({"started":1}));
+    let failed = jobs.status(&visual.job_id).unwrap();
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.error.as_deref(), Some(VISUAL_UNAVAILABLE));
+    assert!(failed.waiting.is_none());
+    let (entries, reserved): (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM cache_entries),(SELECT count(*) FROM cache_reservations)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((entries, reserved), (0, 0));
+    // One speech source, and no visual source or stored file.
+    let sources: Vec<String> = db
+        .prepare("SELECT modality FROM sources")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sources, ["speech"]);
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+
+    // Each half retries on its own.
+    let retried = jobs.retry(&visual.job_id).unwrap();
+    assert_eq!(retried.state, "queued");
+    assert_eq!(retried.analysis.as_deref(), Some("visual"));
+    assert!(jobs.retry(&speech.job_id).is_err());
+    assert_eq!(jobs.status(&speech.job_id).unwrap().state, "completed");
+}

@@ -10,11 +10,12 @@ use uuid::Uuid;
 use crate::db::Store;
 use crate::error::{Error, Result};
 use crate::evidence::{
-    ASR_METHOD, Provenance, set_id_re, validate_language, validate_limit, validate_offset,
-    video_id,
+    ASR_METHOD, Provenance, VISUAL_METHOD, set_id_re, validate_language, validate_limit,
+    validate_offset, video_id,
 };
 use crate::imports::{file_identity, is_media_ext, model_file_stamp, open_import};
 use crate::ingestion::authorize_archive;
+use crate::media::{Cache, MEDIA_ROOT_REQUIRED};
 
 // Only the Linux and macOS worker calls these. Their tests run everywhere.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -45,6 +46,34 @@ pub const URL_AUDIO_DISABLED: &str = "URL audio acquisition is disabled. Only th
      by setting ALLOW_URL_AUDIO=1 after accepting responsibility for the platform's terms. \
      Otherwise import an authorized transcript or queue authorized local media with submit_job";
 
+/// Video containers a visual job reads. Audio-only files have no picture.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
+/// Stored images per video unless a caller asks for fewer.
+pub const IMAGE_CAP: i64 = 600;
+/// Working space promised per image while a visual job stages its frames.
+pub const STAGE_BYTES_PER_IMAGE: u64 = 512 * 1024;
+pub const VISUAL_UNAVAILABLE: &str =
+    "Visual analysis is not available yet in this version. The job was not run";
+
+/// What a job extracts from its recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Analysis {
+    Speech,
+    Visual,
+    Both,
+}
+
+impl Analysis {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            None | Some("speech") => Ok(Self::Speech),
+            Some("visual") => Ok(Self::Visual),
+            Some("both") => Ok(Self::Both),
+            Some(_) => Err(Error::validation("analysis must be speech, visual or both")),
+        }
+    }
+}
+
 const COLUMNS_SQL: &str = "SELECT * FROM (\
     SELECT s.id job_id,s.work_id,s.created,s.priority,w.video video_id,w.input_kind,\
         CASE WHEN s.cancelled THEN s.requested_language ELSE w.language END language,\
@@ -58,7 +87,9 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled THEN w.started END started,\
         CASE WHEN NOT s.cancelled THEN w.updated END updated,\
         CASE WHEN NOT s.cancelled THEN w.flagged END flagged,\
-        CASE WHEN NOT s.cancelled THEN w.device END device \
+        CASE WHEN NOT s.cancelled THEN w.device END device,\
+        w.analysis,\
+        CASE WHEN NOT s.cancelled AND w.state='queued' THEN w.waiting END waiting \
     FROM job_subscribers s JOIN media_jobs w ON w.id=s.work_id)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +127,15 @@ pub struct Job {
     /// Which kind of URL download failure `error` reports, when it is one.
     #[serde(default)]
     pub error_class: Option<String>,
+    /// `visual` on a job that samples the picture. Left out on speech jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<String>,
+    /// Why a queued job has not started, when the worker knows a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
+    /// The second job of a submission with `analysis="both"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_job: Option<Box<Job>>,
 }
 
 /// Progress, speed and remaining time from the values a worker records per window.
@@ -142,10 +182,13 @@ struct JobInput {
     /// Left out of the work key when false, so earlier keys stay the same.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     no_expiry: bool,
+    /// Left out of the work key for speech, so earlier keys stay the same.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    visual: bool,
 }
 
-const INPUT_SQL: &str = "SELECT video,input_kind,identity,language,file,origin,work_key,no_expiry \
-     FROM media_jobs";
+const INPUT_SQL: &str = "SELECT video,input_kind,identity,language,file,origin,work_key,no_expiry,\
+     analysis='visual' FROM media_jobs";
 
 impl JobInput {
     fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Self, Option<String>)> {
@@ -158,6 +201,7 @@ impl JobInput {
                 file: r.get(4)?,
                 origin: r.get(5)?,
                 no_expiry: r.get(7)?,
+                visual: r.get(8)?,
             },
             r.get(6)?,
         ))
@@ -198,6 +242,9 @@ impl Jobs {
                 "DELETE FROM job_chunks WHERE created<=?",
                 [now - RESUME_SECONDS],
             )?;
+            // Cache space promised to an attempt goes back when the attempt ends,
+            // including when its lease lapsed just above.
+            Cache::release_ended(&db)?;
             f(&db)
         })();
         match res {
@@ -215,6 +262,7 @@ impl Jobs {
     fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         let state: String = r.get(8)?;
         let error: Option<String> = r.get(9)?;
+        let visual = r.get::<_, String>(18)? == "visual";
         let audio_seconds: Option<f64> = r.get(11)?;
         let (progress, eta_seconds, real_time_factor) = progress(
             &state,
@@ -234,7 +282,7 @@ impl Jobs {
             input_kind: r.get(5)?,
             language: r.get(6)?,
             model_revision: r.get(7)?,
-            extraction_method: ASR_METHOD.into(),
+            extraction_method: if visual { VISUAL_METHOD } else { ASR_METHOD }.into(),
             state,
             error_class: error
                 .as_deref()
@@ -248,6 +296,9 @@ impl Jobs {
             real_time_factor,
             flagged_segments: r.get(16)?,
             device: r.get(17)?,
+            analysis: visual.then(|| "visual".to_owned()),
+            waiting: r.get(19)?,
+            visual_job: None,
         })
     }
 
@@ -258,6 +309,11 @@ impl Jobs {
         let sql = format!("{COLUMNS_SQL} WHERE job_id=?");
         db.query_row(&sql, [job_id], Self::row_to_job)
             .map_err(|_| Error::validation("Job unavailable"))
+    }
+
+    /// Working space a visual job is promised before it starts.
+    pub(crate) fn cache_need(&self, image_cap: Option<i64>) -> u64 {
+        image_cap.unwrap_or(IMAGE_CAP).clamp(1, IMAGE_CAP) as u64 * STAGE_BYTES_PER_IMAGE
     }
 
     fn work_key(&self, req: &JobInput) -> Result<String> {
@@ -274,6 +330,13 @@ impl Jobs {
                 .as_ref()
                 .map(|p| p.display().to_string())
         };
+        if req.visual {
+            // A visual run does not depend on the speech model.
+            let payload = serde_json::json!([req, root.unwrap_or_else(|| "None".into()), "visual"]);
+            return Ok(hex::encode(Sha256::digest(
+                serde_json::to_vec(&payload).unwrap(),
+            )));
+        }
         let model = Path::new(&self.store.settings.whisper_model);
         let mut parts = BTreeMap::new();
         for &name in MODEL_FILES {
@@ -367,8 +430,8 @@ impl Jobs {
             }
             let wid = Uuid::new_v4().simple().to_string();
             db.execute(
-                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry) \
-                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?)",
+                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry,analysis) \
+                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?)",
                 rusqlite::params![
                     &wid,
                     &req.video,
@@ -380,6 +443,7 @@ impl Jobs {
                     now,
                     &key,
                     req.no_expiry,
+                    if req.visual { "visual" } else { "speech" },
                 ],
             )?;
             wid
@@ -404,6 +468,7 @@ impl Jobs {
         Self::get_job(db, &job_id)
     }
 
+    /// Queue a local recording for speech recognition.
     pub fn submit(
         &self,
         video: &str,
@@ -412,6 +477,21 @@ impl Jobs {
         language: Option<&str>,
         priority: i64,
     ) -> Result<Job> {
+        self.submit_analysis(video, file, origin, language, priority, Analysis::Speech)
+    }
+
+    /// Queue a local recording for speech recognition, for visual sampling, or
+    /// for both as two jobs that run and retry on their own.
+    pub fn submit_analysis(
+        &self,
+        video: &str,
+        file: &str,
+        origin: &str,
+        language: Option<&str>,
+        priority: i64,
+        analysis: Analysis,
+    ) -> Result<Job> {
+        let s = &self.store.settings;
         let v = video_id(video)?;
         let mut meta = Provenance::new(origin);
         meta.language = language.map(ToString::to_string);
@@ -426,6 +506,21 @@ impl Jobs {
         if !is_media_ext(ext) {
             return Err(Error::validation("Expected a supported local media file"));
         }
+        if analysis != Analysis::Speech {
+            if meta.language.is_some() && analysis == Analysis::Visual {
+                return Err(Error::validation(
+                    "language applies to speech. Leave it out for analysis=visual",
+                ));
+            }
+            if s.media_root.is_none() {
+                return Err(Error::validation(MEDIA_ROOT_REQUIRED));
+            }
+            if !VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+                return Err(Error::validation(
+                    "Visual analysis expects a local video file: mp4, mov, webm or mkv",
+                ));
+            }
+        }
         // A kept download would otherwise come back as a local recording of any
         // video, with a caller's origin and without its acquisition record.
         let first = file.split(['/', '\\']).find(|part| !part.is_empty() && *part != ".");
@@ -434,22 +529,42 @@ impl Jobs {
                 "Files under url-audio belong to transcribe_url and cannot be submitted",
             ));
         }
-        let media = open_import(
-            self.store.settings.import_root.as_deref(),
-            file,
-            self.store.settings.max_media_bytes,
-        )?;
-        let sig = file_identity(&media)?;
-        let input = JobInput {
-            video: v,
-            input_kind: "local".into(),
-            identity: sig,
-            language: meta.language,
-            file: Some(file.to_string()),
-            origin: Some(meta.origin),
-            no_expiry: false,
+        let input = |visual: bool| -> Result<JobInput> {
+            let limit = if visual {
+                usize::try_from(s.max_video_bytes).unwrap_or(usize::MAX)
+            } else {
+                s.max_media_bytes
+            };
+            let media = open_import(s.import_root.as_deref(), file, limit)?;
+            Ok(JobInput {
+                video: v.clone(),
+                input_kind: "local".into(),
+                identity: file_identity(&media)?,
+                language: if visual { None } else { meta.language.clone() },
+                file: Some(file.to_string()),
+                origin: Some(meta.origin.clone()),
+                no_expiry: false,
+                visual,
+            })
         };
-        self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
+        // Both inputs are checked before either job is queued.
+        let speech = (analysis != Analysis::Visual).then(|| input(false)).transpose()?;
+        let visual = (analysis != Analysis::Speech).then(|| input(true)).transpose()?;
+        self.with_tx(|db| {
+            let visual = visual
+                .as_ref()
+                .map(|input| self.enqueue(db, input, priority, None, None))
+                .transpose()?;
+            match (&speech, visual) {
+                (Some(input), visual) => {
+                    let mut job = self.enqueue(db, input, priority, None, None)?;
+                    job.visual_job = visual.map(Box::new);
+                    Ok(job)
+                }
+                (None, Some(job)) => Ok(job),
+                (None, None) => Err(Error::runtime("No analysis selected")),
+            }
+        })
     }
 
     pub fn acquire_audio(
@@ -482,6 +597,7 @@ impl Jobs {
             file: None,
             origin: None,
             no_expiry: false,
+            visual: false,
         };
         self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
     }
@@ -515,6 +631,7 @@ impl Jobs {
             file: None,
             origin: None,
             no_expiry,
+            visual: false,
         };
         self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
     }
@@ -573,6 +690,9 @@ impl Jobs {
             )?;
             if input.input_kind == "url_audio" && !self.store.settings.allow_url_audio {
                 return Err(Error::validation(URL_AUDIO_DISABLED));
+            }
+            if input.visual && self.store.settings.media_root.is_none() {
+                return Err(Error::validation(MEDIA_ROOT_REQUIRED));
             }
             self.enqueue(db, &input, job.priority, Some(&job), prev_key.as_deref())
         })

@@ -265,7 +265,7 @@ fn opened_inside(_file: &File, _root: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_reparse_or_symlink(meta: &Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }

@@ -551,7 +551,12 @@ impl Sources {
                 // Explicit so a connection without foreign keys leaves nothing behind.
                 db.execute("DELETE FROM speaker_labels WHERE source_id=?", [sid])?;
                 db.execute("DELETE FROM passage_flags WHERE source_id=?", [sid])?;
+                db.execute("DELETE FROM passage_frames WHERE source_id=?", [sid])?;
+                db.execute("DELETE FROM frame_notes WHERE source_id=?", [sid])?;
                 db.execute("DELETE FROM passages WHERE source_id=?", [sid])?;
+                // Each frame queues its image for deletion once nothing else refers to it.
+                db.execute("DELETE FROM frames WHERE source_id=?", [sid])?;
+                db.execute("DELETE FROM source_media WHERE source_id=?", [sid])?;
             }
             for sid in &ids {
                 db.execute("DELETE FROM sources WHERE id=?", [sid])?;
@@ -560,6 +565,10 @@ impl Sources {
             db.execute("UPDATE cache_epoch SET generation=generation+1", [])?;
         }
         db.execute_batch("COMMIT")?;
+        drop(db);
+        // The rows are gone either way. A file that cannot be removed now stays
+        // queued, and the worker's sweep tries again.
+        let _ = crate::media::purge(&self.store);
         Ok(Removal {
             dry_run,
             source_ids: ids,

@@ -312,7 +312,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
         },
     )
     .unwrap();
-    assert_eq!(maint["backup"]["schema"], 15);
+    assert_eq!(maint["backup"]["schema"], 16);
     assert_eq!(maint["backup"]["fts"], "ok");
 
     let _ = measured(&app.store, "get_evidence", || Ok(json!({"ok": true}))).unwrap();
@@ -1441,11 +1441,11 @@ fn analyze_compact_dedup_exact_casefold_audit_findings_sources_investigations_ex
 
     // P3.20: Schema refusal names versions
     let newer_db = Connection::open_in_memory().unwrap();
-    newer_db.pragma_update(None, "user_version", 16).unwrap();
-    let msg16 = migrate(&newer_db).unwrap_err().to_string();
+    newer_db.pragma_update(None, "user_version", 17).unwrap();
+    let msg17 = migrate(&newer_db).unwrap_err().to_string();
     assert!(
-        msg16.contains("database schema 16 is newer than this binary supports (15)"),
-        "{msg16}"
+        msg17.contains("database schema 17 is newer than this binary supports (16)"),
+        "{msg17}"
     );
     let older_db = Connection::open_in_memory().unwrap();
     older_db.pragma_update(None, "user_version", 11).unwrap();
