@@ -1,5 +1,5 @@
 #!/bin/sh
-# Resolve the optional binding's Linux wheels with the pinned image's pip.
+# Resolve the optional bindings' Linux wheels with the pinned image's pip.
 # Print a candidate lock for review. Never overwrite the active lock.
 set -eu
 image=$(awk '/^FROM python:/ {print $2; exit}' Dockerfile)
@@ -14,7 +14,8 @@ for arch in aarch64 x86_64; do
         n=$((n + 1))
     done
     docker run --rm "$image" python3 -m pip install -q --ignore-installed \
-        --only-binary=:all: --dry-run --report - "$@" 'faster-whisper==1.2.1' > "$tmp/$arch"
+        --only-binary=:all: --dry-run --report - "$@" 'faster-whisper==1.2.1' 'rapidocr==3.10.1' \
+        > "$tmp/$arch"
 done
 jq -ers '
     def packages: [.install[] | {
@@ -25,7 +26,7 @@ jq -ers '
     map(packages) as [$arm, $amd] |
     if ($arm | length) == 0 or ($arm | map(del(.hash))) != ($amd | map(del(.hash)))
     then error("Dependency versions differ between platforms") else . end |
-    "# Faster-Whisper binding only. CPython 3.12 on Linux amd64 and arm64.",
+    "# Faster-Whisper and RapidOCR bindings only. CPython 3.12 on Linux amd64 and arm64.",
     (range($arm | length) as $i |
         ([$arm[$i].hash, $amd[$i].hash] | unique |
             map(if test("^[a-f0-9]{64}$") then " --hash=sha256:" + . else error("Bad hash") end) | join("")) as $hashes |

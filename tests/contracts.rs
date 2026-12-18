@@ -86,7 +86,7 @@ fn stdio_contract() {
                 "frames_sampled",
                 "images_stored",
                 "cap_reached",
-                "notice",
+                "text_passages",
             ] {
                 assert!(!job["required"].as_array().unwrap().contains(&json!(optional)));
                 if optional != "visual_job" {
