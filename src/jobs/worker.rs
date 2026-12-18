@@ -735,6 +735,8 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "MEDIA_CACHE_MAX_BYTES",
         "MAX_VIDEO_BYTES",
         "OCR_INTERVAL_SECONDS",
+        "OCR_MIN_CONFIDENCE",
+        "OCR_THREADS",
         // Read by the attempt and passed to the downloader's command line alone.
         "URL_MEDIA_PROXY",
         // Read only when WHISPER_DEVICE=cuda, and passed to the binding alone.

@@ -17,12 +17,36 @@ use tempfile::TempDir;
 use youtube_investigator::config::{ProviderKind, Settings};
 use youtube_investigator::ingestion::Investigator;
 use youtube_investigator::jobs::{Analysis, Job};
-use youtube_investigator::visual::{FrameRow, frames};
+use youtube_investigator::visual::{FrameRow, TextRow, frames, texts};
 
 const VIDEO: &str = "abcdefghijk";
 const UNREADABLE: &str =
     "Cannot read the video. Expected a complete MP4, MOV, WebM or Matroska file with a video stream";
 const DECODE_FAILED: &str = "Cannot decode the video. The file may be damaged or cut short";
+
+/// A stand-in for the text recognition engine, written for a shell with no
+/// PATH. It answers for every frame it is sent. Line N of the file `$0.script`,
+/// when there is one, holds the lines of the Nth frame the engine has been
+/// given since the fixture was made. Without it no frame shows any text.
+const ENGINE: &str = r#"#!/bin/sh
+IFS= read -r header
+/bin/cat > /dev/null
+frames="${header#*\"frames\":[}"; frames="${frames%%]*}"
+seen=0; if [ -e "$0.seen" ]; then read -r seen < "$0.seen"; fi
+out='{"frames":['; sep=
+while [ -n "$frames" ]; do
+    one="${frames%%\}*}"; frames="${frames#*\}}"; frames="${frames#,}"
+    w="${one#*\"width\":}"; w="${w%%,*}"
+    h="${one#*\"height\":}"; h="${h%%,*}"
+    seen=$((seen+1)); lines=; i=0
+    if [ -e "$0.script" ]; then
+        while IFS= read -r row; do i=$((i+1)); if [ $i -eq $seen ]; then lines="$row"; fi; done < "$0.script"
+    fi
+    out="$out$sep{\"width\":$w,\"height\":$h,\"lines\":[$lines]}"; sep=,
+done
+printf '%s' "$seen" > "$0.seen"
+printf '%s]}' "$out"
+"#;
 
 /// The real FFmpeg, if it is installed with an H.264 encoder.
 fn ffmpeg() -> Option<PathBuf> {
@@ -75,6 +99,7 @@ impl Fixture {
         .unwrap();
         let fixture = Self { dir, ffmpeg: ffmpeg.to_owned(), app };
         fixture.tool("");
+        fixture.engine(ENGINE);
         fixture
     }
 
@@ -97,6 +122,23 @@ impl Fixture {
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// The worker's only `python3`: a stand-in for the text recognition engine.
+    fn engine(&self, script: &str) {
+        let path = self.path("tools/python3");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// What the stand-in engine reads on each frame it is given, in order.
+    fn shows(&self, frames: &[&str]) {
+        fs::write(self.path("tools/python3.script"), frames.join("\n") + "\n").unwrap();
+        let _ = fs::remove_file(self.path("tools/python3.seen"));
+    }
+
+    fn texts(&self, source_id: &str) -> Vec<TextRow> {
+        texts(&self.app.store.connect().unwrap(), source_id).unwrap()
     }
 
     /// Run FFmpeg to make a synthetic recording under the import root.
@@ -286,7 +328,9 @@ fn cuts_a_still_slide_and_text_with_no_cut_become_cited_frames_by_reference() {
     assert_eq!(shown["video_seconds"], 16.0);
     assert_eq!(shown["progress"], 100.0);
     assert_eq!(shown["audio_seconds"], Value::Null);
-    assert!(shown["notice"].as_str().unwrap().contains("without reading on-screen text"));
+    // The stand-in engine read no text on any frame.
+    assert_eq!(shown["text_passages"], 0);
+    assert_eq!(shown["model_revision"].as_str().unwrap().len(), 64);
 
     // The source is a version of its own, with the file's hash and the sampling record.
     let db = f.app.store.connect().unwrap();
@@ -315,9 +359,16 @@ fn cuts_a_still_slide_and_text_with_no_cut_become_cited_frames_by_reference() {
     assert_eq!(sampling["codec"], "h264");
     assert_eq!(sampling["cap_reached"], false);
     assert_eq!(sampling["frames_sampled"], shown["frames_sampled"]);
+    // The engine, its version and every model file are part of the record.
+    assert_eq!(sampling["ocr"]["engine"], "rapidocr");
+    assert_eq!(sampling["ocr"]["version"], "3.10.1");
+    assert_eq!(sampling["ocr"]["min_confidence"], 0.0);
+    assert_eq!(sampling["ocr"]["models"].as_array().unwrap().len(), 2);
     // Existing source tools still read the database.
     let inspected = f.app.sources.inspect(&source_id).unwrap();
     assert_eq!(inspected.extraction_method, "video-frames");
+    assert_eq!(inspected.model.as_deref(), Some("PP-OCRv6-small"));
+    assert_eq!(inspected.model_revision, job.model_revision);
     assert_eq!(inspected.acquisition.unwrap().method, "local_video");
 
     // Nothing is left in the working cache or the resume table.
@@ -546,4 +597,141 @@ fn a_picture_that_starts_later_than_the_sound_is_timed_from_the_sound() {
         assert!((b.time - a.time - 0.5).abs() < 0.002, "{} {}", a.time, b.time);
         assert_eq!((&a.sha256, &a.reason), (&b.sha256, &b.reason));
     }
+}
+
+/// One recognized line, as the engine writes it.
+fn line(text: &str, left: u32, top: u32, confidence: f64) -> String {
+    let (right, bottom) = (left + 200, top + 30);
+    format!(
+        r#"{{"text":{},"box":[[{left},{top}],[{right},{top}],[{right},{bottom}],[{left},{bottom}]],"confidence":{confidence}}}"#,
+        serde_json::to_string(text).unwrap()
+    )
+}
+
+/// Eight seconds of a still card with moving grain: every sample is a new
+/// image, and none of them changes the picture enough to be stored for it.
+fn grainy_card(f: &Fixture, name: &str) {
+    f.generate(
+        name,
+        &[
+            "-f", "lavfi", "-i", "color=c=0x204060:s=640x360:r=10:d=8,noise=alls=6:allf=t",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "10", "-an",
+        ],
+    );
+}
+
+#[test]
+fn text_that_stays_on_screen_is_one_passage_and_points_at_the_frame_where_it_appeared() {
+    let ffmpeg = need_ffmpeg!();
+    let f = Fixture::new(&ffmpeg);
+    grainy_card(&f, "card.mp4");
+    let hello = line("Salut", 40, 300, 0.9);
+    let spaced = line(" Salut  ", 41, 301, 0.5);
+    let two_lines = format!("{},{}", line("jos", 40, 300, 0.8), line("sus", 60, 20, 0.7));
+    f.shows(&[
+        "",
+        &hello,
+        // The same words with other spacing and another confidence: still the same passage.
+        &spaced,
+        &line("Salut lume", 40, 300, 0.95),
+        "",
+        // Two lines, sent bottom first.
+        &two_lines,
+        &two_lines,
+        &two_lines,
+    ]);
+    let job = f.run("card.mp4", None);
+    assert_eq!(job.state, "completed", "{:?}", job.error);
+    assert_eq!(job.frames_sampled, Some(8));
+    assert_eq!(job.text_passages, Some(3));
+    let source_id = job.source_id.clone().unwrap();
+
+    // The picture never changed. Every image after the first is there for its text.
+    let rows = f.frames(&source_id);
+    assert_eq!(
+        reasons(&rows),
+        [("first", 0.0), ("text", 1.0), ("text", 3.0), ("text", 4.0), ("text", 5.0)]
+    );
+    let found = f.texts(&source_id);
+    let seen: Vec<_> = found
+        .iter()
+        .map(|row| (row.start, row.end, row.text.as_str(), row.confidence, row.frame.as_deref()))
+        .collect();
+    let cite = |frame: usize| format!("{source_id}:f{frame}");
+    assert_eq!(
+        seen,
+        [
+            // The original text and the confidence of the first sample.
+            (1.0, 3.0, "Salut", Some(0.9), Some(cite(2).as_str())),
+            (3.0, 4.0, "Salut lume", Some(0.95), Some(cite(3).as_str())),
+            // Read from the top, and on screen until the video ends.
+            (5.0, 8.0, "sus\njos", Some(0.7), Some(cite(5).as_str())),
+        ]
+    );
+    assert_eq!(found[0].evidence_id, format!("{source_id}:1"));
+    // One box for each line, in the order of the text.
+    assert_eq!(found[2].boxes, [[[60, 20], [260, 20], [260, 50], [60, 50]], [[40, 300], [240, 300], [240, 330], [40, 330]]]);
+    // The text is searchable like any other passage.
+    let hits: i64 = f
+        .app
+        .store
+        .connect()
+        .unwrap()
+        .query_row("SELECT count(*) FROM transcript_fts WHERE transcript_fts MATCH 'lume'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(hits, 1);
+
+    // The same recording read the same way is the same source.
+    f.shows(&["", &hello, &spaced, &line("Salut lume", 40, 300, 0.95), "", &two_lines, &two_lines, &two_lines]);
+    let again = f.run("card.mp4", None);
+    assert_eq!(again.source_id.as_deref(), Some(source_id.as_str()));
+    // Other text is another version beside it. Nothing is merged or replaced.
+    f.shows(&["", &line("Altceva", 40, 300, 0.9)]);
+    let other = f.run("card.mp4", None);
+    assert_eq!(other.state, "completed", "{:?}", other.error);
+    assert_ne!(other.source_id, job.source_id);
+    assert_eq!(f.texts(other.source_id.as_deref().unwrap())[0].text, "Altceva");
+    assert_eq!(f.texts(&source_id).len(), 3);
+}
+
+#[test]
+fn the_confidence_threshold_drops_lines_and_makes_a_different_job() {
+    let ffmpeg = need_ffmpeg!();
+    let f = Fixture::new(&ffmpeg);
+    grainy_card(&f, "card.mp4");
+    let frame = format!("{},{}", line("sigur", 40, 20, 0.9), line("nesigur", 40, 300, 0.3));
+    let all: Vec<&str> = vec![&frame; 8];
+    f.shows(&all);
+    let kept = f.run("card.mp4", None);
+    assert_eq!(f.texts(kept.source_id.as_deref().unwrap())[0].text, "sigur\nnesigur");
+    assert_eq!(f.texts(kept.source_id.as_deref().unwrap())[0].confidence, Some(0.3));
+
+    // A worker under another threshold does not run work queued under this one.
+    f.shows(&all);
+    let stale = f.submit("card.mp4", None);
+    let strict = |f: &Fixture| {
+        let output = f.worker().env("OCR_MIN_CONFIDENCE", "0.5").output().unwrap();
+        assert!(output.status.success());
+    };
+    strict(&f);
+    let stale = f.app.jobs.status(&stale.job_id).unwrap();
+    assert_eq!(
+        stale.error.as_deref(),
+        Some("Sampling settings or input configuration changed. Submit a new job")
+    );
+
+    // Queued under the threshold, the low line is left out and the source is another one.
+    let app = Investigator::new(Settings { ocr_min_confidence: 0.5, ..f.app.settings.clone() }).unwrap();
+    let job = app
+        .jobs
+        .submit_analysis(VIDEO, "card.mp4", "Synthetic", None, 0, Analysis::Visual, None)
+        .unwrap();
+    f.shows(&all);
+    strict(&f);
+    let done = app.jobs.status(&job.job_id).unwrap();
+    assert_eq!(done.state, "completed", "{:?}", done.error);
+    let found = f.texts(done.source_id.as_deref().unwrap());
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].text.as_str(), found[0].confidence), ("sigur", Some(0.9)));
+    assert_ne!(done.source_id, kept.source_id);
 }

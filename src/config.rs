@@ -141,6 +141,10 @@ pub struct Settings {
     pub max_video_bytes: u64,
     /// How often the picture is sampled when no cut is detected, in milliseconds.
     pub ocr_interval_ms: u64,
+    /// Recognized lines below this confidence are left out. Zero keeps every line.
+    pub ocr_min_confidence: f64,
+    /// Processor threads the text recognition engine may use.
+    pub ocr_threads: usize,
 }
 
 impl Default for Settings {
@@ -200,6 +204,8 @@ impl Default for Settings {
             media_cache_max_bytes: 20 * GIB,
             max_video_bytes: GIB,
             ocr_interval_ms: 2000,
+            ocr_min_confidence: 0.0,
+            ocr_threads: 2,
         }
     }
 }
@@ -476,6 +482,16 @@ impl Settings {
             }
             s.ocr_interval_ms = (seconds * 1000.0).round() as u64;
         }
+        if let Some(raw) = env_nonempty("OCR_MIN_CONFIDENCE") {
+            let floor: f64 = raw
+                .parse()
+                .map_err(|_| Error::validation("Invalid number for OCR_MIN_CONFIDENCE"))?;
+            if !(0.0..=1.0).contains(&floor) {
+                return Err(Error::validation("OCR_MIN_CONFIDENCE out of range [0, 1]"));
+            }
+            s.ocr_min_confidence = floor;
+        }
+        s.ocr_threads = parse_range_usize("OCR_THREADS", s.ocr_threads, 1, 32)?;
         Ok(s)
     }
 

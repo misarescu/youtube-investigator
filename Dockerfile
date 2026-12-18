@@ -15,7 +15,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime-1
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
-# Security updates newer than the pinned Python base, plus pinned media tooling for optional Whisper worker.
+# Security updates newer than the pinned Python base, plus pinned media tooling for the optional worker:
+# FFmpeg for decoding, and the packages of the speech and text recognition bindings.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libc-bin=2.41-12+deb13u6 libc6=2.41-12+deb13u6 \
         libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1 \

@@ -23,6 +23,7 @@ pub(crate) mod chunks;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub mod download_errors;
 pub mod frames;
+pub mod ocr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod sampler;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -55,10 +56,6 @@ pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
 pub const IMAGE_CAP: i64 = 600;
 /// Working space promised per image while a visual job stages its frames.
 pub const STAGE_BYTES_PER_IMAGE: u64 = 512 * 1024;
-/// Until on-screen text is read. Shown on a finished visual job.
-pub const NO_TEXT_NOTICE: &str =
-    "Frames were stored without reading on-screen text. This version has no text recognition";
-
 /// What a job extracts from its recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Analysis {
@@ -96,7 +93,9 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled AND w.state='queued' THEN w.waiting END waiting,\
         CASE WHEN NOT s.cancelled THEN w.frames_sampled END frames_sampled,\
         CASE WHEN NOT s.cancelled THEN w.images_stored END images_stored,\
-        CASE WHEN NOT s.cancelled THEN w.cap_reached END cap_reached \
+        CASE WHEN NOT s.cancelled THEN w.cap_reached END cap_reached,\
+        CASE WHEN NOT s.cancelled AND w.analysis='visual' AND w.state='completed' THEN \
+            (SELECT COUNT(*) FROM passages p WHERE p.source_id=w.source_id) END text_passages \
     FROM job_subscribers s JOIN media_jobs w ON w.id=s.work_id)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,9 +154,9 @@ pub struct Job {
     /// True once a visual job had more changed images than its cap allows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_reached: Option<bool>,
-    /// What a finished visual job did not do.
+    /// On-screen text passages in the source of a completed visual job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notice: Option<String>,
+    pub text_passages: Option<i64>,
 }
 
 /// Progress, speed and remaining time from the values a worker records per window.
@@ -322,7 +321,7 @@ impl Jobs {
             frames_sampled: r.get(20)?,
             images_stored: r.get(21)?,
             cap_reached: r.get(22)?,
-            notice: (visual && state == "completed").then(|| NO_TEXT_NOTICE.to_owned()),
+            text_passages: r.get(23)?,
             progress,
             eta_seconds,
             real_time_factor,
@@ -364,12 +363,14 @@ impl Jobs {
         };
         if req.visual {
             // A visual run does not depend on the speech model. It does depend
-            // on how often the picture is sampled.
+            // on how often the picture is sampled and on what reads its text.
             let payload = serde_json::json!([
                 req,
                 root.unwrap_or_else(|| "None".into()),
                 "visual",
                 self.store.settings.ocr_interval_ms,
+                ocr::model_revision(),
+                self.store.settings.ocr_min_confidence,
             ]);
             return Ok(hex::encode(Sha256::digest(
                 serde_json::to_vec(&payload).unwrap(),

@@ -191,7 +191,23 @@ pub fn list() -> Value {
             })
         })
         .collect();
-    json!({ "models": models })
+    // The text recognition models are not downloaded. They arrive inside the
+    // engine's package, which the dependency lock pins by hash.
+    let ocr = crate::jobs::ocr::MODELS;
+    json!({
+        "models": models,
+        "text_recognition": {
+            "engine": crate::jobs::ocr::ENGINE,
+            "version": crate::jobs::ocr::ENGINE_VERSION,
+            "model": crate::jobs::ocr::MODEL,
+            "source": crate::jobs::ocr::MODEL_SOURCE,
+            "license": crate::jobs::ocr::MODEL_LICENSE,
+            "revision": crate::jobs::ocr::model_revision(),
+            "bytes": ocr.iter().map(|part| part.bytes).sum::<u64>(),
+            "files": ocr,
+            "installed_by": "locks/media.txt",
+        },
+    })
 }
 
 fn measure(path: &Path) -> io::Result<(u64, String)> {
