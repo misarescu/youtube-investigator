@@ -341,6 +341,7 @@ pub fn verify_archive_pcm(
             alignment: "owner_attested_zero_offset".into(),
             video_duration_ms: entry.video_duration_ms,
             decoded_samples_16khz: samples,
+            stream_offset_ms: None,
         },
     ))
 }

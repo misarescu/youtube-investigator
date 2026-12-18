@@ -690,8 +690,12 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
         "submit_job" => {
             reject_unknown_keys(
                 args,
-                &["video", "file", "origin", "language", "priority", "analysis"],
+                &["video", "file", "origin", "language", "priority", "analysis", "max_images"],
             )?;
+            let max_images = match args.get("max_images") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(opt_i64(args, "max_images", 0)?),
+            };
             let job = app.jobs.submit_analysis(
                 req_str(args, "video")?,
                 req_str(args, "file")?,
@@ -699,6 +703,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                 opt_str(args, "language")?,
                 opt_i64(args, "priority", 0)?,
                 crate::jobs::Analysis::parse(opt_str(args, "analysis")?)?,
+                max_images,
             )?;
             Ok(serde_json::to_value(job).unwrap())
         }

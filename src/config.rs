@@ -139,6 +139,8 @@ pub struct Settings {
     pub media_cache_max_bytes: u64,
     /// The largest video file a visual job may read. Audio keeps `max_media_bytes`.
     pub max_video_bytes: u64,
+    /// How often the picture is sampled when no cut is detected, in milliseconds.
+    pub ocr_interval_ms: u64,
 }
 
 impl Default for Settings {
@@ -197,6 +199,7 @@ impl Default for Settings {
             media_cache_dir: None,
             media_cache_max_bytes: 20 * GIB,
             max_video_bytes: GIB,
+            ocr_interval_ms: 2000,
         }
     }
 }
@@ -464,6 +467,15 @@ impl Settings {
         s.media_cache_max_bytes =
             parse_range_u64("MEDIA_CACHE_MAX_BYTES", s.media_cache_max_bytes, GIB, 1024 * GIB)?;
         s.max_video_bytes = parse_range_u64("MAX_VIDEO_BYTES", s.max_video_bytes, 1, 8 * GIB)?;
+        if let Some(raw) = env_nonempty("OCR_INTERVAL_SECONDS") {
+            let seconds: f64 = raw
+                .parse()
+                .map_err(|_| Error::validation("Invalid number for OCR_INTERVAL_SECONDS"))?;
+            if !(0.5..=30.0).contains(&seconds) {
+                return Err(Error::validation("OCR_INTERVAL_SECONDS out of range [0.5, 30]"));
+            }
+            s.ocr_interval_ms = (seconds * 1000.0).round() as u64;
+        }
         Ok(s)
     }
 

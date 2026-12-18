@@ -944,7 +944,7 @@ fn a_gpu_run_that_ends_the_binding_continues_on_the_cpu() {
 
 #[test]
 fn a_visual_job_waits_for_cache_space_and_both_queues_two_independent_jobs() {
-    use youtube_investigator::jobs::{Analysis, VISUAL_UNAVAILABLE};
+    use youtube_investigator::jobs::Analysis;
 
     let f = Fixture::new();
     fs::write(f.dir.path().join("demo.mp4"), b"fictional").unwrap();
@@ -957,7 +957,7 @@ fn a_visual_job_waits_for_cache_space_and_both_queues_two_independent_jobs() {
     let app = Investigator::new(settings).unwrap();
     let jobs = &app.jobs;
     let both = |priority| {
-        jobs.submit_analysis(VIDEO, "demo.mp4", "Synthetic", Some("en"), priority, Analysis::Both)
+        jobs.submit_analysis(VIDEO, "demo.mp4", "Synthetic", Some("en"), priority, Analysis::Both, None)
             .unwrap()
     };
     let speech = both(0);
@@ -1013,12 +1013,16 @@ fn a_visual_job_waits_for_cache_space_and_both_queues_two_independent_jobs() {
         .unwrap();
     assert_eq!(reserved, 0);
 
-    // The speech job is done, so nothing needs the file any more. It is evicted,
-    // the visual job starts, and in this version it ends with a fixed message.
+    // The speech job is done, so nothing needs the file any more. It is evicted
+    // and the visual job starts. The stand-in file is no video, so the job
+    // ends with a fixed message about the file.
     assert_eq!(worker(), json!({"started":1}));
     let failed = jobs.status(&visual.job_id).unwrap();
     assert_eq!(failed.state, "failed");
-    assert_eq!(failed.error.as_deref(), Some(VISUAL_UNAVAILABLE));
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("Cannot read the video. Expected a complete MP4, MOV, WebM or Matroska file with a video stream")
+    );
     assert!(failed.waiting.is_none());
     let (entries, reserved): (i64, i64) = db
         .query_row(

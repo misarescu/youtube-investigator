@@ -19,8 +19,8 @@ use super::chunks::{
     plan_windows, repetition_flags, stitch,
 };
 use super::{
-    INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, RESUME_SECONDS, VISUAL_UNAVAILABLE,
-    now_unix, url_audio,
+    INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, RESUME_SECONDS, now_unix, sampler,
+    url_audio,
 };
 use crate::config::{Settings, WhisperDevice};
 use crate::db::Store;
@@ -162,7 +162,7 @@ fn model_revision(root: &Path) -> Result<String> {
 
 /// Linux caps the address space of the attempt and everything it starts. Darwin
 /// ignores this limit, so its supervisor counts resident pages instead.
-fn limit_memory(_s: &Settings) -> Result<()> {
+pub(super) fn limit_memory(_s: &Settings) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         // CUDA maps far more address space than it uses, so a GPU run has no cap here.
@@ -369,6 +369,7 @@ impl Jobs {
             alignment: URL_AUDIO_ALIGNMENT.into(),
             video_duration_ms: (listed * 1000.0).round() as i64,
             decoded_samples_16khz: samples as i64,
+            stream_offset_ms: None,
         });
         Ok((pcm, guard))
     }
@@ -383,8 +384,12 @@ impl Jobs {
             )?)
         })?;
         if visual {
-            // The speech model plays no part in a visual run.
-            return Err(Error::archive(VISUAL_UNAVAILABLE));
+            // The speech model plays no part in a visual run. Every failure
+            // is reported in words about the picture.
+            return self.execute_visual(lease).map_err(|error| match error {
+                Error::Archive(_) => error,
+                _ => Error::archive(sampler::VISUAL_FAILED),
+            });
         }
         let model = Path::new(&s.whisper_model);
         let revision = model_revision(model)?;
@@ -729,6 +734,7 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "MEDIA_CACHE_DIR",
         "MEDIA_CACHE_MAX_BYTES",
         "MAX_VIDEO_BYTES",
+        "OCR_INTERVAL_SECONDS",
         // Read by the attempt and passed to the downloader's command line alone.
         "URL_MEDIA_PROXY",
         // Read only when WHISPER_DEVICE=cuda, and passed to the binding alone.
