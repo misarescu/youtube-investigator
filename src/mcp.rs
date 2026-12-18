@@ -22,6 +22,7 @@ use crate::search::{
     untagged_text_warning,
 };
 use crate::semantic::{SemanticRequest, semantic_search};
+use crate::notes::{NoteRequest, merge_paging, note_frame, search_notes};
 use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
 use crate::timeline::{FrameRequest, Region, TimelineRequest, get_frame, lookup_frame, timeline};
 use crate::workflow::investigate;
@@ -86,6 +87,7 @@ pub fn research_tools() -> HashSet<&'static str> {
         "investigation_status",
         "get_timeline",
         "get_frame",
+        "note_frame",
     ]);
     set
 }
@@ -115,6 +117,7 @@ pub fn role_tools(role: Role) -> HashSet<&'static str> {
                 "analyze",
                 "submit_finding",
                 "label_speaker",
+                "note_frame",
             ]);
         }
         Role::Worker => {
@@ -387,6 +390,30 @@ fn dispatch_tool_inner(
                 speaker: opt_str(args, "speaker")?.map(ToString::to_string),
             };
             label_speaker(&app.store, req, &app.settings.agent_name)
+        }
+        "note_frame" => {
+            reject_unknown_keys(args, &["evidence_id", "note", "note_id"])?;
+            // Withdrawing a note takes an explicit null, never a forgotten argument.
+            if !args.contains_key("note") {
+                return Err(Error::validation(
+                    "Missing required parameter 'note': pass the note, or null with note_id to withdraw it",
+                ));
+            }
+            let note_id = match args.get("note_id") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_i64()
+                        .filter(|id| *id >= 1)
+                        .ok_or_else(|| Error::validation(crate::notes::NOTE_ID_ERROR))?,
+                ),
+            };
+            let req = NoteRequest {
+                evidence_id: req_str(args, "evidence_id")?.to_string(),
+                note: opt_str(args, "note")?.map(ToString::to_string),
+                note_id,
+            };
+            note_frame(&app.store, req, &app.settings.agent_name)
         }
         "submit_finding" => {
             let req: Finding = parse_json(req_object(args, "request")?.clone(), "request")?;
@@ -867,7 +894,16 @@ fn dispatch_tool_inner(
             let (rows, total) = app.store.search_page(query, &opts, limit, offset)?;
             let mut warnings = acronym_warnings(query, alts.as_deref(), case_sensitive);
             warnings.extend(untagged_text_warning(opts.language, opts.modality));
-            Ok(render_evidence_response(&rows, total, offset, format, warnings))
+            let mut response = render_evidence_response(&rows, total, offset, format, warnings);
+            // Notes are matched beside the passages and returned in a field of
+            // their own: they are what an agent wrote, not what the video holds.
+            if opts.modality.reads_notes() {
+                let (hits, notes_total) = search_notes(&app.store, query, &opts, limit, offset)?;
+                if let Value::Object(map) = &mut response {
+                    merge_paging(map, &hits, total, notes_total, limit, offset);
+                }
+            }
+            Ok(response)
         }
         "get_context" => {
             reject_unknown_keys(

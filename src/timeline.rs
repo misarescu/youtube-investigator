@@ -45,16 +45,16 @@ pub const INLINE_SIDE: u32 = 1024;
 /// A time after every stored time, for a range left open at the end.
 const HORIZON: f64 = 1e12;
 /// The most passages and notes listed on one frame.
-const PER_FRAME: i64 = 100;
+pub(crate) const PER_FRAME: i64 = 100;
 /// The most line boxes listed on one passage.
 const BOXES: usize = 200;
 const CROP_QUALITY: u8 = 90;
 
-fn stamp_url(video: &str, time: f64) -> String {
+pub(crate) fn stamp_url(video: &str, time: f64) -> String {
     format!("https://www.youtube.com/watch?v={video}&t={}s", time.floor() as i64)
 }
 
-fn shown_video(raw: String) -> String {
+pub(crate) fn shown_video(raw: String) -> String {
     if id_re().is_match(&raw) {
         raw
     } else {

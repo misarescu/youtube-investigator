@@ -72,7 +72,7 @@ installed version are available.
 | Role | Additional tools |
 | --- | --- |
 | reader | None |
-| investigator | investigate, list_caption_tracks, analyze, submit_finding, label_speaker |
+| investigator | investigate, list_caption_tracks, analyze, submit_finding, label_speaker, note_frame |
 | worker | coordinate |
 | reviewer | review_finding, audit_citations, export_evidence |
 | administrator | coordinate, events, audit_citations, export_evidence, diagnostics |
@@ -98,6 +98,7 @@ for every identity. Each creator has a separate allowance for each kind of row.
 | --- | ---: | --- |
 | `MAX_TASKS_PER_ACTOR` | 1,000 | Tasks created, including finished tasks |
 | `MAX_FINDINGS_PER_ACTOR` | 10,000 | Findings submitted |
+| `MAX_NOTES_PER_ACTOR` | 10,000 | Frame notes kept. A withdrawn note is not counted |
 | `MAX_REVIEWS_PER_ACTOR` | 10,000 | Reviews written, across all findings |
 | `MAX_RUNS_PER_ACTOR` | 1,000 | Local-index and discovery runs, including cancelled runs |
 | `MAX_RESULT_SETS_PER_ACTOR` | 1,000 | Live saved sets, including saves through `investigate` |

@@ -213,7 +213,7 @@ fn stdio_contract() {
             assert_eq!(channel["anyOf"][1]["type"], "null");
         }
     }
-    assert_eq!(names.len(), 46);
+    assert_eq!(names.len(), 47);
     for (alias, replacement) in [
         ("discover", "search_videos"),
         ("metadata", "get_video_metadata"),

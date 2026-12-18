@@ -37,6 +37,10 @@ pub struct ExportRequest {
     pub max_bytes: usize,
     #[serde(default)]
     pub include_provenance: bool,
+    /// List the notes agents wrote on each cited frame. Left out by default:
+    /// a note is an agent's reading, not part of the source record.
+    #[serde(default)]
+    pub include_notes: bool,
 }
 
 fn default_format() -> String {
@@ -430,6 +434,7 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
     // Frames cited on this page, directly or by the on-screen text read off
     // them, by citation, time and hash.
     let mut cited_frames: Vec<Value> = Vec::new();
+    let with_notes = req.include_notes;
     let mut listed: HashSet<String> = HashSet::new();
     let mut rows: Vec<Entry> = Vec::with_capacity(page.len());
     let mut row_vals: Vec<Value> = Vec::with_capacity(page.len());
@@ -442,11 +447,28 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
         for (index, cid) in page.iter().enumerate() {
             let mut list = |frame: &FrameRecord| {
                 if listed.insert(frame.evidence_id.clone()) {
-                    cited_frames.push(json!({
+                    let mut entry = json!({
                         "evidence_id": frame.evidence_id,
                         "time": frame.time,
                         "sha256": frame.sha256,
-                    }));
+                    });
+                    if with_notes {
+                        entry["agent_notes"] = frame
+                            .notes
+                            .iter()
+                            .map(|note| {
+                                json!({
+                                    "note_id": note.note_id,
+                                    "actor": note.actor,
+                                    "created": note.created,
+                                    "note": note.note,
+                                    "origin": "agent-authored",
+                                    "verification_status": "unverified",
+                                })
+                            })
+                            .collect();
+                    }
+                    cited_frames.push(entry);
                 }
             };
             match Citation::parse(cid) {

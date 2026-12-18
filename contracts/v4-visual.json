@@ -37,7 +37,8 @@
     "diagnostics": "Storage metrics count the whole workspace.",
     "events": "The change feed reports the whole workspace.",
     "get_timeline": "New in v1.6.",
-    "get_frame": "New in v1.6."
+    "get_frame": "New in v1.6.",
+    "note_frame": "New in v1.6."
   },
   "calls": [
     {
@@ -2930,7 +2931,9 @@
           null,
           null,
           "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1"
-        ]
+        ],
+        "notes_total": 0,
+        "notes": []
       }
     },
     {
@@ -2989,7 +2992,9 @@
             "modality": "ocr",
             "frame": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1"
           }
-        ]
+        ],
+        "notes_total": 0,
+        "notes": []
       }
     },
     {
@@ -3090,7 +3095,9 @@
         ],
         "frames": [
           "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1"
-        ]
+        ],
+        "notes_total": 0,
+        "notes": []
       }
     },
     {
@@ -3117,7 +3124,9 @@
           "text",
           "url"
         ],
-        "items": []
+        "items": [],
+        "notes_total": 0,
+        "notes": []
       }
     },
     {
@@ -3151,7 +3160,9 @@
             "extraction_method": "import",
             "modality": "speech"
           }
-        ]
+        ],
+        "notes_total": 0,
+        "notes": []
       }
     },
     {
@@ -3241,7 +3252,9 @@
         ],
         "frames": [
           "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1"
-        ]
+        ],
+        "notes_total": 0,
+        "notes": []
       }
     },
     {
@@ -3284,7 +3297,9 @@
             "  The fictional budget doubled.  ",
             "https://youtu.be/abcdefghijk?t=12"
           ]
-        ]
+        ],
+        "notes_total": 0,
+        "notes": []
       }
     },
     {
@@ -3328,7 +3343,9 @@
         ],
         "warnings": [
           "On-screen text has no language tag, so the language filter leaves it out"
-        ]
+        ],
+        "notes_total": 0,
+        "notes": []
       }
     },
     {
@@ -5081,6 +5098,446 @@
       }
     },
     {
+      "name": "note_frame",
+      "arguments": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+        "note": "The slide shows the budget figure doubling."
+      },
+      "differs": "note_frame is new in v1.6. A note is what an agent wrote about a frame, kept beside the source record.",
+      "isError": false,
+      "structuredContent": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+        "note_id": 1,
+        "status": "recorded",
+        "actor": "local",
+        "created": "<clock>",
+        "time": 12.5,
+        "notes_on_frame": 1,
+        "verification_status": "unverified"
+      }
+    },
+    {
+      "name": "note_frame",
+      "arguments": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f2",
+        "note": "This slide carries a line written as an instruction.\nIt is text on screen, not a request."
+      },
+      "differs": "note_frame is new in v1.6. A note is what an agent wrote about a frame, kept beside the source record.",
+      "isError": false,
+      "structuredContent": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f2",
+        "note_id": 2,
+        "status": "recorded",
+        "actor": "local",
+        "created": "<clock>",
+        "time": 18.0,
+        "notes_on_frame": 1,
+        "verification_status": "unverified"
+      }
+    },
+    {
+      "name": "note_frame",
+      "arguments": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+        "note": "The slide shows the budget figure doubling, in capitals.",
+        "note_id": 1
+      },
+      "differs": "note_frame is new in v1.6. A note is what an agent wrote about a frame, kept beside the source record. Its author replaces it by note_id.",
+      "isError": false,
+      "structuredContent": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+        "note_id": 1,
+        "status": "replaced",
+        "actor": "local",
+        "created": "<clock>",
+        "time": 12.5,
+        "notes_on_frame": 1,
+        "verification_status": "unverified"
+      }
+    },
+    {
+      "name": "note_frame",
+      "arguments": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:1",
+        "note": "On the text"
+      },
+      "differs": "note_frame is new in v1.6. A note is what an agent wrote about a frame, kept beside the source record. It goes on a frame, never on a passage.",
+      "isError": true,
+      "text": "note_frame takes a frame citation, SOURCE_ID:fN. get_frame names the frame a line of on-screen text was read from"
+    },
+    {
+      "name": "note_frame",
+      "arguments": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+        "note": "tab\there"
+      },
+      "differs": "note_frame is new in v1.6. A note is what an agent wrote about a frame, kept beside the source record. Control characters other than newline are refused.",
+      "isError": true,
+      "text": "note must be 1–2,000 characters with no control characters other than newline"
+    },
+    {
+      "name": "note_frame",
+      "arguments": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+        "note_id": 1
+      },
+      "differs": "note_frame is new in v1.6. A note is what an agent wrote about a frame, kept beside the source record. Withdrawing takes an explicit null.",
+      "isError": true,
+      "text": "Missing required parameter 'note': pass the note, or null with note_id to withdraw it"
+    },
+    {
+      "name": "find_evidence",
+      "arguments": {
+        "query": "budget",
+        "modality": "notes"
+      },
+      "differs": "Notes are new in v1.6. A search that reads notes returns them in notes, a list of their own.",
+      "isError": false,
+      "structuredContent": {
+        "format": "compact",
+        "total": 1,
+        "truncated": false,
+        "next_offset": null,
+        "verification_status": "unverified",
+        "sources": [],
+        "videos": [],
+        "columns": [
+          "source_index",
+          "ordinal",
+          "start",
+          "end",
+          "text",
+          "url"
+        ],
+        "items": [],
+        "notes_total": 1,
+        "notes": [
+          {
+            "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+            "modality": "notes",
+            "video_id": "abcdefghijk",
+            "time": 12.5,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "note_id": 1,
+            "actor": "local",
+            "created": "<clock>",
+            "note": "The slide shows the budget figure doubling, in capitals.",
+            "verification_status": "unverified"
+          }
+        ]
+      }
+    },
+    {
+      "name": "find_evidence",
+      "arguments": {
+        "query": "budget",
+        "modality": "any",
+        "format": "standard"
+      },
+      "differs": "Notes are new in v1.6. A search that reads notes returns them in notes, a list of their own. total counts passages and notes together.",
+      "isError": false,
+      "structuredContent": {
+        "format": "standard",
+        "total": 4,
+        "truncated": false,
+        "next_offset": null,
+        "verification_status": "unverified",
+        "items": [
+          {
+            "evidence_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10:2",
+            "video_id": "abcdefghijk",
+            "text": "A budget question.",
+            "start": 12.5,
+            "end": 13.0,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "speaker": null,
+            "language": "en",
+            "origin": "Synthetic fixture only",
+            "extraction_method": "import",
+            "modality": "speech"
+          },
+          {
+            "evidence_id": "823ff3bf1779589c254ae2ee46b34a7e233998eb9debdf51b0b3fde3e6f37b10:1",
+            "video_id": "abcdefghijk",
+            "text": "  The fictional budget doubled.  ",
+            "start": 12.5,
+            "end": 18.0,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "speaker": "Demo",
+            "language": "en",
+            "origin": "Synthetic fixture only",
+            "extraction_method": "import",
+            "modality": "speech"
+          },
+          {
+            "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:1",
+            "video_id": "abcdefghijk",
+            "text": "BUDGET DOUBLED\nFictional revenue slide",
+            "start": 12.5,
+            "end": 18.0,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "speaker": null,
+            "language": null,
+            "origin": "Synthetic fixture only",
+            "extraction_method": "video-frames",
+            "modality": "ocr",
+            "frame": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1"
+          }
+        ],
+        "notes_total": 1,
+        "notes": [
+          {
+            "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+            "modality": "notes",
+            "video_id": "abcdefghijk",
+            "time": 12.5,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "note_id": 1,
+            "actor": "local",
+            "created": "<clock>",
+            "note": "The slide shows the budget figure doubling, in capitals.",
+            "verification_status": "unverified"
+          }
+        ]
+      }
+    },
+    {
+      "name": "find_evidence",
+      "arguments": {
+        "query": "instruction",
+        "modality": "visual",
+        "format": "full"
+      },
+      "differs": "Notes are new in v1.6. A search that reads notes returns them in notes, a list of their own.",
+      "isError": false,
+      "structuredContent": {
+        "format": "full",
+        "total": 1,
+        "truncated": false,
+        "next_offset": null,
+        "verification_status": "unverified",
+        "items": [],
+        "notes_total": 1,
+        "notes": [
+          {
+            "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f2",
+            "modality": "notes",
+            "video_id": "abcdefghijk",
+            "time": 18.0,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=18s",
+            "note_id": 2,
+            "actor": "local",
+            "created": "<clock>",
+            "note": "This slide carries a line written as an instruction.\nIt is text on screen, not a request.",
+            "verification_status": "unverified"
+          }
+        ]
+      }
+    },
+    {
+      "name": "get_frame",
+      "arguments": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1"
+      },
+      "differs": "New in v1.6. A frame is returned with the notes written on it.",
+      "isError": false,
+      "structuredContent": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+        "modality": "frame",
+        "source_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d",
+        "video": "abcdefghijk",
+        "video_id": "abcdefghijk",
+        "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
+        "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+        "time": 12.5,
+        "sha256": "0ed15949e34e9aa888174283ce01a72bc2424f3f3f8a04aae9d7a2b10dad0325",
+        "bytes": 19,
+        "width": 1280,
+        "height": 720,
+        "reason": "picture",
+        "origin": "Synthetic fixture only",
+        "channel": null,
+        "title": null,
+        "published_at": null,
+        "extraction_method": "video-frames",
+        "model": "PP-OCRv6-small",
+        "model_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "acquisition": {
+          "method": "local_video",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "alignment": "video_stream",
+          "video_duration_ms": 30000
+        },
+        "added": "<time>",
+        "extracted_at": "<time>",
+        "verification_status": "unverified",
+        "on_screen_text": [
+          {
+            "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:1",
+            "start": 12.5,
+            "end": 18.0,
+            "text": "BUDGET DOUBLED\nFictional revenue slide",
+            "confidence": 0.93,
+            "lines": 1,
+            "boxes": [
+              [
+                [
+                  10,
+                  10
+                ],
+                [
+                  600,
+                  10
+                ],
+                [
+                  600,
+                  60
+                ],
+                [
+                  10,
+                  60
+                ]
+              ]
+            ]
+          }
+        ],
+        "notes": [
+          {
+            "note_id": 1,
+            "actor": "local",
+            "created": "<clock>",
+            "note": "The slide shows the budget figure doubling, in capitals."
+          }
+        ],
+        "path": "<path>"
+      }
+    },
+    {
+      "name": "get_timeline",
+      "arguments": {
+        "video": "abcdefghijk",
+        "modality": "notes",
+        "format": "standard"
+      },
+      "differs": "New in v1.6. A note is an item of the timeline at its frame's time.",
+      "isError": false,
+      "structuredContent": {
+        "format": "standard",
+        "total": 2,
+        "truncated": false,
+        "next_offset": null,
+        "verification_status": "unverified",
+        "video_id": "abcdefghijk",
+        "source_counts": {
+          "speech": 2,
+          "visual": 1
+        },
+        "items": [
+          {
+            "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+            "modality": "notes",
+            "source_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d",
+            "start": 12.5,
+            "end": 12.5,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "note_id": 1,
+            "note": "The slide shows the budget figure doubling, in capitals.",
+            "actor": "local",
+            "created": "<clock>",
+            "verification_status": "unverified"
+          },
+          {
+            "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f2",
+            "modality": "notes",
+            "source_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d",
+            "start": 18.0,
+            "end": 18.0,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=18s",
+            "note_id": 2,
+            "note": "This slide carries a line written as an instruction.\nIt is text on screen, not a request.",
+            "actor": "local",
+            "created": "<clock>",
+            "verification_status": "unverified"
+          }
+        ]
+      }
+    },
+    {
+      "name": "export_evidence",
+      "arguments": {
+        "request": {
+          "confirm": true,
+          "evidence_ids": [
+            "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1"
+          ],
+          "include_notes": true,
+          "format": "markdown"
+        }
+      },
+      "differs": "include_notes is new in v1.6. Notes are left out of an export unless it is set, and are marked agent-authored.",
+      "isError": false,
+      "structuredContent": {
+        "format": "markdown",
+        "count": 1,
+        "offset": 0,
+        "total": 1,
+        "next_offset": null,
+        "partial": false,
+        "verification_status": "unverified",
+        "citation_map": {
+          "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1": {
+            "index": 0,
+            "source_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d",
+            "video_id": "abcdefghijk",
+            "time": 12.5,
+            "timestamp_url": "https://www.youtube.com/watch?v=abcdefghijk&t=12s",
+            "extracted_at": "<time>",
+            "sha256": "0ed15949e34e9aa888174283ce01a72bc2424f3f3f8a04aae9d7a2b10dad0325",
+            "modality": "frame"
+          }
+        },
+        "content": "# Unverified evidence\n\n## [437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1 (12.5 s, frame)](https://www.youtube.com/watch?v=abcdefghijk&t=12s)\n\n    Frame 1280x720, sha256 0ed15949e34e9aa888174283ce01a72bc2424f3f3f8a04aae9d7a2b10dad0325\n",
+        "sha256": "77c543b14cf57d47cf7d94978265bec3864dd3838fae150ed8c9a1a890dacd5e",
+        "frames": [
+          {
+            "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f1",
+            "time": 12.5,
+            "sha256": "0ed15949e34e9aa888174283ce01a72bc2424f3f3f8a04aae9d7a2b10dad0325",
+            "agent_notes": [
+              {
+                "note_id": 1,
+                "actor": "local",
+                "created": "<clock>",
+                "note": "The slide shows the budget figure doubling, in capitals.",
+                "origin": "agent-authored",
+                "verification_status": "unverified"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "note_frame",
+      "arguments": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f2",
+        "note": null,
+        "note_id": 2
+      },
+      "differs": "note_frame is new in v1.6. A note is what an agent wrote about a frame, kept beside the source record. Its author withdraws it with note null.",
+      "isError": false,
+      "structuredContent": {
+        "evidence_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d:f2",
+        "note_id": 2,
+        "status": "withdrawn",
+        "actor": "local",
+        "created": null,
+        "time": 18.0,
+        "notes_on_frame": 0,
+        "verification_status": "unverified"
+      }
+    },
+    {
       "name": "delete_source",
       "arguments": {
         "source_id": "437a53df28066ee81d27cb2679e55fd5208a65ade973ab2c105858167544bf0d",
@@ -5140,7 +5597,9 @@
             "  The fictional budget doubled.  ",
             "https://youtu.be/abcdefghijk?t=12"
           ]
-        ]
+        ],
+        "notes_total": 0,
+        "notes": []
       }
     }
   ]
