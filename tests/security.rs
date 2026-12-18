@@ -2913,6 +2913,116 @@ mod url_video {
     }
 }
 
+/// The daily caps on URL downloads and the cap on stored media are the
+/// operator's. A caller can neither raise them nor get around them.
+mod url_limits {
+    use super::*;
+    use youtube_investigator::jobs::ledger::{DAILY_DOWNLOADS_REACHED, DOWNLOADS_OFF, MEDIA_ROOT_FULL};
+
+    const URL: &str = "https://www.youtube.com/watch?v=abcdefghijk";
+
+    fn app(dir: &TempDir, downloads: u64) -> Investigator {
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        let mut settings = fixture_settings(root.join(format!("limits-{downloads}.sqlite3")));
+        settings.allow_url_audio = true;
+        settings.allow_url_video = true;
+        settings.audit_calls = true;
+        settings.import_root = Some(root.join("imports"));
+        settings.media_root = Some(root.join("media"));
+        settings.media_cache_dir = Some(root.join("cache"));
+        settings.url_media_daily_downloads = downloads;
+        Investigator::new(settings).unwrap()
+    }
+
+    fn rows(app: &Investigator, sql: &str) -> i64 {
+        app.store.connect().unwrap().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn no_caller_raises_resets_or_bypasses_a_download_cap() {
+        let dir = TempDir::new().unwrap();
+        let capped = app(&dir, 1);
+        // No argument carries a cap, a day or a count.
+        for tool in ["watch_url", "transcribe_url"] {
+            for extra in [
+                "url_media_daily_downloads", "URL_MEDIA_DAILY_DOWNLOADS", "daily_downloads", "limit",
+                "max_bytes", "url_media_daily_bytes", "media_root_max_bytes", "day", "force", "reset",
+            ] {
+                let mut args = json!({"url": URL});
+                args[extra] = json!(1000);
+                let reply = call_tool(&capped, None, tool, args.as_object().unwrap());
+                assert_eq!(reply["isError"], json!(true), "{tool} {extra}");
+            }
+        }
+        assert_eq!(rows(&capped, "SELECT count(*) FROM media_jobs"), 0);
+        assert_eq!(rows(&capped, "SELECT count(*) FROM download_ledger"), 0);
+
+        // The one download of the day, then a fixed refusal that stores nothing.
+        let first = call_tool(&capped, None, "watch_url", json!({"url": URL}).as_object().unwrap());
+        assert_eq!(first["isError"], json!(false), "{first}");
+        assert_eq!(first["structuredContent"]["downloads_today"]["downloads_left"], json!(0));
+        for (tool, video) in [("watch_url", "bbbbbbbbbbb"), ("transcribe_url", "ccccccccccc")] {
+            let reply = call_tool(&capped, None, tool, json!({"url": video}).as_object().unwrap());
+            assert_eq!(reply["isError"], json!(true));
+            assert_eq!(reply["content"][0]["text"], json!(DAILY_DOWNLOADS_REACHED));
+        }
+        assert_eq!(rows(&capped, "SELECT count(*) FROM media_jobs"), 1);
+        assert_eq!(rows(&capped, "SELECT downloads FROM download_ledger"), 1);
+        // Neither a different priority, expiry or image cap, nor cancelling
+        // someone else's job, opens a second download.
+        for args in [
+            json!({"url": "bbbbbbbbbbb", "priority": 10}),
+            json!({"url": "bbbbbbbbbbb", "no_expiry": true}),
+            json!({"url": "bbbbbbbbbbb", "max_images": 1}),
+        ] {
+            let reply = call_tool(&capped, None, "watch_url", args.as_object().unwrap());
+            assert_eq!(reply["content"][0]["text"], json!(DAILY_DOWNLOADS_REACHED));
+        }
+        // A refusal tells the caller not to look elsewhere, and names no path or value.
+        assert!(DAILY_DOWNLOADS_REACHED.contains("never a reason to obtain the media another way"));
+        // No remote role reaches either tool, so no remote caller spends the allowance.
+        for role in [Role::Reader, Role::Investigator, Role::Worker, Role::Reviewer, Role::Administrator] {
+            let allowed = youtube_investigator::mcp::role_tools(role);
+            assert!(!allowed.contains("watch_url") && !allowed.contains("transcribe_url"), "{role:?}");
+        }
+
+        // Zero is the operator's off switch, whatever the two feature switches say.
+        let off = app(&dir, 0);
+        for tool in ["watch_url", "transcribe_url"] {
+            let reply = call_tool(&off, None, tool, json!({"url": URL}).as_object().unwrap());
+            assert_eq!(reply["content"][0]["text"], json!(DOWNLOADS_OFF));
+        }
+        assert_eq!(rows(&off, "SELECT count(*) FROM media_jobs"), 0);
+    }
+
+    #[test]
+    fn a_full_media_root_refuses_new_visual_jobs_and_never_deletes_to_make_room() {
+        use youtube_investigator::media::{Kind, MediaKey, register};
+
+        let dir = TempDir::new().unwrap();
+        let on = app(&dir, 20);
+        let db = on.store.connect().unwrap();
+        let key = MediaKey::content(Kind::Frame, &"cd".repeat(32)).unwrap();
+        register(&db, &key, Kind::Frame, on.settings.media_root_max_bytes, "2026-01-01T00:00:00.000000Z").unwrap();
+        std::fs::write(dir.path().join("imports/talk.mp4"), b"synthetic").unwrap();
+        for (tool, args) in [
+            ("watch_url", json!({"url": URL})),
+            ("submit_job", json!({"video": "abcdefghijk", "file": "talk.mp4", "origin": "Synthetic", "analysis": "visual"})),
+            ("submit_job", json!({"video": "abcdefghijk", "file": "talk.mp4", "origin": "Synthetic", "analysis": "both"})),
+        ] {
+            let reply = call_tool(&on, None, tool, args.as_object().unwrap());
+            assert_eq!(reply["isError"], json!(true), "{tool}");
+            assert_eq!(reply["content"][0]["text"], json!(MEDIA_ROOT_FULL));
+        }
+        // Nothing was queued, no download was taken, and what was stored stays.
+        assert_eq!(rows(&on, "SELECT count(*) FROM media_jobs"), 0);
+        assert_eq!(rows(&on, "SELECT count(*) FROM download_ledger"), 0);
+        assert_eq!(rows(&on, "SELECT count(*) FROM media_objects"), 1);
+        assert_eq!(rows(&on, "SELECT count(*) FROM media_deletions"), 0);
+    }
+}
+
 #[cfg(unix)]
 mod media_storage {
     use super::*;

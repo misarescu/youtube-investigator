@@ -178,21 +178,24 @@ impl Jobs {
         })();
         fresh.map_err(|_| failed(DownloadFailure::Other))?;
 
-        // One download at a time across every worker on this workspace.
-        self.take_download_lock(lease)?;
-        let fetched = download(
-            settings,
-            &Download {
-                dir: &dir,
-                video,
-                output: "video.%(ext)s",
-                format: FORMAT,
-                max_bytes: settings.max_video_bytes,
-                template: TEMPLATE,
-            },
-            |output| parse_info(output, video),
-        );
-        self.release_download_lock(lease);
+        // One download at a time across every worker on this workspace, and
+        // counted against the day from the moment the downloader starts.
+        let fetched = self.metered(lease, |meter| {
+            download(
+                settings,
+                &Download {
+                    dir: &dir,
+                    video,
+                    output: "video.%(ext)s",
+                    format: FORMAT,
+                    max_bytes: settings.max_video_bytes,
+                    template: TEMPLATE,
+                    prefix: "video.",
+                },
+                meter,
+                |output| parse_info(output, video),
+            )
+        });
         let found = match fetched {
             Ok(found) => found,
             Err(error) => {

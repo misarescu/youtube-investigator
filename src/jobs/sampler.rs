@@ -27,7 +27,7 @@ use super::frames::{
     ProbeFault, ProbeReader, Reason, SCENE_THRESHOLD, SIGNATURE_BYTES, STRETCH_SECONDS, Selector,
     Stamp, StampReader, TICKS_PER_SECOND, picture_changed, plan_stretches,
 };
-use super::{IMAGE_CAP, INPUT_SQL, JobInput, Jobs, now_unix, url_video};
+use super::{IMAGE_CAP, INPUT_SQL, JobInput, Jobs, ledger, now_unix, url_video};
 use crate::config::Settings;
 use crate::error::{Error, Result};
 use crate::evidence::{
@@ -36,7 +36,7 @@ use crate::evidence::{
 };
 use crate::imports::{file_identity, open_import};
 use crate::ingestion::executable;
-use crate::media::{Cache, Kind, Local, MediaKey, Storage, private_dir, register};
+use crate::media::{Cache, Kind, Local, MediaKey, Storage, private_dir, register, stored_bytes};
 use crate::sources;
 use crate::visual::{self, VisualRun};
 
@@ -957,11 +957,33 @@ impl Jobs {
         if let (Some(listed), Some(record)) = (&download, sampling.as_object_mut()) {
             record.insert("stream_height".into(), json!(listed.height));
         }
+        // Nothing is written under MEDIA_ROOT that would take it past its cap,
+        // and nothing stored is removed to make room. What is already stored
+        // there under the same content hash adds nothing.
+        let keeps_video = download.is_some() && s.keep_video;
+        let adding = self.with_tx(|db| {
+            let mut known = db.prepare("SELECT 1 FROM media_objects WHERE root='media' AND key=?")?;
+            let mut adding = 0u64;
+            let mut seen = BTreeSet::new();
+            for frame in frames.iter().filter(|frame| seen.insert(frame.sha256.as_str())) {
+                let image = MediaKey::content(Kind::Frame, &frame.sha256)?;
+                if !known.exists([image.as_str()])? {
+                    adding += frame.bytes;
+                }
+            }
+            if keeps_video && !known.exists([MediaKey::content(Kind::Video, &file_sha256)?.as_str()])? {
+                adding += file_bytes;
+            }
+            if adding > 0 && ledger::media_root_full(db, s, adding)? {
+                return Err(Error::archive(ledger::MEDIA_ROOT_FULL));
+            }
+            Ok(adding)
+        })?;
         // With KEEP_VIDEO the file goes under MEDIA_ROOT before the source that
         // refers to it is stored, as the images do.
         let storage = Local::new(s);
         let mut kept: Option<(MediaKey, bool)> = None;
-        if download.is_some() && s.keep_video {
+        if keeps_video {
             let video_key = MediaKey::content(Kind::Video, &file_sha256)?;
             let wrote = storage.check(&video_key)? != Some(file_bytes);
             if wrote {
@@ -1002,6 +1024,10 @@ impl Jobs {
                         params![stored.source_id, media_id],
                     )?;
                     video_bytes = file_bytes;
+                }
+                // Checked again under the lock, where no other job can be storing.
+                if adding > 0 && stored_bytes(db)? > s.media_root_max_bytes {
+                    return Err(Error::archive(ledger::MEDIA_ROOT_FULL));
                 }
                 db.execute("DELETE FROM job_chunks WHERE work_key=?", [&key])?;
                 let now = now_unix();
@@ -1064,7 +1090,7 @@ impl Jobs {
 }
 
 /// Processor seconds this attempt and the decoders it has finished have used.
-fn cpu_seconds() -> f64 {
+pub(super) fn cpu_seconds() -> f64 {
     let mut total = 0.0;
     for who in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN] {
         // SAFETY: `usage` is written by a successful call only.

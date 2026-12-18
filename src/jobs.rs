@@ -23,6 +23,7 @@ pub(crate) mod chunks;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub mod download_errors;
 pub mod frames;
+pub mod ledger;
 pub mod ocr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod sampler;
@@ -61,7 +62,6 @@ pub const WAITING_FOR_DOWNLOAD: &str = "waiting_for_download";
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) const DOWNLOAD_LOCK: &str = "url_download";
 /// The input kinds whose worker starts the downloader.
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) const URL_KINDS: [&str; 2] = ["url_audio", "url_video"];
 
 /// Video containers a visual job reads. Audio-only files have no picture.
@@ -109,7 +109,11 @@ const COLUMNS_SQL: &str = "SELECT * FROM (\
         CASE WHEN NOT s.cancelled THEN w.images_stored END images_stored,\
         CASE WHEN NOT s.cancelled THEN w.cap_reached END cap_reached,\
         CASE WHEN NOT s.cancelled AND w.analysis='visual' AND w.state='completed' THEN \
-            (SELECT COUNT(*) FROM passages p WHERE p.source_id=w.source_id) END text_passages \
+            (SELECT COUNT(*) FROM passages p WHERE p.source_id=w.source_id) END text_passages,\
+        CASE WHEN NOT s.cancelled THEN w.downloaded_bytes END downloaded_bytes,\
+        CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.cpu_seconds END cpu_seconds,\
+        CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.wall_seconds END wall_seconds,\
+        CASE WHEN NOT s.cancelled AND w.state='completed' THEN w.stored_bytes END stored_bytes \
     FROM job_subscribers s JOIN media_jobs w ON w.id=s.work_id)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +175,24 @@ pub struct Job {
     /// On-screen text passages in the source of a completed visual job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_passages: Option<i64>,
+    /// Bytes a URL job's download has transferred so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<i64>,
+    /// Processor seconds the completed attempt and its helpers used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_seconds: Option<f64>,
+    /// Seconds the completed attempt took from start to finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_seconds: Option<f64>,
+    /// Bytes the completed job's source refers to under `MEDIA_ROOT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_bytes: Option<i64>,
+    /// On the result of queueing a visual job: what it is likely to take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<ledger::Estimate>,
+    /// On the result of queueing a URL job: what is left of today's allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads_today: Option<ledger::DownloadsLeft>,
 }
 
 /// Progress, speed and remaining time from the values a worker records per window.
@@ -284,7 +306,12 @@ impl Jobs {
             // Cache space promised to an attempt goes back when the attempt ends,
             // including when its lease lapsed just above.
             Cache::release_ended(&db)?;
-            f(&db)
+            // A download that was counted and never started is given back the
+            // same way, before and after whatever this call changes.
+            ledger::release_ended(&db)?;
+            let value = f(&db)?;
+            ledger::release_ended(&db)?;
+            Ok(value)
         })();
         match res {
             Ok(v) => {
@@ -344,6 +371,12 @@ impl Jobs {
             analysis: visual.then(|| "visual".to_owned()),
             waiting: r.get(19)?,
             visual_job: None,
+            downloaded_bytes: r.get(24)?,
+            cpu_seconds: r.get(25)?,
+            wall_seconds: r.get(26)?,
+            stored_bytes: r.get(27)?,
+            estimate: None,
+            downloads_today: None,
         })
     }
 
@@ -354,6 +387,11 @@ impl Jobs {
         let sql = format!("{COLUMNS_SQL} WHERE job_id=?");
         db.query_row(&sql, [job_id], Self::row_to_job)
             .map_err(|_| Error::validation("Job unavailable"))
+    }
+
+    fn estimate(&self, db: &Connection, video: &str) -> Result<ledger::Estimate> {
+        let added = crate::sources::iso_micros(crate::sources::now_utc());
+        ledger::estimate(db, &self.store.settings, video, &added)
     }
 
     /// Working space a visual job is promised before it starts.
@@ -481,10 +519,16 @@ impl Jobs {
             if queued >= self.store.settings.max_queued_jobs as i64 {
                 return Err(Error::validation("Job queue full. Retry later"));
             }
+            // New work that will download takes one of today's downloads. Joining
+            // work that is already queued takes nothing: it is one download.
+            let download_day = URL_KINDS
+                .contains(&req.input_kind.as_str())
+                .then(|| ledger::reserve(db, &self.store.settings, now as i64))
+                .transpose()?;
             let wid = Uuid::new_v4().simple().to_string();
             db.execute(
-                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry,analysis,image_cap) \
-                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
+                "INSERT INTO media_jobs(id,video,input_kind,identity,language,file,origin,state,created,work_key,no_expiry,analysis,image_cap,download_day) \
+                 VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)",
                 rusqlite::params![
                     &wid,
                     &req.video,
@@ -498,6 +542,7 @@ impl Jobs {
                     req.no_expiry,
                     if req.visual { "visual" } else { "speech" },
                     req.image_cap,
+                    download_day,
                 ],
             )?;
             wid
@@ -616,7 +661,12 @@ impl Jobs {
         self.with_tx(|db| {
             let visual = visual
                 .as_ref()
-                .map(|input| self.enqueue(db, input, priority, None, None))
+                .map(|input| {
+                    ledger::check_media_root(db, s, 0)?;
+                    let mut job = self.enqueue(db, input, priority, None, None)?;
+                    job.estimate = Some(self.estimate(db, &job.video_id)?);
+                    Ok::<_, Error>(job)
+                })
                 .transpose()?;
             match (&speech, visual) {
                 (Some(input), visual) => {
@@ -698,7 +748,11 @@ impl Jobs {
             visual: false,
             image_cap: None,
         };
-        self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
+        self.with_tx(|db| {
+            let mut job = self.enqueue(db, &input, priority, None, None)?;
+            job.downloads_today = Some(ledger::left(db, s, now_unix() as i64)?);
+            Ok(job)
+        })
     }
 
     /// Queue a download of one video stream for visual sampling. The worker
@@ -734,7 +788,14 @@ impl Jobs {
             // The default is not stored, so asking for it is the same job as not asking.
             image_cap: max_images.filter(|cap| *cap != IMAGE_CAP),
         };
-        self.with_tx(|db| self.enqueue(db, &input, priority, None, None))
+        self.with_tx(|db| {
+            // A job that would have nowhere to put its frames takes no download.
+            ledger::check_media_root(db, s, 0)?;
+            let mut job = self.enqueue(db, &input, priority, None, None)?;
+            job.estimate = Some(self.estimate(db, &job.video_id)?);
+            job.downloads_today = Some(ledger::left(db, s, now_unix() as i64)?);
+            Ok(job)
+        })
     }
 
     pub fn status(&self, job_id: &str) -> Result<Job> {
@@ -797,6 +858,9 @@ impl Jobs {
             }
             if input.visual && self.store.settings.media_root.is_none() {
                 return Err(Error::validation(MEDIA_ROOT_REQUIRED));
+            }
+            if input.visual {
+                ledger::check_media_root(db, &self.store.settings, 0)?;
             }
             self.enqueue(db, &input, job.priority, Some(&job), prev_key.as_deref())
         })

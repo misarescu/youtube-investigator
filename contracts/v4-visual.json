@@ -2455,7 +2455,7 @@
       "arguments": {
         "request": {}
       },
-      "differs": "Storage metrics count the whole workspace, so sources and passages include the visual source. The url_media_proxy_configured metric arrived in v1.5.1.",
+      "differs": "Storage metrics count the whole workspace, so sources and passages include the visual source. The url_media_proxy_configured metric arrived in v1.5.1. v1.6 adds today's URL downloads and volume with their caps, and stored media with its cap.",
       "isError": false,
       "structuredContent": {
         "metrics": {
@@ -2487,6 +2487,12 @@
           "tasks_failed": 0,
           "worker_capacity": 1,
           "url_media_proxy_configured": 0,
+          "url_downloads_today": 0,
+          "url_downloads_daily_limit": 20,
+          "url_download_bytes_today": 0,
+          "url_download_bytes_daily_limit": 5368709120,
+          "media_root_bytes": 38,
+          "media_root_max_bytes": 10737418240,
           "worker_slots_used": 0,
           "worker_utilization_ratio": 0.0,
           "media_jobs_completed": 0,
@@ -2512,7 +2518,7 @@
           "estimated_tokens_saved": 0
         },
         "operations": [],
-        "measurement": "Retained audited calls. Rate uses starts over 60 seconds. Latency includes completed successes and errors. Dictionary response bytes and net savings vs full items use compact UTF-8 JSON, estimated at four bytes per token. Discovery counts accumulate audited investigate responses including resumes. Gaps count reported coverage only. Provider units and search calls use the current Pacific day. Local usage counts retained completed media jobs and live worker slots, without pricing or CPU-time estimates."
+        "measurement": "Retained audited calls. Rate uses starts over 60 seconds. Latency includes completed successes and errors. Dictionary response bytes and net savings vs full items use compact UTF-8 JSON, estimated at four bytes per token. Discovery counts accumulate audited investigate responses including resumes. Gaps count reported coverage only. Provider units, search calls and URL downloads use the current Pacific day. URL download counts include downloads that are queued and not yet started. Stored media is counted from its reference rows. Local usage counts retained completed media jobs and live worker slots, without pricing or CPU-time estimates."
       }
     },
     {
