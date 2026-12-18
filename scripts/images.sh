@@ -19,7 +19,7 @@ for profile in 0 1; do
         .discover.videos[0].video_id == "abcdefghijk" and
         .languages == [{"language":"en","segments":2}] and
         .diagnostics.metrics.passages == 2 and
-        .maintenance.backup.schema == 17 and
+        .maintenance.backup.schema == 18 and
         .search[0].extraction_method == "fixture" and
         .substring[0].start == 12
     ' >/dev/null
