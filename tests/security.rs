@@ -5345,6 +5345,10 @@ mod storage_security {
                 format!("http://127.0.0.1:{port}"),
             )
             .env("IMPORT_ROOT_ALLOW_HTTP", "1");
+        // Winsock resolves its provider DLLs relative to SystemRoot. Preserve
+        // that OS setting while excluding user credentials and proxy settings.
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
         command
     }
 
