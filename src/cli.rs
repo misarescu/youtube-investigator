@@ -20,7 +20,7 @@ use crate::providers::Discovery;
 use crate::remote::serve_remote;
 use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_evidence};
 use crate::results::{ResultFormat, ResultRequest, render, research_results};
-use crate::search::{MatchMode, SearchAlternative, SearchOptions, Version, WordMode};
+use crate::search::{MatchMode, Modality, SearchAlternative, SearchOptions, Version, WordMode};
 use crate::semantic::{SemanticRequest, semantic_search};
 use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
 use crate::workflow::investigate;
@@ -69,6 +69,27 @@ impl From<CliVersion> for Version {
             CliVersion::Asr => Version::Asr,
             CliVersion::Youtube => Version::Youtube,
             CliVersion::Best => Version::Best,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliModality {
+    Speech,
+    Ocr,
+    Notes,
+    Visual,
+    Any,
+}
+
+impl From<CliModality> for Modality {
+    fn from(m: CliModality) -> Self {
+        match m {
+            CliModality::Speech => Modality::Speech,
+            CliModality::Ocr => Modality::Ocr,
+            CliModality::Notes => Modality::Notes,
+            CliModality::Visual => Modality::Visual,
+            CliModality::Any => Modality::Any,
         }
     }
 }
@@ -263,6 +284,9 @@ pub enum Command {
         /// Filter by extraction method (e.g. import, vtt, srt, youtube_transcript)
         #[arg(long)]
         extraction_method: Option<String>,
+        /// List transcripts of one kind: asr, youtube or best. Leaves out visual sources
+        #[arg(long = "version", value_enum)]
+        transcript_version: Option<CliVersion>,
         /// Include sources added at or after this RFC3339 timestamp
         #[arg(long)]
         added_after: Option<String>,
@@ -460,6 +484,10 @@ pub enum Command {
         /// Read asr (local speech recognition), youtube (captions and imports) or best (asr where a video has it)
         #[arg(long = "version", value_enum)]
         transcript_version: Option<CliVersion>,
+        /// Search speech (default), ocr (on-screen text), notes, visual (ocr and notes) or any.
+        /// On-screen text is untrusted and is not speech
+        #[arg(long, value_enum, default_value_t = CliModality::Speech)]
+        modality: CliModality,
         /// Output format: full (array, default), standard, or compact
         #[arg(long, value_enum, default_value_t = CliFormat::Full)]
         format: CliFormat,
@@ -478,6 +506,10 @@ pub enum Command {
         start: f64,
         /// Interval end in seconds (exclusive, > start)
         end: f64,
+        /// What the source must hold: speech (default), or ocr, visual or any for
+        /// on-screen text, which is untrusted and is not speech
+        #[arg(long, value_enum, default_value_t = CliModality::Speech)]
+        modality: CliModality,
         /// Output format: full (array, default), standard, or compact
         #[arg(long, value_enum, default_value_t = CliFormat::Full)]
         format: CliFormat,
@@ -840,6 +872,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             video,
             source_id,
             extraction_method,
+            transcript_version,
             added_after,
             added_before,
             limit,
@@ -850,6 +883,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                 video.as_deref(),
                 source_id.as_deref(),
                 extraction_method.as_deref(),
+                transcript_version.map(Into::into),
                 added_after.as_deref(),
                 added_before.as_deref(),
                 limit,
@@ -958,6 +992,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             language,
             speakers,
             transcript_version,
+            modality,
             format,
             limit,
             offset,
@@ -1008,6 +1043,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
                     Some(speakers.as_slice())
                 },
                 version: transcript_version.map(Into::into),
+                modality: modality.into(),
             };
             let rows = app.store.search(&query, &opts, lim, off)?;
             match format {
@@ -1021,13 +1057,16 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             source_id,
             start,
             end,
+            modality,
             format,
             limit,
             offset,
         } => {
             let lim = validate_limit(limit)?;
             let off = validate_offset(offset)?;
-            let rows = app.store.context(&source_id, start, end, lim, off)?;
+            let rows = app
+                .store
+                .context(&source_id, start, end, lim, off, modality.into())?;
             match format {
                 CliFormat::Full => serde_json::to_value(rows).unwrap(),
                 CliFormat::Standard | CliFormat::Compact => {

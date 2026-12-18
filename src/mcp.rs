@@ -18,7 +18,8 @@ use crate::providers::Discovery;
 use crate::reports::{AuditRequest, ExportRequest, audit_citations, export_evidence};
 use crate::results::{ResultFormat, ResultRequest, render, research_results};
 use crate::search::{
-    MatchMode, SearchAlternative, SearchOptions, Version, WordMode, acronym_warnings,
+    MatchMode, Modality, SearchAlternative, SearchOptions, Version, WordMode, acronym_warnings,
+    untagged_text_warning,
 };
 use crate::semantic::{SemanticRequest, semantic_search};
 use crate::speakers::{LabelRequest, SpeakerRequest, label_speaker, speaker_turns};
@@ -263,6 +264,13 @@ fn parse_word_mode(args: &Map<String, Value>) -> Result<WordMode> {
         _ => Err(Error::validation(
             "Expected word_mode exact, prefix, romanian or substring",
         )),
+    }
+}
+
+fn parse_modality(args: &Map<String, Value>) -> Result<Modality> {
+    match opt_str(args, "modality")? {
+        Some(value) => Modality::parse(value),
+        None => Ok(Modality::Speech),
     }
 }
 
@@ -620,6 +628,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                     "video",
                     "source_id",
                     "extraction_method",
+                    "version",
                     "added_after",
                     "added_before",
                     "limit",
@@ -638,6 +647,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                 opt_str(args, "video")?,
                 opt_str(args, "source_id")?,
                 opt_str(args, "extraction_method")?,
+                parse_version(args)?,
                 opt_str(args, "added_after")?,
                 opt_str(args, "added_before")?,
                 limit,
@@ -791,6 +801,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                     "language",
                     "speakers",
                     "version",
+                    "modality",
                     "match",
                     "word_mode",
                     "alternatives",
@@ -839,15 +850,17 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                 fuzzy: opt_bool(args, "fuzzy", false)?,
                 speakers: speakers.as_deref(),
                 version: parse_version(args)?,
+                modality: parse_modality(args)?,
             };
             let (rows, total) = app.store.search_page(query, &opts, limit, offset)?;
-            let warnings = acronym_warnings(query, alts.as_deref(), case_sensitive);
+            let mut warnings = acronym_warnings(query, alts.as_deref(), case_sensitive);
+            warnings.extend(untagged_text_warning(opts.language, opts.modality));
             Ok(render_evidence_response(&rows, total, offset, format, warnings))
         }
         "get_context" => {
             reject_unknown_keys(
                 args,
-                &["source_id", "start", "end", "limit", "offset", "format"],
+                &["source_id", "start", "end", "modality", "limit", "offset", "format"],
             )?;
             let format = parse_result_format(args)?;
             let limit = crate::evidence::validate_limit(opt_i64(args, "limit", 100)?)?;
@@ -858,6 +871,7 @@ fn dispatch_tool_inner(app: &Investigator, name: &str, args: &Map<String, Value>
                 req_f64(args, "end")?,
                 limit,
                 offset,
+                parse_modality(args)?,
             )?;
             Ok(render_evidence_response(&rows, total, offset, format, Vec::new()))
         }

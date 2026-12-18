@@ -10,7 +10,7 @@ use crate::db::Store;
 use crate::error::{EVIDENCE_ID_ERROR, Error, Result};
 use crate::evidence::{Evidence, citation_re, set_id_re, validate_source_id};
 use crate::results::{ResultFormat, json_size, load_set, render};
-use crate::search::casefold;
+use crate::search::{SPEECH, casefold};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -683,6 +683,9 @@ fn compact_claim(claim: &Value, src_index: &HashMap<&str, usize>) -> Value {
     Value::Object(out)
 }
 
+pub const ANALYZE_TEXT: &str = "This result set holds on-screen text, which is not speech. \
+     Pass those citations as evidence_ids to analyze them";
+
 pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
     if request.set_id.is_some() == request.evidence_ids.is_some() {
         return Err(Error::validation(
@@ -745,6 +748,7 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
         }
     }
 
+    let named = request.set_id.is_none();
     let (raw_ids, partial) = if let Some(sid) = &request.set_id {
         if !set_id_re().is_match(sid) {
             return Err(Error::invalid_hex_id("set_id"));
@@ -774,6 +778,15 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
         return Err(Error::validation("Select 1–100 citations for analysis"));
     }
     let rows = store.resolve(&ids)?;
+    // Analysis reads speech. On-screen text is taken only from citations the
+    // caller named one by one, never from a saved set.
+    if !named
+        && rows
+            .iter()
+            .any(|r| r.modality.as_deref().is_some_and(|m| m != SPEECH))
+    {
+        return Err(Error::validation(ANALYZE_TEXT));
+    }
     let total_chars: usize = rows.iter().map(|r| r.text.chars().count()).sum();
     if total_chars > 100_000 {
         return Err(Error::validation(
@@ -892,6 +905,12 @@ pub fn analyze(store: &Store, request: AnalysisRequest) -> Result<Value> {
         }
         if let Some(flags) = compact.get("quality_flags") {
             obj.insert("evidence_quality_flags".into(), flags.clone());
+        }
+        if let Some(modality) = compact.get("modality") {
+            obj.insert("evidence_modality".into(), modality.clone());
+        }
+        if let Some(frames) = compact.get("frames") {
+            obj.insert("evidence_frames".into(), frames.clone());
         }
         obj.insert("entities".into(), json!(entities));
         obj.insert("claims".into(), Value::Array(compact_claims));

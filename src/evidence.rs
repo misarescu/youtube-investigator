@@ -518,6 +518,24 @@ pub struct Evidence {
     pub verification_status: String,
     pub related_entities: Vec<String>,
     pub related_claims: Vec<String>,
+    /// `speech`, or `ocr` for text read off the picture. Named on every item
+    /// once anything other than speech is on the page or was asked for, and
+    /// left out otherwise, so a page of speech serializes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    /// The frame an on-screen text passage first appeared on, as `SOURCE_ID:fN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+}
+
+/// Name the modality on every item once the caller asked for more than
+/// speech, or anything other than speech is among the items.
+pub fn name_modalities(rows: &mut [Evidence], asked: bool) {
+    if asked || rows.iter().any(|row| row.modality.is_some()) {
+        for row in rows {
+            row.modality.get_or_insert_with(|| "speech".to_string());
+        }
+    }
 }
 
 /// Use the shortest round-trip digits, `.0` on integral values, and

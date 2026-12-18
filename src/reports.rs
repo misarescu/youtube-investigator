@@ -15,6 +15,7 @@ use crate::evidence::{
     validate_offset, validate_source_id,
 };
 use crate::results::{json_size, load_set};
+use crate::search::SPEECH;
 use crate::sources;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,14 +148,14 @@ fn safe_csv_cell(value: &Value) -> String {
 }
 
 fn render_csv(rows: &[Value]) -> Result<String> {
-    let keys: Vec<String> = {
-        let mut ks: Vec<String> = rows[0]
-            .as_object()
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default();
-        ks.sort();
-        ks
-    };
+    // Every record has the same keys, except that on-screen text adds its frame.
+    let keys: Vec<String> = rows
+        .iter()
+        .filter_map(Value::as_object)
+        .flat_map(|record| record.keys().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     // End every CSV record with CRLF.
     let mut wtr = csv::WriterBuilder::new()
         .quote_style(csv::QuoteStyle::Always)
@@ -257,8 +258,13 @@ fn render_report(
         vec![format!("# {title}\n")]
     };
     for (row, rv) in rows.iter().zip(row_vals.iter()) {
+        // Text read off the picture is never presented as something said.
+        let kind = match row.modality.as_deref() {
+            None | Some(SPEECH) => "",
+            Some(_) => ", on-screen text",
+        };
         let heading = format!(
-            "{} ({}–{} s)",
+            "{} ({}–{} s{kind})",
             row.evidence_id,
             format_decimal(row.start),
             format_decimal(row.end)
@@ -370,19 +376,23 @@ pub fn export_evidence(store: &Store, req: ExportRequest) -> Result<Value> {
 
     let mut cmap = Map::new();
     for (index, row) in rows.iter().enumerate() {
-        cmap.insert(
-            row.evidence_id.clone(),
-            json!({
-                "index": index,
-                "source_id": row.source_id,
-                "video_id": row.video_id,
-                "start": row.start,
-                "end": row.end,
-                "timestamp_url": row.timestamp_url,
-                "extracted_at": row.extracted_at,
-                "text_sha256": sha256_hex(&row.text),
-            }),
-        );
+        let mut entry = json!({
+            "index": index,
+            "source_id": row.source_id,
+            "video_id": row.video_id,
+            "start": row.start,
+            "end": row.end,
+            "timestamp_url": row.timestamp_url,
+            "extracted_at": row.extracted_at,
+            "text_sha256": sha256_hex(&row.text),
+        });
+        if let Some(modality) = &row.modality {
+            entry["modality"] = json!(modality);
+        }
+        if let Some(frame) = &row.frame {
+            entry["frame"] = json!(frame);
+        }
+        cmap.insert(row.evidence_id.clone(), entry);
     }
 
     let content = match req.format.as_str() {
