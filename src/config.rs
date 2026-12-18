@@ -391,9 +391,6 @@ impl Settings {
             }
         };
         s.read_storage(storage::from_env)?;
-        if [&s.remote_import, &s.remote_media].into_iter().flatten().any(|r| r.bucket.is_none()) {
-            return Err(Error::validation("WebDAV storage is not enabled in this build"));
-        }
         if let Some(m) = env_nonempty("WHISPER_MODEL") {
             s.whisper_model = m;
         }

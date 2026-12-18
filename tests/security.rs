@@ -5457,6 +5457,39 @@ mod storage_security {
     }
 
     #[test]
+    fn webdav_refuses_login_errors_and_never_redirects_basic_credentials() {
+        let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        trap.set_nonblocking(true).unwrap();
+        let other = format!("http://{}", trap.local_addr().unwrap());
+        let dir = TempDir::new().unwrap();
+        for (code, message) in [(401, "Storage access denied"), (307, "Storage unreachable")] {
+            let target = other.clone();
+            let port = serve(axum::Router::new().fallback(move |headers: HeaderMap| {
+                let target = target.clone();
+                async move {
+                    use base64::Engine;
+                    let encoded = base64::engine::general_purpose::STANDARD.encode("synthetic-access:synthetic-secret");
+                    assert_eq!(headers["authorization"], format!("Basic {encoded}"));
+                    (StatusCode::from_u16(code).unwrap(), [("location", target)], "private-response")
+                }
+            }));
+            let output = cli(&dir, port)
+                .env("IMPORT_ROOT", format!("webdav+http://127.0.0.1:{port}/safe%20prefix"))
+                .env("IMPORT_ROOT_USERNAME", "synthetic-access")
+                .env("IMPORT_ROOT_PASSWORD", "synthetic-secret")
+                .env("ALL_PROXY", &other)
+                .env("HTTP_PROXY", &other)
+                .env("NO_PROXY", "")
+                .args(["storage", "check"]).output().unwrap();
+            assert_clean(&output.stdout, port);
+            assert_clean(&output.stderr, port);
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["import"]["error"], message);
+            assert_eq!(trap.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+
+    #[test]
     fn storage_check_never_writes_to_imports_and_probes_multipart_on_media() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let requests = seen.clone();

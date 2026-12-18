@@ -83,6 +83,8 @@ export MEDIA_ROOT_S3_ENDPOINT=https://storage.example.org:9000 MEDIA_ROOT_S3_PAT
 yt-investigator storage check
 ```
 
+For WebDAV, create the two base collections first. Set `IMPORT_ROOT=webdav+https://storage.example.org/recordings/` and `MEDIA_ROOT=webdav+https://storage.example.org/derived/`. Inject `IMPORT_ROOT_USERNAME`, `IMPORT_ROOT_PASSWORD`, `MEDIA_ROOT_USERNAME` and `MEDIA_ROOT_PASSWORD` as service secrets. Use separate accounts and leave `IMPORT_ROOT_ALLOW_HTTP` and `MEDIA_ROOT_ALLOW_HTTP` off. Require a server supporting strong entity tags, ranged GET and MOVE. A WebDAV upload starts over after a disconnect. Allow time for a complete readback when sizing `TRANSFER_TIMEOUT`.
+
 From v1.6 the worker can write files of its own. The database refers to each by a root name (`import` or `media`), a key, a SHA-256 and a size. It never holds a path or the bytes.
 
 | Setting | Default | Purpose |
@@ -99,8 +101,8 @@ From v1.6 the worker can write files of its own. The database refers to each by 
 
 - **Keep `MEDIA_ROOT` and the database on durable storage, and back them up together.** A database without its media has citations that point at nothing. Some hosts drop folders named `dist`, `build`, `out` or `target`, and hidden cache folders such as `.cache`, when a machine is rebuilt or replaced. Never put `MEDIA_ROOT` or the database in one. With remote outputs, the cache must also survive restarts until pending uploads have drained.
 - **Keep the three places apart.** `MEDIA_ROOT` must not be inside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, nor contain either. The cache must be outside all of them. A process that finds an overlap stops at startup with a fixed message. `IMPORT_ROOT` is only ever read.
-- **Names come from content.** A stored file's key is derived from its SHA-256, never from a caller's text, and every path component is opened without following a link. Two sources that hold the same image share one file, which is deleted when the last of them is deleted or expires.
-- **The cache is reserved before use.** A job is promised its full working space before it starts, all or nothing. If the space is taken, the job stays queued, `job_status` and `list_jobs` show `waiting: "waiting_for_cache"`, and later jobs are not held up. A `watch_url` job is promised `MAX_VIDEO_BYTES` for its download on top of its staged frames, so the cache must be larger than that. Files that no queued or running job needs are evicted, least recently used first. A job that needs more than the whole cap fails at once. A crashed worker's reservation is released when its lease expires.
+- **Names come from content.** A stored file's key is derived from its SHA-256, never from a caller's text, and the local backend opens every component without following a link. A remote server controls its own aliases and links. Two sources that hold the same image share one file, which is deleted when the last of them is deleted or expires.
+- **The cache is reserved before use.** A job is promised its full working space before it starts, all or nothing. If the space is taken, the job stays queued, `job_status` and `list_jobs` show `waiting_for_cache` or `waiting_for_upload`, and later jobs are not held up. A `watch_url` job is promised `MAX_VIDEO_BYTES` for its download on top of its staged frames, so the cache must be larger than that. Files that no queued or running job needs are evicted, least recently used first. A job that needs more than the whole cap fails at once. A crashed worker's reservation is released when its lease expires.
 
 ## Release checks
 

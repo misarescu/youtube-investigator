@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod outputs;
-mod s3;
+mod transport;
 
 pub(crate) const FRAME_UNAVAILABLE: &str = "Remote frame unavailable. Retry the request";
 const INTERACTIVE: Duration = Duration::from_secs(10);
@@ -25,7 +25,7 @@ trait Backend {
     fn read(
         &self,
         key: &str,
-        range: Option<(u64, u64)>,
+        range: Option<(u64, u64, u64)>,
         etag: Option<&str>,
         sink: &mut dyn FnMut(bool, &[u8]) -> Result<()>,
     ) -> Result<bool>;
@@ -40,7 +40,7 @@ trait Backend {
 }
 
 fn connect(root: &RemoteRoot, deadline: Instant) -> Result<Box<dyn Backend>> {
-    Ok(Box::new(s3::S3::new(root, deadline)?))
+    Ok(Box::new(transport::HttpBackend::new(root, deadline)?))
 }
 
 pub(crate) fn head(root: &RemoteRoot, key: &str) -> Result<(u64, String)> {
@@ -77,7 +77,7 @@ pub(crate) fn download(
         return Ok(());
     }
     let backend = connect(root, deadline)?;
-    let range = (done != 0).then_some((done, size - 1));
+    let range = (done != 0).then_some((done, size - 1, size));
     backend.read(key, range, Some(etag), &mut |restart, bytes| {
         if restart {
             file.set_len(0).map_err(io)?;
@@ -139,7 +139,7 @@ fn probe(client: &dyn Backend, write: bool) -> Result<(bool, bool)> {
             return Err(Error::archive(CHANGED));
         }
         let mut bytes = vec![];
-        let ranged = client.read(&key, Some((1, 1)), Some(&tag), &mut |_, data| {
+        let ranged = client.read(&key, Some((1, 1, size)), Some(&tag), &mut |_, data| {
             if bytes.len() + data.len() > 1024 {
                 return Err(Error::archive(CHANGED));
             }

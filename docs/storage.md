@@ -1,6 +1,16 @@
 # Media storage
 
-SQLite, its journals, the model and the working cache stay local. An operator can put authorized recordings under `IMPORT_ROOT` and generated frames and retained videos under `MEDIA_ROOT`. Each root can independently use a local directory or S3-compatible storage. Use a dedicated prefix per workspace and root. Keep the same settings on every client and worker that accesses those roots. Only the worker transfers recordings.
+SQLite, its journals, the model and the working cache stay local. An operator can put authorized recordings under `IMPORT_ROOT` and generated frames and retained videos under `MEDIA_ROOT`. Each root can independently use a local directory, S3-compatible storage or WebDAV. Use a dedicated prefix per workspace and root. Keep the same settings on every client and worker that accesses those roots. Only the worker transfers recordings.
+
+## Choose how to use a NAS
+
+| Access | Best fit | Operator requirements |
+| --- | --- | --- |
+| WebDAV | The NAS already offers it and most writes are frames | Basic authentication, strong entity tags, ranged GET, MKCOL and MOVE. Uploads restart from zero and cost a full readback. |
+| S3 server in Docker | Large retained recordings or unreliable connections | Run and maintain the service, scope keys to prefixes, configure incomplete-upload cleanup. Uploads can resume between parts. |
+| NFS mounted by the OS | Trusted machines sharing a reliable network | Mount before startup and use the local backend. Require safe descriptor operations and atomic rename. Check mount availability before writing. |
+
+Keep the database and working cache on local disk in all three cases. Trust a remote root as a whole. An operator must check server-side aliases and symbolic links. The application cannot detect them. A server redirect is always refused and the storage client ignores proxy environment variables.
 
 ## Configure the roots
 
@@ -12,6 +22,7 @@ Inject credentials through the process environment. Never put secrets in a URI, 
 | `_S3_REGION` | Signing region, default `us-east-1` |
 | `_S3_ENDPOINT` | Optional HTTPS origin with port if needed, without bucket, path or credentials |
 | `_S3_PATH_STYLE` | Defaults to 1 with a custom endpoint, 0 otherwise. Set 0 for bucket-in-host addressing |
+| `_USERNAME`, `_PASSWORD` | Required for WebDAV Basic authentication. Supply both through service secrets |
 | `_ALLOW_HTTP` | Only 1 permits plaintext HTTP on a private network. Keep it off elsewhere. TLS verification cannot be disabled |
 
 Example for Scaleway Object Storage in Paris, with credentials supplied by the service manager. Replace the example bucket with your own.
@@ -34,6 +45,18 @@ yt-investigator storage check
 ```
 
 Grant the input identity only `s3:GetObject` on `arn:aws:s3:::research/recordings/*`. Grant the output identity `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on `arn:aws:s3:::research/derived/*`. No bucket listing, creation or administration permission is needed. Apply a bucket lifecycle rule to abandon incomplete multipart uploads after a suitable recovery interval. Aborting can fail during an outage.
+
+For WebDAV create separate input and output collections and grant the input account read-only access. Grant the output account read, create, overwrite, MOVE and delete within its collection. Inject the username and password for each root, then run the probe.
+
+```sh
+export IMPORT_ROOT=webdav+https://storage.example.org/recordings/
+export MEDIA_ROOT=webdav+https://storage.example.org/derived/
+yt-investigator storage check
+```
+
+WebDAV supports HTTP Basic only. Prefer HTTPS with a trusted certificate. For an explicitly trusted private network, `webdav+http://` also requires the corresponding root’s `_ALLOW_HTTP=1`. HTTP exposes reusable credentials and media on the connection. Private DNS names rely on the operator to resolve them to private addresses. No setting disables certificate verification.
+
+The worker makes missing folders below the base collection with MKCOL. It uploads to a temporary sibling, verifies the size and SHA-256 by reading the object back, then publishes it with MOVE. A crash may leave a temporary file until retry or deletion. The final length is checked before delivery is recorded. An interrupted WebDAV upload starts at byte zero, including for large retained videos. Download resume still works. If ranged reads or MOVE fail on your NAS, choose S3 or mount NFS.
 
 `storage check` is CLI-only. Place a small file of 2 to 1,024 bytes under `.yi-probe/read` in the input prefix for its read test. It never writes there. For outputs it writes, checks and deletes a unique test object under `.yi-probe/`. It reports a round-trip time in milliseconds and whether the server honored a range. For S3 output it also starts and aborts a multipart session without sending parts. On an input root the multipart flag describes only the protocol because the probe cannot test upload permissions.
 
@@ -73,5 +96,18 @@ Removal and expiry hide citations immediately. The last reference queues deletio
 For a disposable S3 output prefix, the manual test below uploads 1 GiB of generated data, reconnects between parts, interrupts a download, resumes it, verifies SHA-256 and confirms deletion. Run only with explicit authorization and adequate capacity.
 
 ```sh
-cargo test --offline --locked --lib storage::s3::tests::live_s3_resume -- --exact --ignored --nocapture
+cargo test --offline --locked --lib storage::transport::s3::tests::live_s3_resume -- --exact --ignored --nocapture
 ```
+
+For an empty disposable WebDAV output collection, these manual checks use generated data only. The large check sends up to 1.5 GiB and reads back 1 GiB. Allow time for both directions. Remove the disposable collection after testing.
+
+```sh
+cargo test --offline --locked --lib storage::transport::webdav::tests::live_webdav_range -- --exact --ignored --nocapture
+cargo test --offline --locked --lib storage::transport::webdav::tests::live_webdav_large -- --exact --ignored --nocapture
+```
+
+### Results on 2026-12-18
+
+- NAS S3 over private HTTP passed the CLI check and the 1 GiB test. A slow connection exposed a timeout during an earlier attempt. With progress-based timeouts, the client reconnected after 32 parts, completed all 64, resumed the interrupted download, verified SHA-256 and confirmed deletion. Only one test key was available. A separate read-only identity and its denial of writes remain unverified. Scaleway and AWS S3 were not tested live.
+- NAS WebDAV over private HTTP passed stable HEAD, exact 206 bytes 1048576–2097151 of a 4 MiB sample, MKCOL, PUT, MOVE, DELETE and subsequent 404. The CLI and Rust backend passed the small-file checks. Interrupting a direct 1 GiB PUT halfway left a readable 512 MiB partial file. Two direct large PUT attempts lost their connections during concurrent S3 testing. HTTPS certificate trust was unverified for both services.
+- Local storage and loopback S3 and WebDAV servers produced identical speech and visual source IDs, passages, citations, frame hashes and timings on synthetic recordings with FFmpeg, Faster-Whisper and RapidOCR.

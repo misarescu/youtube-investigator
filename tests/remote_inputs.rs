@@ -48,6 +48,10 @@ fn executable(path: &Path, script: &str) {
 
 impl Rig {
     fn new(reply: Reply, size: u64) -> Self {
+        Self::backend(reply, size, false)
+    }
+
+    fn backend(reply: Reply, size: u64, webdav: bool) -> Self {
         let root = TempDir::new().unwrap();
         let dir = root.path();
         let model = dir.join("model");
@@ -58,7 +62,7 @@ impl Rig {
         executable(
             &dir.join("ffmpeg"),
             r#"
-            test -z "${IMPORT_ROOT-}${IMPORT_ROOT_SECRET_ACCESS_KEY-}${JOB_LEASE-}"
+            test -z "${IMPORT_ROOT-}${IMPORT_ROOT_SECRET_ACCESS_KEY-}${IMPORT_ROOT_PASSWORD-}${IMPORT_ROOT_USERNAME-}${JOB_LEASE-}"
             test "$(/bin/cat)" = fictional
             /bin/dd if=/dev/zero bs=32000 count=1 2>/dev/null
         "#,
@@ -66,7 +70,7 @@ impl Rig {
         executable(
             &dir.join("python3"),
             r#"
-            test -z "${IMPORT_ROOT-}${IMPORT_ROOT_SECRET_ACCESS_KEY-}${JOB_LEASE-}"
+            test -z "${IMPORT_ROOT-}${IMPORT_ROOT_SECRET_ACCESS_KEY-}${IMPORT_ROOT_PASSWORD-}${IMPORT_ROOT_USERNAME-}${JOB_LEASE-}"
             /bin/cat >/dev/null
             printf '%s' '{"language":"en","segments":[{"start":0,"end":1,"text":"Synthetic."}]}'
         "#,
@@ -135,7 +139,7 @@ impl Rig {
             remote_import: Some(RemoteRoot {
                 endpoint: endpoint.clone(),
                 prefix: "recordings".into(),
-                bucket: Some("example".into()),
+                bucket: (!webdav).then(|| "example".into()),
                 region: "us-east-1".into(),
                 path_style: true,
                 username: Secret::new("synthetic"),
@@ -193,6 +197,14 @@ impl Rig {
             .env("TRANSFER_TIMEOUT", "60")
             .env("JOB_TIMEOUT", "2")
             .args(["worker", "--once"]);
+        if settings.remote_import.as_ref().unwrap().bucket.is_none() {
+            cmd.env(
+                "IMPORT_ROOT",
+                format!("webdav+{}/recordings", self.endpoint),
+            )
+            .env("IMPORT_ROOT_USERNAME", "synthetic")
+            .env("IMPORT_ROOT_PASSWORD", "fixture");
+        }
         cmd
     }
 
@@ -267,8 +279,13 @@ fn one_head_for_both_and_no_request_for_invalid_keys_or_url_audio() {
 
 #[test]
 fn dropped_body_resumes_or_restarts_and_same_bytes_reuse_the_source() {
-    for reply in [Reply::Resume, Reply::Restart] {
-        let r = Rig::new(reply, 9);
+    for (reply, webdav) in [
+        (Reply::Resume, false),
+        (Reply::Restart, false),
+        (Reply::Resume, true),
+        (Reply::Restart, true),
+    ] {
+        let r = Rig::backend(reply, 9, webdav);
         let job = r.submit("speech.wav");
         r.run(1);
         let done = r.status(&job);
@@ -289,6 +306,14 @@ fn dropped_body_resumes_or_restarts_and_same_bytes_reuse_the_source() {
         {
             let requests = r.requests.lock().unwrap();
             assert_eq!(requests.len(), 3);
+            if webdav {
+                assert!(
+                    requests
+                        .iter()
+                        .all(|request| request.contains("authorization: basic ")
+                            && request.contains(" /recordings/speech.wav "))
+                );
+            }
             assert!(requests[1].contains("if-match: \"v1\""));
             assert!(requests[2].contains("if-match: \"v1\""));
             assert!(requests[2].contains("range: bytes=4-"));
