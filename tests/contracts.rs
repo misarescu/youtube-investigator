@@ -75,15 +75,40 @@ fn stdio_contract() {
             // Fields added in v1.6 are optional, so a speech job reads as it did.
             assert_eq!(job["properties"]["analysis"]["enum"], json!(["visual"]));
             assert_eq!(job["properties"]["waiting"]["enum"], json!(["waiting_for_cache"]));
-            for optional in ["analysis", "waiting", "visual_job"] {
+            let methods = json!(["faster-whisper", "video-frames"]);
+            assert_eq!(job["properties"]["extraction_method"]["enum"], methods);
+            assert_eq!(job["properties"]["images_stored"]["maximum"], 600);
+            for optional in [
+                "analysis",
+                "waiting",
+                "visual_job",
+                "video_seconds",
+                "frames_sampled",
+                "images_stored",
+                "cap_reached",
+                "notice",
+            ] {
                 assert!(!job["required"].as_array().unwrap().contains(&json!(optional)));
+                if optional != "visual_job" {
+                    assert!(job["properties"][optional]["description"].is_string(), "{optional}");
+                }
             }
+        }
+        // A record of the picture has no decoded audio, so that field is no longer required.
+        let acquisition = &tool["outputSchema"]["$defs"]["Acquisition"];
+        if acquisition.is_object() {
+            assert_eq!(acquisition["required"], json!(["sha256", "video_duration_ms"]));
+            assert_eq!(acquisition["properties"]["method"]["enum"][2], "local_video");
+            assert_eq!(acquisition["properties"]["stream_offset_ms"]["type"], "integer");
+            assert_eq!(acquisition["additionalProperties"], false);
         }
         if tool["name"] == "submit_job" {
             let analysis = &tool["inputSchema"]["properties"]["analysis"];
             assert_eq!(analysis["enum"], json!(["speech", "visual", "both"]));
             assert_eq!(analysis["default"], "speech");
             assert_eq!(tool["outputSchema"]["properties"]["visual_job"]["type"], "object");
+            let cap = &tool["inputSchema"]["properties"]["max_images"]["anyOf"][0];
+            assert_eq!((&cap["minimum"], &cap["maximum"]), (&json!(1), &json!(600)));
         }
         if tool["name"] == "find_evidence" {
             let channel = &tool["inputSchema"]["properties"]["channel"];

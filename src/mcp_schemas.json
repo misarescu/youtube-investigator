@@ -5373,13 +5373,14 @@
       "$defs": {
         "Acquisition": {
           "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file.",
+          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file. local_video: the picture of a local video file sampled by a visual job, with the digest of the file and frame times taken from the video stream.",
           "properties": {
             "method": {
               "default": "owner_archive",
               "enum": [
                 "owner_archive",
-                "url_audio"
+                "url_audio",
+                "local_video"
               ],
               "title": "Method",
               "type": "string"
@@ -5393,7 +5394,8 @@
               "default": "owner_attested_zero_offset",
               "enum": [
                 "owner_attested_zero_offset",
-                "platform_audio_stream"
+                "platform_audio_stream",
+                "video_stream"
               ],
               "title": "Alignment",
               "type": "string"
@@ -5406,13 +5408,18 @@
             "decoded_samples_16khz": {
               "exclusiveMinimum": 0,
               "title": "Decoded Samples 16Khz",
+              "type": "integer",
+              "description": "Decoded audio samples at 16 kHz. Left out on a local_video record, which decodes no audio."
+            },
+            "stream_offset_ms": {
+              "description": "Present only on a local_video record whose picture and sound start more than 100 ms apart: how many milliseconds later than the sound the picture starts. Frame times already include it, so they share the zero of speech from the same file.",
+              "title": "Stream Offset Ms",
               "type": "integer"
             }
           },
           "required": [
             "sha256",
-            "video_duration_ms",
-            "decoded_samples_16khz"
+            "video_duration_ms"
           ],
           "title": "Acquisition",
           "type": "object"
@@ -5842,13 +5849,14 @@
       "$defs": {
         "Acquisition": {
           "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file.",
+          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file. local_video: the picture of a local video file sampled by a visual job, with the digest of the file and frame times taken from the video stream.",
           "properties": {
             "method": {
               "default": "owner_archive",
               "enum": [
                 "owner_archive",
-                "url_audio"
+                "url_audio",
+                "local_video"
               ],
               "title": "Method",
               "type": "string"
@@ -5862,7 +5870,8 @@
               "default": "owner_attested_zero_offset",
               "enum": [
                 "owner_attested_zero_offset",
-                "platform_audio_stream"
+                "platform_audio_stream",
+                "video_stream"
               ],
               "title": "Alignment",
               "type": "string"
@@ -5875,13 +5884,18 @@
             "decoded_samples_16khz": {
               "exclusiveMinimum": 0,
               "title": "Decoded Samples 16Khz",
+              "type": "integer",
+              "description": "Decoded audio samples at 16 kHz. Left out on a local_video record, which decodes no audio."
+            },
+            "stream_offset_ms": {
+              "description": "Present only on a local_video record whose picture and sound start more than 100 ms apart: how many milliseconds later than the sound the picture starts. Frame times already include it, so they share the zero of speech from the same file.",
+              "title": "Stream Offset Ms",
               "type": "integer"
             }
           },
           "required": [
             "sha256",
-            "video_duration_ms",
-            "decoded_samples_16khz"
+            "video_duration_ms"
           ],
           "title": "Acquisition",
           "type": "object"
@@ -6182,13 +6196,14 @@
       "$defs": {
         "Acquisition": {
           "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file.",
+          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file. local_video: the picture of a local video file sampled by a visual job, with the digest of the file and frame times taken from the video stream.",
           "properties": {
             "method": {
               "default": "owner_archive",
               "enum": [
                 "owner_archive",
-                "url_audio"
+                "url_audio",
+                "local_video"
               ],
               "title": "Method",
               "type": "string"
@@ -6202,7 +6217,8 @@
               "default": "owner_attested_zero_offset",
               "enum": [
                 "owner_attested_zero_offset",
-                "platform_audio_stream"
+                "platform_audio_stream",
+                "video_stream"
               ],
               "title": "Alignment",
               "type": "string"
@@ -6215,13 +6231,18 @@
             "decoded_samples_16khz": {
               "exclusiveMinimum": 0,
               "title": "Decoded Samples 16Khz",
+              "type": "integer",
+              "description": "Decoded audio samples at 16 kHz. Left out on a local_video record, which decodes no audio."
+            },
+            "stream_offset_ms": {
+              "description": "Present only on a local_video record whose picture and sound start more than 100 ms apart: how many milliseconds later than the sound the picture starts. Frame times already include it, so they share the zero of speech from the same file.",
+              "title": "Stream Offset Ms",
               "type": "integer"
             }
           },
           "required": [
             "sha256",
-            "video_duration_ms",
-            "decoded_samples_16khz"
+            "video_duration_ms"
           ],
           "title": "Acquisition",
           "type": "object"
@@ -6713,7 +6734,7 @@
   },
   {
     "name": "submit_job",
-    "description": "Queue authorized local media under IMPORT_ROOT. A separate local worker must be running. analysis chooses what is extracted: speech (the default) transcribes the audio, visual samples the picture of a video file, and both queues two jobs that run and retry on their own, returning the speech job with the visual one in visual_job. Visual analysis needs the operator's MEDIA_ROOT and is refused without it. Files under url-audio belong to transcribe_url and are refused.",
+    "description": "Queue authorized local media under IMPORT_ROOT. A separate local worker must be running. analysis chooses what is extracted: speech (the default) transcribes the audio, visual samples the picture of a video file, and both queues two jobs that run and retry on their own, returning the speech job with the visual one in visual_job. A visual job stores a frame at each cut and whenever the picture changes, as its own source version beside any transcript, and never more than 600 images or max_images. It reads H.264, HEVC, VP9 and AV1 video in mp4, mov, webm or mkv files. Visual analysis needs the operator's MEDIA_ROOT and is refused without it. Files under url-audio belong to transcribe_url and are refused.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -6771,6 +6792,21 @@
           ],
           "title": "Analysis",
           "type": "string"
+        },
+        "max_images": {
+          "anyOf": [
+            {
+              "maximum": 600,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Visual analysis only: store at most this many images for the job. It can lower the default of 600 and never raise it.",
+          "title": "Max Images"
         }
       },
       "required": [
@@ -6837,8 +6873,11 @@
           "title": "Model Revision"
         },
         "extraction_method": {
-          "const": "faster-whisper",
-          "default": "faster-whisper",
+          "description": "faster-whisper on a speech job, video-frames on a visual job.",
+          "enum": [
+            "faster-whisper",
+            "video-frames"
+          ],
           "title": "Extraction Method",
           "type": "string"
         },
@@ -6890,7 +6929,7 @@
               "type": "null"
             }
           ],
-          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio, and always null on a visual job.",
           "title": "Audio Seconds"
         },
         "progress": {
@@ -6904,7 +6943,7 @@
               "type": "null"
             }
           ],
-          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "description": "Percent of the audio transcribed, or of the video sampled on a visual job, counting work restored from an earlier attempt. Null until the worker has read the recording.",
           "title": "Progress"
         },
         "eta_seconds": {
@@ -6917,7 +6956,7 @@
               "type": "null"
             }
           ],
-          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window or stretch finishes and when the job is not running.",
           "title": "Eta Seconds"
         },
         "real_time_factor": {
@@ -6930,7 +6969,7 @@
               "type": "null"
             }
           ],
-          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "description": "Processing seconds per second of recording in this attempt. Below 1 is faster than real time. Null before the first window or stretch finishes.",
           "title": "Real Time Factor"
         },
         "flagged_segments": {
@@ -7003,6 +7042,35 @@
           "description": "With analysis=both, the visual job: the same fields as this job, with analysis set to visual.",
           "title": "Visual Job",
           "type": "object"
+        },
+        "video_seconds": {
+          "description": "Present only on a visual job that has read its file: the length of the picture in seconds. A visual job reports this in place of audio_seconds, which stays null.",
+          "minimum": 0,
+          "title": "Video Seconds",
+          "type": "number"
+        },
+        "frames_sampled": {
+          "description": "Present only on a visual job that has started: frames the decoder has selected so far, at cuts and at the sampling interval.",
+          "minimum": 0,
+          "title": "Frames Sampled",
+          "type": "integer"
+        },
+        "images_stored": {
+          "description": "Present only on a visual job that has started: images kept so far because the picture changed. Never more than the cap of 600 or the job's max_images.",
+          "maximum": 600,
+          "minimum": 0,
+          "title": "Images Stored",
+          "type": "integer"
+        },
+        "cap_reached": {
+          "description": "Present only on a visual job that has started. True once the video had more changed images than the cap allows. Shot changes are then kept ahead of other changes, spread over the whole video.",
+          "title": "Cap Reached",
+          "type": "boolean"
+        },
+        "notice": {
+          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
+          "title": "Notice",
+          "type": "string"
         }
       },
       "required": [
@@ -7134,8 +7202,11 @@
           "title": "Model Revision"
         },
         "extraction_method": {
-          "const": "faster-whisper",
-          "default": "faster-whisper",
+          "description": "faster-whisper on a speech job, video-frames on a visual job.",
+          "enum": [
+            "faster-whisper",
+            "video-frames"
+          ],
           "title": "Extraction Method",
           "type": "string"
         },
@@ -7187,7 +7258,7 @@
               "type": "null"
             }
           ],
-          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio, and always null on a visual job.",
           "title": "Audio Seconds"
         },
         "progress": {
@@ -7201,7 +7272,7 @@
               "type": "null"
             }
           ],
-          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "description": "Percent of the audio transcribed, or of the video sampled on a visual job, counting work restored from an earlier attempt. Null until the worker has read the recording.",
           "title": "Progress"
         },
         "eta_seconds": {
@@ -7214,7 +7285,7 @@
               "type": "null"
             }
           ],
-          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window or stretch finishes and when the job is not running.",
           "title": "Eta Seconds"
         },
         "real_time_factor": {
@@ -7227,7 +7298,7 @@
               "type": "null"
             }
           ],
-          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "description": "Processing seconds per second of recording in this attempt. Below 1 is faster than real time. Null before the first window or stretch finishes.",
           "title": "Real Time Factor"
         },
         "flagged_segments": {
@@ -7294,6 +7365,35 @@
             "waiting_for_cache"
           ],
           "title": "Waiting",
+          "type": "string"
+        },
+        "video_seconds": {
+          "description": "Present only on a visual job that has read its file: the length of the picture in seconds. A visual job reports this in place of audio_seconds, which stays null.",
+          "minimum": 0,
+          "title": "Video Seconds",
+          "type": "number"
+        },
+        "frames_sampled": {
+          "description": "Present only on a visual job that has started: frames the decoder has selected so far, at cuts and at the sampling interval.",
+          "minimum": 0,
+          "title": "Frames Sampled",
+          "type": "integer"
+        },
+        "images_stored": {
+          "description": "Present only on a visual job that has started: images kept so far because the picture changed. Never more than the cap of 600 or the job's max_images.",
+          "maximum": 600,
+          "minimum": 0,
+          "title": "Images Stored",
+          "type": "integer"
+        },
+        "cap_reached": {
+          "description": "Present only on a visual job that has started. True once the video had more changed images than the cap allows. Shot changes are then kept ahead of other changes, spread over the whole video.",
+          "title": "Cap Reached",
+          "type": "boolean"
+        },
+        "notice": {
+          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
+          "title": "Notice",
           "type": "string"
         }
       },
@@ -7429,8 +7529,11 @@
           "title": "Model Revision"
         },
         "extraction_method": {
-          "const": "faster-whisper",
-          "default": "faster-whisper",
+          "description": "faster-whisper on a speech job, video-frames on a visual job.",
+          "enum": [
+            "faster-whisper",
+            "video-frames"
+          ],
           "title": "Extraction Method",
           "type": "string"
         },
@@ -7482,7 +7585,7 @@
               "type": "null"
             }
           ],
-          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio, and always null on a visual job.",
           "title": "Audio Seconds"
         },
         "progress": {
@@ -7496,7 +7599,7 @@
               "type": "null"
             }
           ],
-          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "description": "Percent of the audio transcribed, or of the video sampled on a visual job, counting work restored from an earlier attempt. Null until the worker has read the recording.",
           "title": "Progress"
         },
         "eta_seconds": {
@@ -7509,7 +7612,7 @@
               "type": "null"
             }
           ],
-          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window or stretch finishes and when the job is not running.",
           "title": "Eta Seconds"
         },
         "real_time_factor": {
@@ -7522,7 +7625,7 @@
               "type": "null"
             }
           ],
-          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "description": "Processing seconds per second of recording in this attempt. Below 1 is faster than real time. Null before the first window or stretch finishes.",
           "title": "Real Time Factor"
         },
         "flagged_segments": {
@@ -7590,6 +7693,35 @@
           ],
           "title": "Waiting",
           "type": "string"
+        },
+        "video_seconds": {
+          "description": "Present only on a visual job that has read its file: the length of the picture in seconds. A visual job reports this in place of audio_seconds, which stays null.",
+          "minimum": 0,
+          "title": "Video Seconds",
+          "type": "number"
+        },
+        "frames_sampled": {
+          "description": "Present only on a visual job that has started: frames the decoder has selected so far, at cuts and at the sampling interval.",
+          "minimum": 0,
+          "title": "Frames Sampled",
+          "type": "integer"
+        },
+        "images_stored": {
+          "description": "Present only on a visual job that has started: images kept so far because the picture changed. Never more than the cap of 600 or the job's max_images.",
+          "maximum": 600,
+          "minimum": 0,
+          "title": "Images Stored",
+          "type": "integer"
+        },
+        "cap_reached": {
+          "description": "Present only on a visual job that has started. True once the video had more changed images than the cap allows. Shot changes are then kept ahead of other changes, spread over the whole video.",
+          "title": "Cap Reached",
+          "type": "boolean"
+        },
+        "notice": {
+          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
+          "title": "Notice",
+          "type": "string"
         }
       },
       "required": [
@@ -7618,7 +7750,7 @@
   },
   {
     "name": "job_status",
-    "description": "Read job status, progress percent, estimated seconds remaining, real-time factor, sanitized failure or the completed source ID.",
+    "description": "Read job status, progress percent, estimated seconds remaining, real-time factor, sanitized failure or the completed source ID. A visual job also reports frames sampled, images stored and whether its image cap was reached.",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,
@@ -7695,8 +7827,11 @@
           "title": "Model Revision"
         },
         "extraction_method": {
-          "const": "faster-whisper",
-          "default": "faster-whisper",
+          "description": "faster-whisper on a speech job, video-frames on a visual job.",
+          "enum": [
+            "faster-whisper",
+            "video-frames"
+          ],
           "title": "Extraction Method",
           "type": "string"
         },
@@ -7748,7 +7883,7 @@
               "type": "null"
             }
           ],
-          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio, and always null on a visual job.",
           "title": "Audio Seconds"
         },
         "progress": {
@@ -7762,7 +7897,7 @@
               "type": "null"
             }
           ],
-          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "description": "Percent of the audio transcribed, or of the video sampled on a visual job, counting work restored from an earlier attempt. Null until the worker has read the recording.",
           "title": "Progress"
         },
         "eta_seconds": {
@@ -7775,7 +7910,7 @@
               "type": "null"
             }
           ],
-          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window or stretch finishes and when the job is not running.",
           "title": "Eta Seconds"
         },
         "real_time_factor": {
@@ -7788,7 +7923,7 @@
               "type": "null"
             }
           ],
-          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "description": "Processing seconds per second of recording in this attempt. Below 1 is faster than real time. Null before the first window or stretch finishes.",
           "title": "Real Time Factor"
         },
         "flagged_segments": {
@@ -7856,6 +7991,35 @@
           ],
           "title": "Waiting",
           "type": "string"
+        },
+        "video_seconds": {
+          "description": "Present only on a visual job that has read its file: the length of the picture in seconds. A visual job reports this in place of audio_seconds, which stays null.",
+          "minimum": 0,
+          "title": "Video Seconds",
+          "type": "number"
+        },
+        "frames_sampled": {
+          "description": "Present only on a visual job that has started: frames the decoder has selected so far, at cuts and at the sampling interval.",
+          "minimum": 0,
+          "title": "Frames Sampled",
+          "type": "integer"
+        },
+        "images_stored": {
+          "description": "Present only on a visual job that has started: images kept so far because the picture changed. Never more than the cap of 600 or the job's max_images.",
+          "maximum": 600,
+          "minimum": 0,
+          "title": "Images Stored",
+          "type": "integer"
+        },
+        "cap_reached": {
+          "description": "Present only on a visual job that has started. True once the video had more changed images than the cap allows. Shot changes are then kept ahead of other changes, spread over the whole video.",
+          "title": "Cap Reached",
+          "type": "boolean"
+        },
+        "notice": {
+          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
+          "title": "Notice",
+          "type": "string"
         }
       },
       "required": [
@@ -7884,7 +8048,7 @@
   },
   {
     "name": "list_jobs",
-    "description": "Page local transcription jobs newest first with progress, optionally filtering by state.",
+    "description": "Page local transcription and visual jobs newest first with progress, optionally filtering by state.",
     "annotations": {
       "readOnlyHint": true,
       "destructiveHint": false,
@@ -7988,8 +8152,11 @@
               "title": "Model Revision"
             },
             "extraction_method": {
-              "const": "faster-whisper",
-              "default": "faster-whisper",
+              "description": "faster-whisper on a speech job, video-frames on a visual job.",
+              "enum": [
+                "faster-whisper",
+                "video-frames"
+              ],
               "title": "Extraction Method",
               "type": "string"
             },
@@ -8041,7 +8208,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+              "description": "Decoded audio length in seconds. Null until the worker has decoded the audio, and always null on a visual job.",
               "title": "Audio Seconds"
             },
             "progress": {
@@ -8055,7 +8222,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+              "description": "Percent of the audio transcribed, or of the video sampled on a visual job, counting work restored from an earlier attempt. Null until the worker has read the recording.",
               "title": "Progress"
             },
             "eta_seconds": {
@@ -8068,7 +8235,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+              "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window or stretch finishes and when the job is not running.",
               "title": "Eta Seconds"
             },
             "real_time_factor": {
@@ -8081,7 +8248,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+              "description": "Processing seconds per second of recording in this attempt. Below 1 is faster than real time. Null before the first window or stretch finishes.",
               "title": "Real Time Factor"
             },
             "flagged_segments": {
@@ -8148,6 +8315,35 @@
                 "waiting_for_cache"
               ],
               "title": "Waiting",
+              "type": "string"
+            },
+            "video_seconds": {
+              "description": "Present only on a visual job that has read its file: the length of the picture in seconds. A visual job reports this in place of audio_seconds, which stays null.",
+              "minimum": 0,
+              "title": "Video Seconds",
+              "type": "number"
+            },
+            "frames_sampled": {
+              "description": "Present only on a visual job that has started: frames the decoder has selected so far, at cuts and at the sampling interval.",
+              "minimum": 0,
+              "title": "Frames Sampled",
+              "type": "integer"
+            },
+            "images_stored": {
+              "description": "Present only on a visual job that has started: images kept so far because the picture changed. Never more than the cap of 600 or the job's max_images.",
+              "maximum": 600,
+              "minimum": 0,
+              "title": "Images Stored",
+              "type": "integer"
+            },
+            "cap_reached": {
+              "description": "Present only on a visual job that has started. True once the video had more changed images than the cap allows. Shot changes are then kept ahead of other changes, spread over the whole video.",
+              "title": "Cap Reached",
+              "type": "boolean"
+            },
+            "notice": {
+              "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
+              "title": "Notice",
               "type": "string"
             }
           },
@@ -8270,8 +8466,11 @@
           "title": "Model Revision"
         },
         "extraction_method": {
-          "const": "faster-whisper",
-          "default": "faster-whisper",
+          "description": "faster-whisper on a speech job, video-frames on a visual job.",
+          "enum": [
+            "faster-whisper",
+            "video-frames"
+          ],
           "title": "Extraction Method",
           "type": "string"
         },
@@ -8323,7 +8522,7 @@
               "type": "null"
             }
           ],
-          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio, and always null on a visual job.",
           "title": "Audio Seconds"
         },
         "progress": {
@@ -8337,7 +8536,7 @@
               "type": "null"
             }
           ],
-          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "description": "Percent of the audio transcribed, or of the video sampled on a visual job, counting work restored from an earlier attempt. Null until the worker has read the recording.",
           "title": "Progress"
         },
         "eta_seconds": {
@@ -8350,7 +8549,7 @@
               "type": "null"
             }
           ],
-          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window or stretch finishes and when the job is not running.",
           "title": "Eta Seconds"
         },
         "real_time_factor": {
@@ -8363,7 +8562,7 @@
               "type": "null"
             }
           ],
-          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "description": "Processing seconds per second of recording in this attempt. Below 1 is faster than real time. Null before the first window or stretch finishes.",
           "title": "Real Time Factor"
         },
         "flagged_segments": {
@@ -8431,6 +8630,35 @@
           ],
           "title": "Waiting",
           "type": "string"
+        },
+        "video_seconds": {
+          "description": "Present only on a visual job that has read its file: the length of the picture in seconds. A visual job reports this in place of audio_seconds, which stays null.",
+          "minimum": 0,
+          "title": "Video Seconds",
+          "type": "number"
+        },
+        "frames_sampled": {
+          "description": "Present only on a visual job that has started: frames the decoder has selected so far, at cuts and at the sampling interval.",
+          "minimum": 0,
+          "title": "Frames Sampled",
+          "type": "integer"
+        },
+        "images_stored": {
+          "description": "Present only on a visual job that has started: images kept so far because the picture changed. Never more than the cap of 600 or the job's max_images.",
+          "maximum": 600,
+          "minimum": 0,
+          "title": "Images Stored",
+          "type": "integer"
+        },
+        "cap_reached": {
+          "description": "Present only on a visual job that has started. True once the video had more changed images than the cap allows. Shot changes are then kept ahead of other changes, spread over the whole video.",
+          "title": "Cap Reached",
+          "type": "boolean"
+        },
+        "notice": {
+          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
+          "title": "Notice",
+          "type": "string"
         }
       },
       "required": [
@@ -8459,7 +8687,7 @@
   },
   {
     "name": "retry_job",
-    "description": "Requeue a failed job with the original input. Never retries automatically. Windows the failed attempt finished are kept for 7 days, so the retry resumes after the last one.",
+    "description": "Requeue a failed job with the original input. Never retries automatically. Windows the failed attempt finished are kept for 7 days, so the retry resumes after the last one. A visual job resumes after its last finished minute of video while its staged frames are still in the working cache.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -8536,8 +8764,11 @@
           "title": "Model Revision"
         },
         "extraction_method": {
-          "const": "faster-whisper",
-          "default": "faster-whisper",
+          "description": "faster-whisper on a speech job, video-frames on a visual job.",
+          "enum": [
+            "faster-whisper",
+            "video-frames"
+          ],
           "title": "Extraction Method",
           "type": "string"
         },
@@ -8589,7 +8820,7 @@
               "type": "null"
             }
           ],
-          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio.",
+          "description": "Decoded audio length in seconds. Null until the worker has decoded the audio, and always null on a visual job.",
           "title": "Audio Seconds"
         },
         "progress": {
@@ -8603,7 +8834,7 @@
               "type": "null"
             }
           ],
-          "description": "Percent of the audio transcribed, counting windows restored from an earlier attempt. Null until transcription starts.",
+          "description": "Percent of the audio transcribed, or of the video sampled on a visual job, counting work restored from an earlier attempt. Null until the worker has read the recording.",
           "title": "Progress"
         },
         "eta_seconds": {
@@ -8616,7 +8847,7 @@
               "type": "null"
             }
           ],
-          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window finishes and when the job is not running.",
+          "description": "Estimated seconds until a running job finishes at the speed measured so far. Null before the first window or stretch finishes and when the job is not running.",
           "title": "Eta Seconds"
         },
         "real_time_factor": {
@@ -8629,7 +8860,7 @@
               "type": "null"
             }
           ],
-          "description": "Processing seconds per second of audio in this attempt. Below 1 is faster than real time. Null before the first window finishes.",
+          "description": "Processing seconds per second of recording in this attempt. Below 1 is faster than real time. Null before the first window or stretch finishes.",
           "title": "Real Time Factor"
         },
         "flagged_segments": {
@@ -8696,6 +8927,35 @@
             "waiting_for_cache"
           ],
           "title": "Waiting",
+          "type": "string"
+        },
+        "video_seconds": {
+          "description": "Present only on a visual job that has read its file: the length of the picture in seconds. A visual job reports this in place of audio_seconds, which stays null.",
+          "minimum": 0,
+          "title": "Video Seconds",
+          "type": "number"
+        },
+        "frames_sampled": {
+          "description": "Present only on a visual job that has started: frames the decoder has selected so far, at cuts and at the sampling interval.",
+          "minimum": 0,
+          "title": "Frames Sampled",
+          "type": "integer"
+        },
+        "images_stored": {
+          "description": "Present only on a visual job that has started: images kept so far because the picture changed. Never more than the cap of 600 or the job's max_images.",
+          "maximum": 600,
+          "minimum": 0,
+          "title": "Images Stored",
+          "type": "integer"
+        },
+        "cap_reached": {
+          "description": "Present only on a visual job that has started. True once the video had more changed images than the cap allows. Shot changes are then kept ahead of other changes, spread over the whole video.",
+          "title": "Cap Reached",
+          "type": "boolean"
+        },
+        "notice": {
+          "description": "Present only on a completed visual job: what the run did not do. In this version frames are stored without reading on-screen text.",
+          "title": "Notice",
           "type": "string"
         }
       },
@@ -9287,13 +9547,14 @@
       "$defs": {
         "Acquisition": {
           "additionalProperties": false,
-          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file.",
+          "description": "Recording checks, independent of speech recognition and factual verification. owner_archive: a rights-holder recording matched to its catalog digest. url_audio: audio the operator's worker downloaded with yt-dlp, with the digest of the downloaded file. local_video: the picture of a local video file sampled by a visual job, with the digest of the file and frame times taken from the video stream.",
           "properties": {
             "method": {
               "default": "owner_archive",
               "enum": [
                 "owner_archive",
-                "url_audio"
+                "url_audio",
+                "local_video"
               ],
               "title": "Method",
               "type": "string"
@@ -9307,7 +9568,8 @@
               "default": "owner_attested_zero_offset",
               "enum": [
                 "owner_attested_zero_offset",
-                "platform_audio_stream"
+                "platform_audio_stream",
+                "video_stream"
               ],
               "title": "Alignment",
               "type": "string"
@@ -9320,13 +9582,18 @@
             "decoded_samples_16khz": {
               "exclusiveMinimum": 0,
               "title": "Decoded Samples 16Khz",
+              "type": "integer",
+              "description": "Decoded audio samples at 16 kHz. Left out on a local_video record, which decodes no audio."
+            },
+            "stream_offset_ms": {
+              "description": "Present only on a local_video record whose picture and sound start more than 100 ms apart: how many milliseconds later than the sound the picture starts. Frame times already include it, so they share the zero of speech from the same file.",
+              "title": "Stream Offset Ms",
               "type": "integer"
             }
           },
           "required": [
             "sha256",
-            "video_duration_ms",
-            "decoded_samples_16khz"
+            "video_duration_ms"
           ],
           "title": "Acquisition",
           "type": "object"

@@ -1,7 +1,7 @@
 {
   "contract_version": 4,
   "provider": "fixture",
-  "note": "The optional find_evidence.channel filter accepts up to 256 Unicode code points. A longer value returns a tool error. transcribe_url is refused unless the operator set ALLOW_URL_AUDIO=1. version selects among the transcripts stored for a video. Every job carries error_class, which is null unless the error is one of the fixed URL download failure messages. submit_job accepts analysis (speech, visual or both). Visual analysis is refused unless the operator set MEDIA_ROOT, and a refused call queues nothing.",
+  "note": "The optional find_evidence.channel filter accepts up to 256 Unicode code points. A longer value returns a tool error. transcribe_url is refused unless the operator set ALLOW_URL_AUDIO=1. version selects among the transcripts stored for a video. Every job carries error_class, which is null unless the error is one of the fixed URL download failure messages. submit_job accepts analysis (speech, visual or both). Visual analysis is refused unless the operator set MEDIA_ROOT, and a refused call queues nothing. max_images lowers the image cap of a visual job and is refused on a speech job.",
   "calls": [
     {
       "name": "search_videos",
@@ -987,6 +987,17 @@
         "file": "recording.mp4",
         "origin": "Synthetic fixture only",
         "analysis": "visual"
+      },
+      "isError": true,
+      "structuredContent": null
+    },
+    {
+      "name": "submit_job",
+      "arguments": {
+        "video": "abcdefghijk",
+        "file": "recording.mp4",
+        "origin": "Synthetic fixture only",
+        "max_images": 5
       },
       "isError": true,
       "structuredContent": null

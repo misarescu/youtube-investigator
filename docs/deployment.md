@@ -60,7 +60,7 @@ Settings are read from the process environment (see [.env.example](../.env.examp
 - Workspace: `YOUTUBE_PROVIDER=youtube` (`.env.example` sets `fixture` for offline trials), `EVIDENCE_DB=evidence.sqlite3`, `IMPORT_ROOT` unset (disabled in MCP; CLI defaults to CWD for `ingest` and `ingest-batch` only), `AGENT_NAME=local`, `MAX_ACTIVE_RUNS=16`
 - Transcripts: `MAX_TRANSCRIPT_BYTES=8388608` (8 MiB), `MAX_SEGMENTS=100000`
 - Media & worker: `WHISPER_MODEL=./models/tiny`, `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`, `MAX_QUEUED_JOBS=1000`, `MODEL_DIR=./models`, `WHISPER_DEVICE=cpu`, `WHISPER_VAD=true`, `CHUNK_SECONDS=600`, `CHUNK_OVERLAP_SECONDS=15`, `ALLOW_URL_AUDIO=0`, `KEEP_AUDIO=0`, `URL_MEDIA_PROXY` unset (the worker's [download proxy](ingestion.md#download-proxy))
-- Stored media: `MEDIA_ROOT` unset (visual analysis off), `MEDIA_CACHE_DIR` unset (`media-cache` beside the database), `MEDIA_CACHE_MAX_BYTES=21474836480` (20 GiB, range 1 GiB to 1 TiB), `MAX_VIDEO_BYTES=1073741824` (1 GiB, at most 8 GiB). See [stored media](#stored-media-and-the-working-cache)
+- Stored media: `MEDIA_ROOT` unset (visual analysis off), `MEDIA_CACHE_DIR` unset (`media-cache` beside the database), `MEDIA_CACHE_MAX_BYTES=21474836480` (20 GiB, range 1 GiB to 1 TiB), `MAX_VIDEO_BYTES=1073741824` (1 GiB, at most 8 GiB), `OCR_INTERVAL_SECONDS=2` (0.5 to 30). See [stored media](#stored-media-and-the-working-cache)
 - Provider: `YOUTUBE_CACHE_SECONDS=300`, `YOUTUBE_REQUESTS_PER_MINUTE=30`, `YOUTUBE_DAILY_BUDGET=10000` units across all resources, `DISCOVERY_DAILY_BUDGET=100` search calls (OAuth responses bypass cache)
 - MCP, remote & audit: `MCP_PROFILE=complete`, `MCP_TEXT_CONTENT=compact`, `READER_POOL_SIZE=4` (`8` in remote mode), `READ_TIMEOUT=30` seconds per pooled read (`10` in remote mode), `REMOTE_PORT=8765`, `REMOTE_WAL=false`, `AUDIT_CALLS=false`, `ACTOR_REQUESTS_PER_MINUTE=0`
 
@@ -78,6 +78,7 @@ From v1.6 the worker can write files of its own. The database refers to each by 
 | `MEDIA_CACHE_DIR` | `media-cache` beside the database | Working files of running jobs |
 | `MEDIA_CACHE_MAX_BYTES` | `21474836480` | Cap on the working cache (1 GiB to 1 TiB), counting space promised to running jobs |
 | `MAX_VIDEO_BYTES` | `1073741824` | Largest video file a visual job reads (up to 8 GiB). Audio keeps `MAX_MEDIA_BYTES` |
+| `OCR_INTERVAL_SECONDS` | `2` | Seconds between samples of the picture when no cut is detected (0.5 to 30). Changing it makes a different job and a different source. See [frames from the picture](ingestion.md#frames-from-the-picture) |
 
 - **Keep `MEDIA_ROOT` and the database on durable storage, and back them up together.** A database without its media has citations that point at nothing. Some hosts drop folders named `dist`, `build`, `out` or `target`, and hidden cache folders such as `.cache`, when a machine is rebuilt or replaced. Never put `MEDIA_ROOT` or the database in one. The cache may live there: losing it costs a retry and no evidence.
 - **Keep the three places apart.** `MEDIA_ROOT` must not be inside `IMPORT_ROOT` or `AUDIO_ARCHIVE_ROOT`, nor contain either. The cache must be outside all of them. A process that finds an overlap stops at startup with a fixed message. `IMPORT_ROOT` is only ever read.
