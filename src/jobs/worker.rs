@@ -863,7 +863,7 @@ pub(crate) fn supervise(settings: Settings, once: bool) -> Result<usize> {
     let watches = settings.allow_url_video && settings.media_root.is_some();
     if settings.import_root.is_none() && settings.audio_archive_root.is_none() && !watches {
         return Err(Error::validation(
-            "The worker requires IMPORT_ROOT or AUDIO_ARCHIVE_ROOT",
+            "The worker requires IMPORT_ROOT or AUDIO_ARCHIVE_ROOT, or MEDIA_ROOT with ALLOW_URL_VIDEO=1",
         ));
     }
     let jobs = Jobs::new(Store::open(None, settings)?);

@@ -19,14 +19,14 @@ The operator is trusted: the person who sets the environment and chooses the dat
 - a web page open in a browser on the same machine (cross-site requests, DNS rebinding)
 - transcript, caption, comment, metadata and media content, provider responses and anything the downloader prints
 
-Reports in scope include: reading or writing outside `IMPORT_ROOT`, `AUDIO_ARCHIVE_ROOT`, `MEDIA_ROOT` or the media cache, a caller choosing where the worker writes or what a stored file is called, starting a media download without the operator's `ALLOW_URL_AUDIO` switch or steering one to another address, a caller setting, changing or reading the operator's `URL_MEDIA_PROXY`, a download that goes out directly while that proxy is set, a remote role reaching a tool it was not granted, credentials appearing in output, logs or errors, one request or one file causing a crash or unbounded processor, memory or disk use, SQL injection, silent change or loss of stored evidence, hashes or citations, and weaknesses in the build and release pipeline.
+Reports in scope include: reading or writing outside `IMPORT_ROOT`, `AUDIO_ARCHIVE_ROOT`, `MEDIA_ROOT` or the media cache, a caller choosing where the worker writes or what a stored file is called, starting an audio download without the operator's `ALLOW_URL_AUDIO` switch or a video download without `ALLOW_URL_VIDEO`, one switch enabling the other, steering a download to another address or adding an argument to it, a kept download returning as a local recording, a caller setting, changing or reading the operator's `URL_MEDIA_PROXY`, a download that goes out directly while that proxy is set, a remote role reaching a tool it was not granted, credentials appearing in output, logs or errors, one request or one file causing a crash or unbounded processor, memory or disk use, SQL injection, silent change or loss of stored evidence, hashes or citations, and weaknesses in the build and release pipeline.
 
 Out of scope:
 
 - An operator exposing the local API beyond loopback, running the remote service without a TLS proxy, or sharing one database between groups that must not see each other's data. [docs/remote.md](docs/remote.md) and [docs/deployment.md](docs/deployment.md) describe the supported setups.
 - Whether a transcript is authentic or a claim is true. Evidence is unverified by design.
 - Vulnerabilities in FFmpeg, yt-dlp, speech models or other software the operator installs. Keep them patched and isolate untrusted media.
-- What an operator downloads after setting `ALLOW_URL_AUDIO=1`, and whether that download is permitted. The switch is off by default and [the operator answers for it](docs/ingestion.md#url-audio-opt-in).
+- What an operator downloads after setting `ALLOW_URL_AUDIO=1` or `ALLOW_URL_VIDEO=1`, and whether that download is permitted. Both switches are off by default, each is a separate decision, and the operator answers for the platform's terms and for copyright: see [URL audio](docs/ingestion.md#url-audio-opt-in) and [URL video](docs/ingestion.md#url-video-opt-in).
 - The proxy an operator names in `URL_MEDIA_PROXY`: who can reach it, what it logs and how the platform treats its address. It has no authentication here, so [limit access on the network](docs/ingestion.md#download-proxy).
 - Load from an actor that stays within the request rate the operator granted it.
 

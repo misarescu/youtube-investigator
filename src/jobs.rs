@@ -58,8 +58,10 @@ pub const URL_VIDEO_DISABLED: &str = "URL video acquisition is disabled. Only th
 /// The reason a queued download shows while another download is running.
 pub const WAITING_FOR_DOWNLOAD: &str = "waiting_for_download";
 /// The name of the lock that lets one URL download run at a time on a workspace.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) const DOWNLOAD_LOCK: &str = "url_download";
 /// The input kinds whose worker starts the downloader.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) const URL_KINDS: [&str; 2] = ["url_audio", "url_video"];
 
 /// Video containers a visual job reads. Audio-only files have no picture.

@@ -5,6 +5,7 @@
 //! media cache, accounted for there before the downloader starts, and never
 //! enters `IMPORT_ROOT`.
 use std::fs::{self, File};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
 use rusqlite::params;
@@ -166,8 +167,14 @@ impl Jobs {
             }
             if let Some(parent) = dir.parent() {
                 private_dir(parent)?;
+                // The downloader is given a path, so a link in it would send
+                // the file somewhere else. The decoder would refuse it later.
+                if !fs::symlink_metadata(parent)?.is_dir() {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
             }
-            private_dir(&dir)
+            // A new, empty folder that only this user can enter.
+            fs::DirBuilder::new().mode(0o700).create(&dir)
         })();
         fresh.map_err(|_| failed(DownloadFailure::Other))?;
 
