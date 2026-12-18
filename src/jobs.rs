@@ -19,6 +19,8 @@ use crate::ingestion::authorize_archive;
 // Only the Linux and macOS worker calls these. Their tests run everywhere.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) mod chunks;
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub mod download_errors;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod url_audio;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -91,6 +93,9 @@ pub struct Job {
     /// Where inference ran: `cpu` or `cuda`. Known once a window has finished.
     #[serde(default)]
     pub device: Option<String>,
+    /// Which kind of URL download failure `error` reports, when it is one.
+    #[serde(default)]
+    pub error_class: Option<String>,
 }
 
 /// Progress, speed and remaining time from the values a worker records per window.
@@ -209,6 +214,7 @@ impl Jobs {
 
     fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         let state: String = r.get(8)?;
+        let error: Option<String> = r.get(9)?;
         let audio_seconds: Option<f64> = r.get(11)?;
         let (progress, eta_seconds, real_time_factor) = progress(
             &state,
@@ -230,7 +236,11 @@ impl Jobs {
             model_revision: r.get(7)?,
             extraction_method: ASR_METHOD.into(),
             state,
-            error: r.get(9)?,
+            error_class: error
+                .as_deref()
+                .and_then(download_errors::DownloadFailure::from_message)
+                .map(|class| class.class().to_owned()),
+            error,
             source_id: r.get(10)?,
             audio_seconds,
             progress,

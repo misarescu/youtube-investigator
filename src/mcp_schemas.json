@@ -6950,6 +6950,27 @@
           ],
           "description": "Where inference ran. Null until a window has finished.",
           "title": "Device"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "enum": [
+                "refused",
+                "unavailable",
+                "no_stream",
+                "proxy_unreachable",
+                "downloader",
+                "over_limit",
+                "other"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
+          "title": "Error Class"
         }
       },
       "required": [
@@ -6969,7 +6990,8 @@
         "eta_seconds",
         "real_time_factor",
         "flagged_segments",
-        "device"
+        "device",
+        "error_class"
       ],
       "title": "Job",
       "type": "object"
@@ -7204,6 +7226,27 @@
           ],
           "description": "Where inference ran. Null until a window has finished.",
           "title": "Device"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "enum": [
+                "refused",
+                "unavailable",
+                "no_stream",
+                "proxy_unreachable",
+                "downloader",
+                "over_limit",
+                "other"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
+          "title": "Error Class"
         }
       },
       "required": [
@@ -7223,7 +7266,8 @@
         "eta_seconds",
         "real_time_factor",
         "flagged_segments",
-        "device"
+        "device",
+        "error_class"
       ],
       "title": "Job",
       "type": "object"
@@ -7231,7 +7275,7 @@
   },
   {
     "name": "transcribe_url",
-    "description": "Queue a download of one YouTube video's audio track for local speech recognition. Disabled unless the operator set ALLOW_URL_AUDIO=1 and accepted responsibility for the platform's terms; while disabled it returns an error and nothing is fetched. A separate local worker downloads the audio with yt-dlp, transcribes it and deletes the audio. The result is stored as its own source version beside any captions (read it with version='asr'), with channel, title, publication time, duration and chapters from the video. It expires after 30 days unless no_expiry=true. Follow progress with job_status.",
+    "description": "Queue a download of one YouTube video's audio track for local speech recognition. Disabled unless the operator set ALLOW_URL_AUDIO=1 and accepted responsibility for the platform's terms; while disabled it returns an error and nothing is fetched. A separate local worker downloads the audio with yt-dlp, transcribes it and deletes the audio. The result is stored as its own source version beside any captions (read it with version='asr'), with channel, title, publication time, duration and chapters from the video. It expires after 30 days unless no_expiry=true. Follow progress with job_status. A failed download reports a fixed message and an error_class (refused, unavailable, no_stream, proxy_unreachable, downloader, over_limit or other) and never the downloader's output. A failure is never a reason to obtain the audio another way.",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -7461,6 +7505,27 @@
           ],
           "description": "Where inference ran. Null until a window has finished.",
           "title": "Device"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "enum": [
+                "refused",
+                "unavailable",
+                "no_stream",
+                "proxy_unreachable",
+                "downloader",
+                "over_limit",
+                "other"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
+          "title": "Error Class"
         }
       },
       "required": [
@@ -7480,7 +7545,8 @@
         "eta_seconds",
         "real_time_factor",
         "flagged_segments",
-        "device"
+        "device",
+        "error_class"
       ],
       "title": "Job",
       "type": "object"
@@ -7689,6 +7755,27 @@
           ],
           "description": "Where inference ran. Null until a window has finished.",
           "title": "Device"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "enum": [
+                "refused",
+                "unavailable",
+                "no_stream",
+                "proxy_unreachable",
+                "downloader",
+                "over_limit",
+                "other"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
+          "title": "Error Class"
         }
       },
       "required": [
@@ -7708,7 +7795,8 @@
         "eta_seconds",
         "real_time_factor",
         "flagged_segments",
-        "device"
+        "device",
+        "error_class"
       ],
       "title": "Job",
       "type": "object"
@@ -7944,6 +8032,27 @@
               ],
               "description": "Where inference ran. Null until a window has finished.",
               "title": "Device"
+            },
+            "error_class": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "refused",
+                    "unavailable",
+                    "no_stream",
+                    "proxy_unreachable",
+                    "downloader",
+                    "over_limit",
+                    "other"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
+              "title": "Error Class"
             }
           },
           "required": [
@@ -7963,7 +8072,8 @@
             "eta_seconds",
             "real_time_factor",
             "flagged_segments",
-            "device"
+            "device",
+            "error_class"
           ],
           "title": "Job",
           "type": "object"
@@ -8188,6 +8298,27 @@
           ],
           "description": "Where inference ran. Null until a window has finished.",
           "title": "Device"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "enum": [
+                "refused",
+                "unavailable",
+                "no_stream",
+                "proxy_unreachable",
+                "downloader",
+                "over_limit",
+                "other"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
+          "title": "Error Class"
         }
       },
       "required": [
@@ -8207,7 +8338,8 @@
         "eta_seconds",
         "real_time_factor",
         "flagged_segments",
-        "device"
+        "device",
+        "error_class"
       ],
       "title": "Job",
       "type": "object"
@@ -8416,6 +8548,27 @@
           ],
           "description": "Where inference ran. Null until a window has finished.",
           "title": "Device"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "enum": [
+                "refused",
+                "unavailable",
+                "no_stream",
+                "proxy_unreachable",
+                "downloader",
+                "over_limit",
+                "other"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which kind of URL download failure the error reports: refused by the platform from this network address, video unavailable, no stream of the requested kind, proxy unreachable, downloader outdated or missing a runtime, over a length or size limit, or another reason. Null for any other error and while there is none. No class is a reason to fetch the media another way.",
+          "title": "Error Class"
         }
       },
       "required": [
@@ -8435,7 +8588,8 @@
         "eta_seconds",
         "real_time_factor",
         "flagged_segments",
-        "device"
+        "device",
+        "error_class"
       ],
       "title": "Job",
       "type": "object"

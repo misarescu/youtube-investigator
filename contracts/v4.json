@@ -1,7 +1,7 @@
 {
   "contract_version": 4,
   "provider": "fixture",
-  "note": "The optional find_evidence.channel filter accepts up to 256 Unicode code points. A longer value returns a tool error. transcribe_url is refused unless the operator set ALLOW_URL_AUDIO=1. version selects among the transcripts stored for a video.",
+  "note": "The optional find_evidence.channel filter accepts up to 256 Unicode code points. A longer value returns a tool error. transcribe_url is refused unless the operator set ALLOW_URL_AUDIO=1. version selects among the transcripts stored for a video. Every job carries error_class, which is null unless the error is one of the fixed URL download failure messages.",
   "calls": [
     {
       "name": "search_videos",

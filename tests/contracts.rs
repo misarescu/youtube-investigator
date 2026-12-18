@@ -47,6 +47,32 @@ fn stdio_contract() {
         assert!(names.insert(tool["name"].as_str().unwrap()));
         assert!(tool["inputSchema"].is_object() && tool["outputSchema"].is_object());
         assert!(!tool["description"].as_str().unwrap().is_empty());
+        // Every tool that returns a job advertises the download failure class.
+        let job = match tool["name"].as_str().unwrap() {
+            "list_jobs" => Some(&tool["outputSchema"]["$defs"]["Job"]),
+            "job_status" | "submit_job" | "acquire_audio" | "transcribe_url" | "cancel_job"
+            | "retry_job" => Some(&tool["outputSchema"]),
+            _ => None,
+        };
+        if let Some(job) = job {
+            let class = &job["properties"]["error_class"];
+            assert_eq!(
+                class["anyOf"][0]["enum"],
+                json!([
+                    "refused",
+                    "unavailable",
+                    "no_stream",
+                    "proxy_unreachable",
+                    "downloader",
+                    "over_limit",
+                    "other"
+                ]),
+                "{}",
+                tool["name"]
+            );
+            assert_eq!(class["anyOf"][1]["type"], "null");
+            assert!(job["required"].as_array().unwrap().contains(&json!("error_class")));
+        }
         if tool["name"] == "find_evidence" {
             let channel = &tool["inputSchema"]["properties"]["channel"];
             assert_eq!(channel["anyOf"][0]["maxLength"], 256);
