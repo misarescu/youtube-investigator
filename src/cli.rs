@@ -543,8 +543,46 @@ pub enum Command {
     },
     /// Resolve a source_id:ordinal citation with full provenance
     Evidence {
-        /// Citation identifier in source_id:ordinal format
+        /// A passage citation, source_id:ordinal, or a frame citation, source_id:fN
         evidence_id: String,
+    },
+    /// Read what was said and what was shown over a stretch of one video, in time order
+    Timeline {
+        /// Video ID or URL
+        video: String,
+        /// Range start in seconds (inclusive, default 0)
+        #[arg(long)]
+        start: Option<f64>,
+        /// Range end in seconds (exclusive, default the end of the video)
+        #[arg(long)]
+        end: Option<f64>,
+        /// What to list: any (default), speech, ocr, notes, or visual for frames,
+        /// on-screen text and notes. Everything visual is untrusted and is not speech
+        #[arg(long, value_enum, default_value_t = CliModality::Any)]
+        modality: CliModality,
+        /// Narrow speech to asr, youtube or best
+        #[arg(long = "version", value_enum)]
+        transcript_version: Option<CliVersion>,
+        /// Read only these source version IDs (repeatable)
+        #[arg(long = "source-id")]
+        source_ids: Vec<String>,
+        /// Output format: compact (default), standard, or full
+        #[arg(long, value_enum, default_value_t = CliFormat::Compact)]
+        format: CliFormat,
+        /// Maximum items to return (1-100)
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+        /// Number of items to skip
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+    },
+    /// Locate one stored frame: its record and the path of its verified image
+    Frame {
+        /// A frame citation, source_id:fN, or the citation of an on-screen text passage
+        evidence_id: String,
+        /// Cut a region out of the frame, as x,y,width,height in pixels of the stored frame
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT")]
+        crop: Option<String>,
     },
     /// Run operator checks and bounded retention (JSON request)
     Maintenance {
@@ -728,7 +766,8 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             }));
         }
         Command::Mcp => {
-            let settings = Settings::from_env()?;
+            // The stdio caller runs on this machine, so it may be given paths.
+            let settings = Settings { local_paths: true, ..Settings::from_env()? };
             let app = Investigator::new(settings)?;
             serve_stdio(&app)?;
             return Ok(None);
@@ -759,7 +798,7 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
         _ => {}
     }
 
-    let mut settings = Settings::from_env()?;
+    let mut settings = Settings { local_paths: true, ..Settings::from_env()? };
     if settings.import_root.is_none()
         && matches!(cli.command, Command::Ingest { .. } | Command::IngestBatch { .. })
     {
@@ -1101,11 +1140,59 @@ fn execute(cli: Cli) -> Result<Option<Value>> {
             }
         }
         Command::Evidence { evidence_id } => {
-            let row = app
-                .store
-                .lookup(&evidence_id)?
-                .ok_or_else(|| Error::validation("Evidence not found"))?;
-            serde_json::to_value(row).unwrap()
+            if crate::evidence::frame_re().is_match(&evidence_id) {
+                let frame = crate::timeline::lookup_frame(&app.store, &evidence_id)?
+                    .ok_or_else(|| Error::validation("Evidence not found"))?;
+                serde_json::to_value(frame).unwrap()
+            } else {
+                let row = app
+                    .store
+                    .lookup(&evidence_id)?
+                    .ok_or_else(|| Error::validation("Evidence not found"))?;
+                serde_json::to_value(row).unwrap()
+            }
+        }
+        Command::Timeline {
+            video,
+            start,
+            end,
+            modality,
+            transcript_version,
+            source_ids,
+            format,
+            limit,
+            offset,
+        } => crate::timeline::timeline(
+            &app.store,
+            &crate::timeline::TimelineRequest {
+                video: &video,
+                start,
+                end,
+                modality: modality.into(),
+                version: transcript_version.map(Into::into),
+                source_ids: (!source_ids.is_empty()).then_some(source_ids.as_slice()),
+                format: format.into(),
+                limit: validate_limit(limit)?,
+                offset: validate_offset(offset)?,
+            },
+        )?,
+        Command::Frame { evidence_id, crop } => {
+            let crop = match crop {
+                None => None,
+                Some(text) => {
+                    let sides: Vec<u32> = text
+                        .split(',')
+                        .map(|side| side.trim().parse())
+                        .collect::<std::result::Result<_, _>>()
+                        .map_err(|_| Error::validation("Expected --crop x,y,width,height in pixels"))?;
+                    let [x, y, width, height] = sides[..] else {
+                        return Err(Error::validation("Expected --crop x,y,width,height in pixels"));
+                    };
+                    Some(crate::timeline::Region { x, y, width, height })
+                }
+            };
+            let request = crate::timeline::FrameRequest { evidence_id, crop, inline: false };
+            crate::timeline::get_frame(&app.store, &request, app.settings.local_paths)?.record
         }
         Command::Maintenance { request } => {
             let req: MaintenanceRequest = parse_json(read_json_arg(&request)?, "request")?;

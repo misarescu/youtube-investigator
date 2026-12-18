@@ -60,7 +60,7 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
     let app = Investigator::new(s).unwrap();
 
     let tools = list_tools(None);
-    assert_eq!(tools.len(), 44);
+    assert_eq!(tools.len(), 46);
     let names: HashSet<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -236,6 +236,8 @@ fn all_44_tools_advertised_and_end_to_end_workspace_flow() {
                     context_before: None,
                     context_after: None,
                     accent_insensitive: None,
+                    time: None,
+                    sha256: None,
                 }],
             }],
             accent_insensitive: false,
@@ -1616,7 +1618,9 @@ fn tool_annotations_mark_reads_and_only_reads_as_read_only() {
         "get_comments",
         "get_context",
         "get_evidence",
+        "get_frame",
         "get_source",
+        "get_timeline",
         "get_transcript",
         "get_video_metadata",
         "investigation_status",
@@ -1792,6 +1796,8 @@ fn speaker_labels_are_returned_filtered_and_kept_out_of_the_source_record() {
         ("get_source", &tool(&app, "get_source", json!({"source_id": sid}))),
     ] {
         let schema = &schemas.iter().find(|t| t["name"] == name).unwrap()["outputSchema"];
+        // get_evidence answers with a passage or with a frame, each closed.
+        let schema = if name == "get_evidence" { &schema["$defs"]["Passage"] } else { schema };
         assert_eq!(schema["additionalProperties"], false, "{name}");
         let body = reply["structuredContent"].as_object().unwrap();
         assert!(body.keys().any(|key| key.starts_with("speaker_label")), "{name}");

@@ -295,8 +295,9 @@ impl Jobs {
             return Ok(());
         }
         self.with_tx(|db| {
-            Cache::new(s).sweep(db, now_unix() - RESUME_SECONDS)?;
-            crate::media::purge_deleted(db, &crate::media::Local::new(s), 10_000)?;
+            let cache = Cache::new(s);
+            cache.sweep(db, now_unix() - RESUME_SECONDS)?;
+            crate::media::purge_deleted(db, &crate::media::Local::new(s), &cache, 10_000)?;
             Ok(())
         })
     }

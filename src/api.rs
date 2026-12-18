@@ -16,7 +16,9 @@ use crate::evidence::{validate_limit, validate_offset};
 use crate::http::{from_another_site, protect_response, single_host};
 use crate::ingestion::Investigator;
 use crate::providers::Discovery;
+use crate::results::ResultFormat;
 use crate::search::{MatchMode, Modality, SearchOptions, Version, WordMode};
+use crate::timeline::{FrameAnswer, FrameRequest, Region, TimelineRequest, get_frame, lookup_frame, timeline};
 
 /// Accept only a loopback name. A rebound DNS name arrives with its own `Host`.
 fn check_trusted_host(headers: &HeaderMap) -> bool {
@@ -251,6 +253,11 @@ async fn evidence_handler(
     Path(evidence_id): Path<String>,
 ) -> Response {
     let res = tokio::task::spawn_blocking(move || -> Result<Value> {
+        if crate::evidence::frame_re().is_match(&evidence_id) {
+            let frame = lookup_frame(&app.store, &evidence_id)?
+                .ok_or_else(|| Error::provider("Evidence not found", 404, None))?;
+            return Ok(serde_json::to_value(frame).unwrap());
+        }
         let row = app
             .store
             .lookup(&evidence_id)?
@@ -261,6 +268,117 @@ async fn evidence_handler(
     .unwrap_or_else(|_| Err(worker_failed()));
     match res {
         Ok(v) => ok_json(v),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TimelineQuery {
+    video: String,
+    start: Option<f64>,
+    end: Option<f64>,
+    #[serde(default = "any_modality")]
+    modality: Modality,
+    #[serde(default)]
+    version: Option<Version>,
+    /// Source version IDs separated by commas.
+    source_ids: Option<String>,
+    #[serde(default)]
+    format: ResultFormat,
+    #[serde(default = "default_ctx_limit")]
+    limit: i64,
+    #[serde(default)]
+    offset: i64,
+}
+fn any_modality() -> Modality {
+    Modality::Any
+}
+
+async fn timeline_handler(
+    State(app): State<Arc<Investigator>>,
+    Query(q): Query<TimelineQuery>,
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let source_ids: Option<Vec<String>> = q
+            .source_ids
+            .map(|ids| ids.split(',').map(str::to_owned).collect());
+        timeline(
+            &app.store,
+            &TimelineRequest {
+                video: &q.video,
+                start: q.start,
+                end: q.end,
+                modality: q.modality,
+                version: q.version,
+                source_ids: source_ids.as_deref(),
+                format: q.format,
+                limit: validate_limit(q.limit)?,
+                offset: validate_offset(q.offset)?,
+            },
+        )
+    })
+    .await
+    .unwrap_or_else(|_| Err(worker_failed()));
+    match res {
+        Ok(v) => ok_json(v),
+        Err(e) => error_response(e),
+    }
+}
+
+/// An optional crop. All four sides, or none.
+#[derive(Deserialize)]
+struct FrameQuery {
+    x: Option<u32>,
+    y: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+impl FrameQuery {
+    fn crop(&self) -> Result<Option<Region>> {
+        match (self.x, self.y, self.width, self.height) {
+            (None, None, None, None) => Ok(None),
+            (Some(x), Some(y), Some(width), Some(height)) => Ok(Some(Region { x, y, width, height })),
+            _ => Err(Error::validation("A crop needs x, y, width and height")),
+        }
+    }
+}
+
+/// A frame over HTTP: its record, and the image itself when `image` is set.
+/// The caller may be on another machine, so no path is ever returned.
+fn frame_over_http(app: &Investigator, evidence_id: String, q: &FrameQuery, image: bool) -> Result<FrameAnswer> {
+    let request = FrameRequest { evidence_id, crop: q.crop()?, inline: image };
+    get_frame(&app.store, &request, false).map_err(|error| match error {
+        Error::Validation(text) if text == "Evidence not found" => Error::provider(text, 404, None),
+        other => other,
+    })
+}
+
+async fn frame_handler(
+    State(app): State<Arc<Investigator>>,
+    Path(evidence_id): Path<String>,
+    Query(q): Query<FrameQuery>,
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || frame_over_http(&app, evidence_id, &q, false))
+        .await
+        .unwrap_or_else(|_| Err(worker_failed()));
+    match res {
+        Ok(answer) => ok_json(answer.record),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn frame_image_handler(
+    State(app): State<Arc<Investigator>>,
+    Path(evidence_id): Path<String>,
+    Query(q): Query<FrameQuery>,
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || frame_over_http(&app, evidence_id, &q, true))
+        .await
+        .unwrap_or_else(|_| Err(worker_failed()));
+    match res.map(|answer| answer.image) {
+        Ok(Some(bytes)) => (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response(),
+        Ok(None) => error_response(worker_failed()),
         Err(e) => error_response(e),
     }
 }
@@ -277,6 +395,9 @@ pub fn create_api_router(app: Arc<Investigator>) -> Router {
         .route("/search", get(search_handler))
         .route("/context", get(context_handler))
         .route("/evidence/{evidence_id}", get(evidence_handler))
+        .route("/timeline", get(timeline_handler))
+        .route("/frame/{evidence_id}", get(frame_handler))
+        .route("/frame/{evidence_id}/image", get(frame_image_handler))
         .layer(middleware::from_fn_with_state(expected, guard))
         .with_state(app)
 }

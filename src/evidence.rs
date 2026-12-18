@@ -29,6 +29,36 @@ pub fn citation_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}:[1-9][0-9]{0,8}$").unwrap())
 }
 
+/// A frame of a visual source: `SOURCE_ID:f12`.
+pub fn frame_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}:f[1-9][0-9]{0,8}$").unwrap())
+}
+
+/// What a citation names. The text is the only thing that addresses a passage
+/// or a frame: no tool takes a path or a storage key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Citation<'a> {
+    /// `SOURCE_ID:12`, a passage of speech or of on-screen text.
+    Passage(&'a str, i64),
+    /// `SOURCE_ID:f12`, a stored frame.
+    Frame(&'a str, i64),
+}
+
+impl<'a> Citation<'a> {
+    /// A canonical citation of either kind, or nothing.
+    pub fn parse(text: &'a str) -> Option<Self> {
+        let (source, number) = text.split_once(':')?;
+        if citation_re().is_match(text) {
+            Some(Self::Passage(source, number.parse().ok()?))
+        } else if frame_re().is_match(text) {
+            Some(Self::Frame(source, number[1..].parse().ok()?))
+        } else {
+            None
+        }
+    }
+}
+
 pub fn set_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-f0-9]{32}$").unwrap())

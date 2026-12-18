@@ -27,6 +27,10 @@ pub const CACHE_TOO_SMALL: &str =
 /// One fixed message for every stored object that cannot be used.
 pub const MEDIA_UNAVAILABLE: &str = "Stored media is missing or has changed";
 
+/// The folder in the cache that holds crops of stored frames, and their entry kind.
+pub const VIEWS: &str = "views";
+pub const VIEW: &str = "view";
+
 /// The two operator-defined roots a reference can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Root {
@@ -383,6 +387,47 @@ impl<'a> Cache<'a> {
         Ok(())
     }
 
+    /// Account for a file no job owns, evicting what no job needs to make
+    /// room. False when the cache cannot hold it now. An entry of the same
+    /// name is replaced.
+    pub fn admit(&self, db: &Connection, name: &str, kind: &str, bytes: u64, now: f64) -> Result<bool> {
+        self.path(name)?;
+        self.forget(db, name)?;
+        let cap = self.settings.media_cache_max_bytes;
+        let mut used = Self::used(db)?;
+        if used + bytes > cap {
+            used = used.saturating_sub(self.evict(db, used + bytes - cap)?);
+        }
+        if used + bytes > cap {
+            return Ok(false);
+        }
+        self.record(db, name, kind, bytes, None, now)?;
+        Ok(true)
+    }
+
+    /// Remove every crop cut from one stored image.
+    pub fn forget_views(&self, db: &Connection, sha256: &str) -> Result<()> {
+        let names: Vec<String> = {
+            let mut query =
+                db.prepare("SELECT name FROM cache_entries WHERE kind=? AND name LIKE ?")?;
+            query
+                .query_map(params![VIEW, format!("{VIEWS}/{sha256}-%")], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for name in &names {
+            self.forget(db, name)?;
+        }
+        Ok(())
+    }
+
+    /// The recorded size of an entry, when there is one.
+    pub fn recorded(db: &Connection, name: &str) -> Result<Option<u64>> {
+        let bytes: Option<i64> = db
+            .query_row("SELECT bytes FROM cache_entries WHERE name=?", [name], |row| row.get(0))
+            .optional()?;
+        Ok(bytes.map(|bytes| bytes.max(0) as u64))
+    }
+
     /// Mark an entry as just used, so it is the last to be evicted.
     pub fn touch(db: &Connection, name: &str, now: f64) -> Result<bool> {
         Ok(db.execute("UPDATE cache_entries SET used=? WHERE name=?", params![now, name])? == 1)
@@ -496,7 +541,12 @@ pub fn stored_bytes(db: &Connection) -> Result<u64> {
 /// Delete the files whose last reference went, then forget them. It runs in
 /// the caller's immediate transaction, so a file being referenced again at the
 /// same moment is either seen here or registered after this commit.
-pub fn purge_deleted(db: &Connection, storage: &dyn Storage, limit: usize) -> Result<usize> {
+pub fn purge_deleted(
+    db: &Connection,
+    storage: &dyn Storage,
+    cache: &Cache<'_>,
+    limit: usize,
+) -> Result<usize> {
     let queued: Vec<(i64, String)> = {
         let mut query = db.prepare(
             "SELECT d.id,d.key FROM media_deletions d WHERE d.root='media' AND d.state='local'
@@ -519,6 +569,8 @@ pub fn purge_deleted(db: &Connection, storage: &dyn Storage, limit: usize) -> Re
             // A key in any other shape was not written by this program. Leave the file.
             if let Ok(key) = MediaKey::stored(&key) {
                 storage.delete(&key)?;
+                // Crops of the image leave with it.
+                cache.forget_views(db, key.sha256())?;
                 removed += 1;
             }
         }
@@ -534,7 +586,8 @@ pub fn purge(store: &crate::db::Store) -> Result<usize> {
     }
     let db = store.connect()?;
     db.execute_batch("BEGIN IMMEDIATE")?;
-    match purge_deleted(&db, &Local::new(&store.settings), 10_000) {
+    let cache = Cache::new(&store.settings);
+    match purge_deleted(&db, &Local::new(&store.settings), &cache, 10_000) {
         Ok(removed) => {
             db.execute_batch("COMMIT")?;
             Ok(removed)
