@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use regex::Regex;
@@ -17,6 +17,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use super::download_errors::{DownloadFailure, STDERR_LIMIT, classify, listing, tail};
+use super::ledger::DAILY_BYTES_REACHED;
 use super::{Jobs, RESUME_SECONDS, URL_AUDIO_DIR, URL_AUDIO_DISABLED, now_unix};
 use crate::config::{Secret, Settings, media_proxy_address};
 use crate::error::{Error, Result};
@@ -36,6 +37,9 @@ const INFO_LIMIT: u64 = 1 << 20;
 const PROXY_WAIT: Duration = Duration::from_secs(10);
 /// How long the error output may take to end once the downloader has exited.
 const STDERR_WAIT: Duration = Duration::from_secs(5);
+/// How often a running download is checked and its size on disk is measured.
+const POLL: Duration = Duration::from_millis(200);
+const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
 /// What the worker keeps from a download.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -198,6 +202,31 @@ pub(super) struct Download<'a> {
     pub max_bytes: u64,
     /// Printed after the download, as one JSON line.
     pub template: &'a str,
+    /// What the name of every file of this download starts with, in `dir`.
+    pub prefix: &'a str,
+}
+
+/// Counts a download against the operator's daily caps.
+pub(super) trait Meter {
+    /// The downloader is about to start. Returns the bytes it may transfer
+    /// today, or refuses with a fixed message.
+    fn begin(&mut self) -> Result<u64>;
+    /// `total` bytes have arrived since the downloader started.
+    fn arrived(&mut self, total: u64);
+}
+
+/// The bytes on disk under the names of one download, finished or not.
+fn written(dir: &Path, prefix: &str) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with(prefix)))
+        .filter_map(|entry| fs::symlink_metadata(entry.path()).ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
 }
 
 /// Run the downloader once and hand what it printed to `parse`. A run that
@@ -205,6 +234,7 @@ pub(super) struct Download<'a> {
 pub(super) fn download<T>(
     settings: &Settings,
     request: &Download<'_>,
+    meter: &mut dyn Meter,
     parse: impl FnOnce(&[u8]) -> Option<T>,
 ) -> Result<T> {
     let failed = |class: DownloadFailure| Error::archive(class.message());
@@ -219,6 +249,12 @@ pub(super) fn download<T>(
         // The operator's value, already checked to be scheme://host:port.
         command.args(["--proxy", proxy.expose()]);
     }
+    // From here the download counts against the day. The tighter of the job's
+    // own limit and what is left of the day's volume applies.
+    let budget = meter.begin()?;
+    let allowed = request.max_bytes.min(budget);
+    // What an earlier attempt left under these names did not arrive now.
+    let before = written(request.dir, request.prefix);
     command
         .args([
             "--ignore-config",
@@ -240,7 +276,7 @@ pub(super) fn download<T>(
             "--match-filters",
             &format!("!is_live & duration <= {}", settings.max_media_seconds),
             "--max-filesize",
-            &request.max_bytes.to_string(),
+            &allowed.to_string(),
             "--paths",
         ])
         .arg(request.dir)
@@ -274,31 +310,83 @@ pub(super) fn download<T>(
             let _ = send.send(tail(pipe, STDERR_LIMIT));
         });
     }
-    let mut output = Vec::new();
-    let read = match child.stdout.take() {
-        Some(pipe) => pipe.take(INFO_LIMIT + 1).read_to_end(&mut output).is_ok(),
-        None => false,
+    let (send, printed) = mpsc::channel();
+    let pipe = child.stdout.take();
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        let read = match pipe {
+            Some(pipe) => pipe.take(INFO_LIMIT + 1).read_to_end(&mut output).is_ok(),
+            None => false,
+        };
+        let _ = send.send((read && output.len() as u64 <= INFO_LIMIT, output));
+    });
+    // The bytes are counted as they arrive, and a download whose listed size
+    // was missing or wrong is stopped once it passes what it may transfer.
+    let mut output: Option<(bool, Vec<u8>)> = None;
+    let mut over = false;
+    let mut measured = Instant::now();
+    let status = loop {
+        if output.is_none() {
+            if let Ok(got) = printed.try_recv() {
+                if !got.0 {
+                    let _ = child.kill();
+                }
+                output = Some(got);
+            }
+        }
+        if measured.elapsed() >= MEASURE_EVERY {
+            measured = Instant::now();
+            let total = written(request.dir, request.prefix).saturating_sub(before);
+            meter.arrived(total);
+            if total > allowed && !over {
+                over = true;
+                let _ = child.kill();
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => thread::sleep(POLL),
+            Err(_) => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
     };
-    if !read || output.len() as u64 > INFO_LIMIT {
-        let _ = child.kill();
-        let _ = child.wait();
+    meter.arrived(written(request.dir, request.prefix).saturating_sub(before));
+    // A process the downloader left behind may still hold a pipe open.
+    let (read, output) = output
+        .or_else(|| printed.recv_timeout(STDERR_WAIT).ok())
+        .unwrap_or((false, Vec::new()));
+    let said = errors.recv_timeout(STDERR_WAIT).unwrap_or_default();
+    if over {
+        // The job's own limit, or what was left of the day's volume.
+        return Err(match allowed < request.max_bytes {
+            true => Error::archive(DAILY_BYTES_REACHED),
+            false => failed(DownloadFailure::OverLimit),
+        });
+    }
+    if !read {
         return Err(failed(DownloadFailure::Other));
     }
-    let finished = child.wait().is_ok_and(|status| status.success());
-    // A process the downloader left behind may still hold the pipe open.
-    let said = errors.recv_timeout(STDERR_WAIT).unwrap_or_default();
+    let finished = status.is_some_and(|status| status.success());
     let found = if finished { parse(&output) } else { None };
     found.ok_or_else(|| {
         let listed = listing(&output, request.video);
         // A stream the downloader took although its listed size is over the
         // limit is refused too: the limit is the worker's, not the downloader's.
-        failed(classify(&said, &listed, settings.max_media_seconds, request.max_bytes))
+        let class = classify(&said, &listed, settings.max_media_seconds, request.max_bytes);
+        // Within the job's limit and over what is left of the day: the
+        // downloader skipped it before any media was fetched.
+        match class == DownloadFailure::Other && listed.bytes.is_some_and(|bytes| bytes > allowed) {
+            true => Error::archive(DAILY_BYTES_REACHED),
+            false => failed(class),
+        }
     })
 }
 
 /// Download the audio of one validated video ID, or reuse the download a failed
 /// attempt left for its retry. Nothing from a caller reaches the command line.
-pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlMedia> {
+pub(super) fn fetch(settings: &Settings, video: &str, stem: &str, meter: &mut dyn Meter) -> Result<UrlMedia> {
     if !settings.allow_url_audio {
         return Err(Error::archive(URL_AUDIO_DISABLED));
     }
@@ -316,7 +404,9 @@ pub(crate) fn fetch(settings: &Settings, video: &str, stem: &str) -> Result<UrlM
             format: "bestaudio[ext=m4a]/bestaudio[ext=webm]",
             max_bytes: settings.max_media_bytes as u64,
             template: TEMPLATE,
+            prefix: &format!("{stem}."),
         },
+        meter,
         |output| parse_info(output, video, stem).ok(),
     )?;
     // Lets a retry reuse this download without asking the platform again.

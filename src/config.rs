@@ -145,6 +145,12 @@ pub struct Settings {
     pub media_cache_max_bytes: u64,
     /// The largest video file a visual job may read. Audio keeps `max_media_bytes`.
     pub max_video_bytes: u64,
+    /// URL downloads a Pacific day, audio and video together. Zero turns them off.
+    pub url_media_daily_downloads: u64,
+    /// Bytes URL downloads may transfer in a Pacific day. Zero turns them off.
+    pub url_media_daily_bytes: u64,
+    /// The most stored frames and kept media may take under `MEDIA_ROOT`.
+    pub media_root_max_bytes: u64,
     /// How often the picture is sampled when no cut is detected, in milliseconds.
     pub ocr_interval_ms: u64,
     /// Recognized lines below this confidence are left out. Zero keeps every line.
@@ -216,6 +222,9 @@ impl Default for Settings {
             media_cache_dir: None,
             media_cache_max_bytes: 20 * GIB,
             max_video_bytes: GIB,
+            url_media_daily_downloads: 20,
+            url_media_daily_bytes: 5 * GIB,
+            media_root_max_bytes: 10 * GIB,
             ocr_interval_ms: 2000,
             ocr_min_confidence: 0.0,
             ocr_threads: 2,
@@ -491,6 +500,12 @@ impl Settings {
         s.media_cache_max_bytes =
             parse_range_u64("MEDIA_CACHE_MAX_BYTES", s.media_cache_max_bytes, GIB, 1024 * GIB)?;
         s.max_video_bytes = parse_range_u64("MAX_VIDEO_BYTES", s.max_video_bytes, 1, 8 * GIB)?;
+        s.url_media_daily_downloads =
+            parse_range_u64("URL_MEDIA_DAILY_DOWNLOADS", s.url_media_daily_downloads, 0, 1000)?;
+        s.url_media_daily_bytes =
+            parse_range_u64("URL_MEDIA_DAILY_BYTES", s.url_media_daily_bytes, 0, 1024 * GIB)?;
+        s.media_root_max_bytes =
+            parse_range_u64("MEDIA_ROOT_MAX_BYTES", s.media_root_max_bytes, GIB, 1024 * GIB)?;
         if let Some(raw) = env_nonempty("OCR_INTERVAL_SECONDS") {
             let seconds: f64 = raw
                 .parse()

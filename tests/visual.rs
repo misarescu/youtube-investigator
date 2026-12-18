@@ -426,6 +426,34 @@ fn past_the_cap_shot_changes_are_kept_and_the_job_says_the_cap_was_reached() {
 }
 
 #[test]
+fn frames_that_would_pass_the_cap_on_stored_media_are_not_written() {
+    use youtube_investigator::media::{Kind, MediaKey, register};
+
+    let tool = need_ffmpeg!();
+    let f = Fixture::new(&tool);
+    f.recording("talk.mp4", "320x180");
+    // Ten bytes under the default cap of 10 GiB, by the reference rows alone.
+    let db = f.app.store.connect().unwrap();
+    let key = MediaKey::content(Kind::Frame, &"ab".repeat(32)).unwrap();
+    register(&db, &key, Kind::Frame, (10 << 30) - 10, "2026-01-01T00:00:00.000000Z").unwrap();
+    // The job is accepted, because the cap is not reached yet.
+    let job = f.run("talk.mp4", None);
+    assert_eq!(job.state, "failed");
+    let error = job.error.unwrap();
+    assert!(error.contains("MEDIA_ROOT_MAX_BYTES") && error.contains("Nothing stored is deleted"), "{error}");
+    // No source, no frame and no file was added, and what was stored is still there.
+    assert_eq!((f.count("sources"), f.count("frames"), f.count("media_objects")), (0, 0, 1));
+    assert!(f.stored_files().is_empty());
+    // With room again, a retry stores the frames it had already sampled.
+    db.execute("UPDATE media_objects SET bytes=1", []).unwrap();
+    f.app.jobs.retry(&job.job_id).unwrap();
+    f.once();
+    let done = f.app.jobs.status(&job.job_id).unwrap();
+    assert_eq!(done.state, "completed", "{done:?}");
+    assert!(done.stored_bytes.unwrap() > 10 && done.cpu_seconds.unwrap() > 0.0);
+}
+
+#[test]
 fn another_codec_and_a_file_cut_short_fail_with_fixed_messages_and_store_nothing() {
     let tool = need_ffmpeg!();
     let f = Fixture::new(&tool);

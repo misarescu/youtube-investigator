@@ -335,6 +335,17 @@ fn a_video_is_downloaded_only_by_an_enabled_worker_then_sampled_and_deleted() {
     assert_eq!(f.downloads(), 1);
     assert_eq!(done.video_seconds, Some(6.0));
     f.no_download_left();
+    // The download is counted once, with the bytes that arrived, and the job
+    // says what it used. The refused attempt before it took nothing.
+    let clip_bytes = fs::metadata(f.path("stock/clip.mp4")).unwrap().len() as i64;
+    assert_eq!(done.downloaded_bytes, Some(clip_bytes));
+    assert_eq!(f.count("SELECT downloads FROM download_ledger"), 1);
+    assert_eq!(f.count("SELECT bytes FROM download_ledger"), clip_bytes);
+    assert!(done.cpu_seconds.unwrap() > 0.0 && done.wall_seconds.unwrap() > 0.0);
+    assert_eq!(
+        done.stored_bytes,
+        Some(f.count("SELECT sum(bytes) FROM media_objects WHERE kind='frame'"))
+    );
     let source_id = done.source_id.clone().unwrap();
     let source = f.app.sources.inspect(&source_id).unwrap();
     assert_eq!(source.origin, "YouTube video downloaded with yt-dlp");

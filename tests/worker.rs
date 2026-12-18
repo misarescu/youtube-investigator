@@ -591,6 +591,18 @@ fn url_audio_is_downloaded_by_the_worker_only_when_enabled_and_then_deleted() {
     assert_eq!(done.state, "completed", "{done:?}");
     assert_eq!(downloads(), 1);
     assert_eq!(url_audio_files(&f), Vec::<String>::new());
+    // The nine bytes that arrived are on the job and in the day's ledger, once.
+    assert_eq!(done.downloaded_bytes, Some(9));
+    assert!(done.cpu_seconds.is_some() && done.wall_seconds.unwrap() > 0.0);
+    assert!(done.stored_bytes.is_none());
+    let ledger: (i64, i64) = f
+        .app
+        .store
+        .connect()
+        .unwrap()
+        .query_row("SELECT downloads,bytes FROM download_ledger", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(ledger, (1, 9));
     let source = f.app.sources.inspect(&done.source_id.clone().unwrap()).unwrap();
     assert_eq!(source.extraction_method, "faster-whisper");
     assert_eq!(source.origin, "YouTube audio downloaded with yt-dlp");

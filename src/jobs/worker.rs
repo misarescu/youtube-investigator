@@ -20,7 +20,7 @@ use super::chunks::{
 };
 use super::{
     DOWNLOAD_LOCK, INPUT_SQL, JobInput, Jobs, LEASE_SECONDS, MODEL_FILES, RESUME_SECONDS,
-    WAITING_FOR_DOWNLOAD, now_unix, sampler, url_audio,
+    WAITING_FOR_DOWNLOAD, ledger, now_unix, sampler, url_audio,
 };
 use crate::config::{Settings, WhisperDevice};
 use crate::db::Store;
@@ -360,6 +360,26 @@ impl Jobs {
         });
     }
 
+    /// Run one URL download: alone on the workspace, and counted against the
+    /// operator's daily caps from the moment the downloader starts.
+    pub(super) fn metered<T>(
+        &self,
+        lease: &str,
+        run: impl FnOnce(&mut dyn url_audio::Meter) -> Result<T>,
+    ) -> Result<T> {
+        self.take_download_lock(lease)?;
+        let mut meter = DownloadMeter { jobs: self, lease, day: None, counted: 0 };
+        let result = run(&mut meter);
+        self.release_download_lock(lease);
+        if let (Err(Error::Archive(message)), Some(day), 0) = (&result, &meter.day, meter.counted) {
+            if message == ledger::DAILY_BYTES_REACHED {
+                // Refused on the listed size, before any media was fetched.
+                let _ = self.with_tx(|db| ledger::release(db, day));
+            }
+        }
+        result
+    }
+
     /// Remove cache files no job will resume from, and stored files whose last
     /// reference is gone.
     fn sweep_media(&self) -> Result<()> {
@@ -449,6 +469,7 @@ impl Jobs {
     }
 
     fn execute_job(&self, lease: &str, transcriber: &impl Transcriber) -> Result<()> {
+        let began = Instant::now();
         let s = &self.store.settings;
         let visual: bool = self.with_tx(|db| {
             Ok(db.query_row(
@@ -497,10 +518,7 @@ impl Jobs {
                 // Only the downloader and its script runtime run before the memory
                 // cap, which they cannot start under. The job deadline still bounds
                 // them. The download is decoded under the cap like any other file.
-                self.take_download_lock(lease)?;
-                let fetched = url_audio::fetch(s, &job.video, &stem);
-                self.release_download_lock(lease);
-                let found = fetched?;
+                let found = self.metered(lease, |meter| url_audio::fetch(s, &job.video, &stem, meter))?;
                 limit_memory(s)?;
                 let (pcm, guard) = self.url_pcm(&job, &stem, &found, &mut meta)?;
                 download = Some(found);
@@ -736,9 +754,19 @@ impl Jobs {
                 let changed = db.execute(
                     "UPDATE media_jobs SET state='completed',lease=NULL,source_id=?,language=?,
                        file=NULL,identity=NULL,origin=NULL,work_key=NULL,
-                       done_seconds=audio_seconds,updated=?,flagged=?
+                       done_seconds=audio_seconds,updated=?,flagged=?,cpu_seconds=?,wall_seconds=?
                      WHERE lease=? AND state='running' AND lease_until>? AND deadline>?",
-                    params![source_id, language, now, flagged, lease, now, now],
+                    params![
+                        source_id,
+                        language,
+                        now,
+                        flagged,
+                        sampler::cpu_seconds(),
+                        began.elapsed().as_secs_f64(),
+                        lease,
+                        now,
+                        now
+                    ],
                 )?;
                 if changed == 0 {
                     return Err(Error::runtime(INACTIVE));
@@ -750,6 +778,36 @@ impl Jobs {
             url_audio::finish(s, &job.video, &stem, &found);
         }
         Ok(())
+    }
+}
+
+/// Counts one job's download in the workspace's daily ledger.
+struct DownloadMeter<'a> {
+    jobs: &'a Jobs,
+    lease: &'a str,
+    /// The day the download is counted on, once the downloader was allowed to start.
+    day: Option<String>,
+    counted: u64,
+}
+
+impl url_audio::Meter for DownloadMeter<'_> {
+    fn begin(&mut self) -> Result<u64> {
+        let settings = &self.jobs.store.settings;
+        let (day, budget) = self
+            .jobs
+            .with_tx(|db| ledger::begin(db, settings, self.lease, now_unix() as i64))?;
+        self.day = Some(day);
+        Ok(budget)
+    }
+
+    fn arrived(&mut self, total: u64) {
+        let fresh = total.saturating_sub(self.counted);
+        let recorded = self
+            .jobs
+            .with_tx(|db| ledger::arrived(db, self.lease, fresh, now_unix() as i64));
+        if fresh > 0 && recorded.is_ok() {
+            self.counted = total;
+        }
     }
 }
 
@@ -813,6 +871,9 @@ fn launch(lease: &str) -> io::Result<Attempt> {
         "MEDIA_CACHE_DIR",
         "MEDIA_CACHE_MAX_BYTES",
         "MAX_VIDEO_BYTES",
+        "URL_MEDIA_DAILY_DOWNLOADS",
+        "URL_MEDIA_DAILY_BYTES",
+        "MEDIA_ROOT_MAX_BYTES",
         "OCR_INTERVAL_SECONDS",
         "OCR_MIN_CONFIDENCE",
         "OCR_THREADS",
