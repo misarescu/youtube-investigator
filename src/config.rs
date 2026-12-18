@@ -119,6 +119,9 @@ pub struct Settings {
     pub allow_url_audio: bool,
     /// Keep downloaded URL audio under `IMPORT_ROOT/url-audio` after its job ends.
     pub keep_audio: bool,
+    /// The operator's proxy for the downloader process, as `scheme://host:port`.
+    /// Nothing else uses it, and it is never stored, logged or returned.
+    pub url_media_proxy: Option<Secret>,
     /// Skip non-speech audio with the Faster-Whisper voice activity filter.
     pub whisper_vad: bool,
     pub whisper_device: WhisperDevice,
@@ -176,6 +179,7 @@ impl Default for Settings {
             read_timeout: 30,
             allow_url_audio: false,
             keep_audio: false,
+            url_media_proxy: None,
             whisper_vad: true,
             whisper_device: WhisperDevice::Cpu,
             chunk_seconds: 600,
@@ -257,6 +261,37 @@ pub fn validate_notification_url(raw: &str) -> Result<String> {
         ));
     }
     Ok(parsed.to_string())
+}
+
+/// What a refused `URL_MEDIA_PROXY` reports. It names the variable and never its value.
+pub const URL_MEDIA_PROXY_INVALID: &str = "URL_MEDIA_PROXY must be socks5://, socks5h://, http:// or \
+     https:// followed by a host and a port, with no username, password, path, query or fragment";
+
+/// Accept the operator's proxy only as `scheme://host:port`. The value goes on
+/// the downloader's command line, so nothing looser is let through.
+pub fn validate_media_proxy(raw: &str) -> Result<Secret> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"^(socks5h?|https?)://([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\]):([0-9]{1,5})$",
+        )
+        .unwrap()
+    });
+    let invalid = || Error::validation(URL_MEDIA_PROXY_INVALID);
+    let found = re.captures(raw).ok_or_else(invalid)?;
+    let port: u32 = found[3].parse().map_err(|_| invalid())?;
+    if !(1..=65_535).contains(&port) {
+        return Err(invalid());
+    }
+    Ok(Secret::new(format!("{}://{}:{port}", &found[1], &found[2])))
+}
+
+/// The host and port of a validated proxy, for a reachability check.
+pub fn media_proxy_address(proxy: &Secret) -> Option<(String, u16)> {
+    let (_, rest) = proxy.expose().split_once("://")?;
+    let (host, port) = rest.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Some((host.to_owned(), port.parse().ok()?))
 }
 
 fn agent_re() -> &'static Regex {
@@ -388,6 +423,9 @@ impl Settings {
         s.read_timeout = parse_range_u64("READ_TIMEOUT", s.read_timeout, 1, 3600)?;
         s.allow_url_audio = parse_bool("ALLOW_URL_AUDIO", s.allow_url_audio)?;
         s.keep_audio = parse_bool("KEEP_AUDIO", s.keep_audio)?;
+        s.url_media_proxy = env_nonempty("URL_MEDIA_PROXY")
+            .map(|raw| validate_media_proxy(&raw))
+            .transpose()?;
         s.whisper_vad = parse_bool("WHISPER_VAD", s.whisper_vad)?;
         if let Some(device) = env_nonempty("WHISPER_DEVICE") {
             s.whisper_device = match device.as_str() {
@@ -510,5 +548,57 @@ impl RemoteSettings {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_media_proxy_is_a_scheme_a_host_and_a_port_and_nothing_else() {
+        for (raw, host, port) in [
+            ("socks5://proxy.example:1080", "proxy.example", 1080),
+            ("socks5h://100.64.0.7:1080", "100.64.0.7", 1080),
+            ("http://localhost:3128", "localhost", 3128),
+            ("https://proxy-1.tail.example:443", "proxy-1.tail.example", 443),
+            ("socks5h://[fd7a:115c:a1e0::1]:65535", "fd7a:115c:a1e0::1", 65535),
+            ("http://a:1", "a", 1),
+        ] {
+            let proxy = validate_media_proxy(raw).unwrap();
+            assert_eq!(proxy.expose(), raw);
+            assert_eq!(media_proxy_address(&proxy), Some((host.to_owned(), port)));
+            assert_eq!(format!("{proxy:?}"), "Secret(***)");
+        }
+        for raw in [
+            "",
+            "proxy.example:1080",
+            "socks5h://proxy.example",
+            "socks5h://proxy.example:",
+            "socks5h://proxy.example:0",
+            "socks5h://proxy.example:65536",
+            "socks5h://proxy.example:1080/",
+            "socks5h://proxy.example:1080/path",
+            "socks5h://proxy.example:1080?x=1",
+            "socks5h://proxy.example:1080#frag",
+            "socks5h://user@proxy.example:1080",
+            "socks5h://user:secret@proxy.example:1080",
+            "socks5h://:1080",
+            "socks4://proxy.example:1080",
+            "socks5a://proxy.example:1080",
+            "ftp://proxy.example:21",
+            "SOCKS5H://proxy.example:1080",
+            " socks5h://proxy.example:1080",
+            "socks5h://proxy.example:1080 --exec id",
+            "socks5h://proxy.example:1080\n--cookies x",
+            "socks5h://-proxy.example:1080",
+            "socks5h://proxy_example:1080",
+            "--proxy=socks5h://proxy.example:1080",
+            "http://proxy.example:3128,http://other.example:3128",
+        ] {
+            let error = validate_media_proxy(raw).unwrap_err().to_string();
+            assert_eq!(error, URL_MEDIA_PROXY_INVALID, "{raw}");
+            assert!(raw.is_empty() || !error.contains(raw));
+        }
     }
 }

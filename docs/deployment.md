@@ -59,7 +59,7 @@ Settings are read from the process environment (see [.env.example](../.env.examp
 
 - Workspace: `YOUTUBE_PROVIDER=youtube` (`.env.example` sets `fixture` for offline trials), `EVIDENCE_DB=evidence.sqlite3`, `IMPORT_ROOT` unset (disabled in MCP; CLI defaults to CWD for `ingest` and `ingest-batch` only), `AGENT_NAME=local`, `MAX_ACTIVE_RUNS=16`
 - Transcripts: `MAX_TRANSCRIPT_BYTES=8388608` (8 MiB), `MAX_SEGMENTS=100000`
-- Media & worker: `WHISPER_MODEL=./models/tiny`, `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`, `MAX_QUEUED_JOBS=1000`, `MODEL_DIR=./models`, `WHISPER_DEVICE=cpu`, `WHISPER_VAD=true`, `CHUNK_SECONDS=600`, `CHUNK_OVERLAP_SECONDS=15`, `ALLOW_URL_AUDIO=0`, `KEEP_AUDIO=0`
+- Media & worker: `WHISPER_MODEL=./models/tiny`, `MAX_MEDIA_BYTES=268435456` (256 MiB), `MAX_MEDIA_SECONDS=3600`, `DECODE_TIMEOUT=120`, `MAX_QUEUED_JOBS=1000`, `MODEL_DIR=./models`, `WHISPER_DEVICE=cpu`, `WHISPER_VAD=true`, `CHUNK_SECONDS=600`, `CHUNK_OVERLAP_SECONDS=15`, `ALLOW_URL_AUDIO=0`, `KEEP_AUDIO=0`, `URL_MEDIA_PROXY` unset (the worker's [download proxy](ingestion.md#download-proxy))
 - Provider: `YOUTUBE_CACHE_SECONDS=300`, `YOUTUBE_REQUESTS_PER_MINUTE=30`, `YOUTUBE_DAILY_BUDGET=10000` units across all resources, `DISCOVERY_DAILY_BUDGET=100` search calls (OAuth responses bypass cache)
 - MCP, remote & audit: `MCP_PROFILE=complete`, `MCP_TEXT_CONTENT=compact`, `READER_POOL_SIZE=4` (`8` in remote mode), `READ_TIMEOUT=30` seconds per pooled read (`10` in remote mode), `REMOTE_PORT=8765`, `REMOTE_WAL=false`, `AUDIT_CALLS=false`, `ACTOR_REQUESTS_PER_MINUTE=0`
 

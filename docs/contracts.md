@@ -16,9 +16,11 @@ The contract number is independent of the crate version and SQLite schema. Back 
 
 ## Added in v1.5.1
 
-This addition keeps contract 4 and schema 15.
+These additions keep contract 4 and schema 15.
 
 - **Download failure class.** Every job gains `error_class`. It is null unless `error` is one of the seven fixed URL download messages, and then names the kind: `refused`, `unavailable`, `no_stream`, `proxy_unreachable`, `downloader`, `over_limit` or `other`. The generic `Audio download failed` message is gone. The class is derived from the fixed message, so no stored row changes, and neither field ever contains text from the downloader. See [why a download failed](ingestion.md#why-a-download-failed).
+
+- **Download proxy.** `diagnostics` gains the metric `url_media_proxy_configured`: 1 when the answering process has `URL_MEDIA_PROXY` set, otherwise 0. No tool accepts or returns the value. See [download proxy](ingestion.md#download-proxy).
 
 ## Added in v1.5.0
 

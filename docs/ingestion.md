@@ -204,16 +204,32 @@ yt-investigator transcript --video VIDEO_ID
 - **Record.** `channel`, `title`, `published_at`, duration and chapters come from yt-dlp's metadata. The source records the origin `YouTube audio downloaded with yt-dlp`, the file's SHA-256, the model and its revision. Because that metadata comes from the platform, the source expires after 30 days like an enriched import. Pass `no_expiry=true` (`--no-expiry`) when you may keep it longer.
 - **Limits.** yt-dlp changes often and YouTube may require a JavaScript runtime or refuse a network. A failed download reports one fixed message and an `error_class`, never the tool's output: see [why a download failed](#why-a-download-failed). The Docker media image does not include yt-dlp.
 
+### Download proxy
+
+Some networks cannot download at all: the platform refuses unauthenticated requests from many datacenter addresses with HTTP 403. Cookies and account logins are not supported, so the way out is a proxy the operator runs on a connection the platform accepts, such as a home line.
+
+```sh
+export URL_MEDIA_PROXY='socks5h://PROXY_HOST:PORT'   # in the worker's environment only
+```
+
+- **Operator only.** The worker reads `URL_MEDIA_PROXY` from its environment. No tool argument, job or caller can set, change or read it. `diagnostics` reports `url_media_proxy_configured` as 0 or 1 for the process that answers, and never the value. The value is stored nowhere: not in the database, a job, a log line, an error or the audit log.
+- **Form.** `socks5://`, `socks5h://`, `http://` or `https://`, then a host and a port, and nothing else. A username, password, path, query or fragment stops the worker at startup with a message that names the variable and not the value. There is no proxy authentication: control access on the network instead.
+- **Downloader only.** The value becomes one fixed `--proxy` argument to yt-dlp. The YouTube Data API client ignores every proxy, as before. The setting does nothing unless `ALLOW_URL_AUDIO=1` is set.
+- **No fallback.** The worker checks that the proxy accepts a connection before it starts the downloader. If it does not, the job fails with the `proxy_unreachable` message and can be retried later. The worker never downloads directly instead.
+- **What it costs.** This widens the URL download exception by one step: the download now leaves from the proxy's address, on the operator's responsibility as before. That address carries every download, and the platform may throttle or refuse it in turn. Keep the volume low.
+
+A home setup that works: run a small SOCKS5 or HTTP proxy on a machine that stays on, such as a NAS, and bind it to the tailnet (VPN) interface only, never to the LAN or a public address. Add an access rule that lets only the worker's machine reach that port. Use `socks5h` so names are resolved by the proxy on the home connection and not by the worker.
+
 ### Why a download failed
 
 The downloader's own output is untrusted text, so the worker never stores, logs or returns it. It holds the last 64 KiB of that output in memory, matches it against fixed patterns, and reports one of seven fixed messages. `job_status` and `list_jobs` give the kind as `error_class` beside `error`. A job that failed for any other reason has `error_class` null.
 
 | `error_class` | What happened | What to do |
 | --- | --- | --- |
-| `refused` | The platform refused the request from the worker's network address: HTTP 403 or 429, or a sign-in challenge | Wait before retrying. Check whether that address is blocked or rate-limited, for example a datacenter address. Cookies and account logins are not supported |
+| `refused` | The platform refused the request from the worker's network address: HTTP 403 or 429, or a sign-in challenge | Wait before retrying. Check whether that address is blocked or rate-limited, for example a datacenter address, and consider a [download proxy](#download-proxy). Cookies and account logins are not supported |
 | `unavailable` | The video is private, removed, age-restricted, members-only or blocked in the worker's region | Check the video ID and that the video is public |
 | `no_stream` | The video has no stream of the requested kind: it is live, upcoming or still being processed | Retry once the platform has finished processing it |
-| `proxy_unreachable` | The downloader could not reach the operator's proxy | Check that the proxy is running and reachable from the worker. The worker never falls back to a direct download |
+| `proxy_unreachable` | `URL_MEDIA_PROXY` is set and the proxy did not accept a connection, or failed during the download | Check that the proxy is running and reachable from the worker. The worker never falls back to a direct download |
 | `downloader` | yt-dlp is missing, outdated or has no usable JavaScript runtime | Update yt-dlp in the worker's environment and check `yt-dlp --version` and the runtime on the worker's `PATH` |
 | `over_limit` | The video is longer than `MAX_MEDIA_SECONDS`, or its stream is larger than `MAX_MEDIA_BYTES` | Raise the limit if the machine can take it, or leave the video out |
 | `other` | Anything the patterns do not recognize, including a network or disk error | Check the worker's connection and free disk space, then retry later |

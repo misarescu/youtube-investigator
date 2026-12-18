@@ -335,6 +335,11 @@ pub fn diagnostics(store: &Store, request: DiagnosticsRequest) -> Result<Value> 
         |r| r.get(0),
     )?;
     values.insert("worker_capacity".into(), json!(cap));
+    // Whether this process has a download proxy set. Never the value.
+    values.insert(
+        "url_media_proxy_configured".into(),
+        json!(i64::from(store.settings.url_media_proxy.is_some())),
+    );
     values.insert("worker_slots_used".into(), json!(slots_used));
     values.insert(
         "worker_utilization_ratio".into(),
