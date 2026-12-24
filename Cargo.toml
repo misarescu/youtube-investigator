@@ -24,7 +24,7 @@ path = "src/bin/yt_investigator_mcp.rs"
 
 [dependencies]
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
