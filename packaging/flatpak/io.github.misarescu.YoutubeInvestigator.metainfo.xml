@@ -20,6 +20,11 @@
     <binary>yt-investigator-mcp</binary>
   </provides>
   <releases>
+    <release version="1.7.3" date="2026-12-28">
+      <description>
+        <p>Maintenance release with newer locked Rust crates and optional media packages. No change to tools or the workspace schema.</p>
+      </description>
+    </release>
     <release version="1.7.2" date="2026-12-28">
       <description>
         <p>Maintenance release with updated dependencies and Debian base image. The dependency audit accepts a Pillow ImageMath advisory that has no fixed release; this application does not use ImageMath. No change to tools or the workspace schema.</p>
