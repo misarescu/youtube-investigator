@@ -189,7 +189,11 @@ The core has no interpreter or model dependency. Optional inference uses [Faster
 
 ### Rust crate dependency review
 
-The v1.7 lock uses one reqwest, hyper, rustls and ring across release targets. No OpenSSL or AWS-LC crate is linked. The pinned Docker builder provides Rust 1.100.1 on amd64 and arm64. Ring lacks post-quantum support. The OSV audit reports [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html), a maintenance notice for chrono 0.4.46 required by object_store. We accept that maintenance risk for this lock and use Jiff in application code. The audit prints this notice and fails on any other advisory or a revision of this one. Revisit on the next object_store update.
+The v1.7 lock uses one reqwest, hyper, rustls and ring across release targets. No OpenSSL or AWS-LC crate is linked. The pinned Docker builder provides Rust 1.100.1 on amd64 and arm64. Ring lacks post-quantum support. The OSV audit reports [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html), a maintenance notice for chrono 0.4.46 required by object_store. We accept that maintenance risk for this lock and use Jiff in application code. The audit prints this notice. Revisit on the next object_store update.
+
+The audit also reports [GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9) for Pillow 13.0.0, which RapidOCR requires: `ImageMath` divide or modulo on `INT32_MIN` and `-1` crashes the process. No fixed release existed on 2026-12-28. Neither this project's code nor RapidOCR 3.10.1 uses `ImageMath`, so we accept it for this lock. Update `locks/media.txt` once a fixed Pillow ships. Dependabot does not watch that file.
+
+The audit fails on any other advisory, or on a revision of either of these.
 
 Checked crate releases and licenses via [Cargo.lock](Cargo.lock) (`edition 2024`, MSRV `1.95`):
 
