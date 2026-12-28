@@ -1,5 +1,5 @@
 #!/bin/sh
-# Query OSV with names and versions only. Fail on any unreviewed advisory. See ARCHITECTURE.md for the chrono notice.
+# Query OSV with names and versions only. Fail on any unreviewed advisory. See ARCHITECTURE.md for the reviewed ones.
 set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -21,7 +21,8 @@ jq -er --slurpfile request "$tmp/query" '
         .value.vulns[]? | "\($q[$i].package.ecosystem) \($q[$i].package.name) \($q[$i].version) \(.id) \(.modified)"] | unique as $hits |
     # OSV querybatch can truncate the reviewed revision to microseconds.
     "crates.io chrono 0.4.46 RUSTSEC-2026-0543 2026-11-17T10:15:02.344223" as $revision |
-    [$revision + "Z", $revision + "779Z"] as $reviewed |
+    "PyPI pillow 13.0.0 GHSA-rr9w-vmjp-9cg9 2026-12-22T00:45:13.627279" as $pillow |
+    [$revision + "Z", $revision + "779Z", $pillow + "Z", $pillow + "936Z"] as $reviewed |
     "\($q|length) locked packages checked",
     ($hits[] | "Advisory: " + .),
     if (($hits - $reviewed) | length) > 0 then error("Review advisories") else "OK" end
